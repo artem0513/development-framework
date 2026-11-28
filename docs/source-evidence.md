@@ -114,6 +114,55 @@ The independent domain reviewer must assess adequacy, and the contract must
 require any necessary rendering, structure, content and native-artifact checks.
 The runtime does not automatically convert DOCX, PDF, images or other binaries.
 
+## Declared binary assets
+
+A software change can add native binary files that are not the deliverable
+themselves, such as images or fonts a renderer embeds. Their bytes cannot be
+supplied as packet text, so an undeclared one is a coverage gap. Declare each
+such file in a `binary_assets` list in the discovery payload:
+
+```json
+{
+  "binary_assets": [
+    {
+      "path": "src/assets/logo.png",
+      "sha256": "<64 lowercase hexadecimal SHA-256 characters>",
+      "reason": "Bundled report logo; native image bytes are not reviewable as text",
+      "check_ids": ["render-test"]
+    }
+  ]
+}
+```
+
+The path must be inside the discovery scope, end in an image or font extension
+(`.png`, `.jpg`, `.jpeg`, `.gif`, `.ico`, `.webp`, `.ttf`, `.otf`, `.woff`,
+`.woff2`), and hold current bytes matching the hash that are a well-formed file
+of that format: the format's own structure (PNG chunks and checksums, JPEG
+segments, GIF blocks, ICO and font tables, WOFF and RIFF lengths) is walked and
+must end exactly where the file ends, so a script that starts with a printable
+signature such as `GIF89a`, or a valid image with an archive appended, is
+refused. A file that carries a zip end-of-central-directory signature where
+Python's zip loader searches (the last 64 KiB or so) is refused too, wherever
+the archive starts, because Python runs such a file as an archive. A file whose
+file-system executable bit is set is refused; Windows checkouts report no such
+bit, so there the Git index mode is not checked. Text in any encoding, including legacy-encoded or
+UTF-16 scripts, cannot be declared and stays reviewed; other native formats,
+and assets over 64 MiB, need a readable representation. Other data hidden
+inside valid chunks (comments, private chunks) is not interpreted. Every packet
+applies the current rule again, including to declarations recorded earlier.
+`check_ids` is optional and must name contract evidence, typically a rendering
+test that exercises the asset; a packet shows only the ones the current
+contract still has and lists any others as `withdrawn_check_ids`. A required `artifact` deliverable cannot be
+declared this way; it needs a readable representation. Packets list a current
+declared asset in `_ase_context/omitted_sources.json` with body status
+`DECLARED_BINARY_ASSET`, its hash, reason and check IDs. Changed bytes make the
+declaration stale and the gap returns until a fresh declaration with the new hash
+is recorded through `ase task discover --file`; a scan-only rediscovery keeps the
+old declaration. Declarations
+are part of the discovery policy and source fingerprint, so recording one
+requires fresh checks and verification. The declaration discloses a limitation
+to independent reviewers; it never states that the bytes are correct.
+
 ## Intake source statuses
 
 Intake source status is trimmed and normalized to lowercase. Supported values

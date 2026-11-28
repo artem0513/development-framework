@@ -102,6 +102,10 @@ class VerificationService:
             backend = backend_for(task['contract'], role)
             if backend not in adapters:
                 runners[backend], adapters[backend] = context._runner(task_id, role), get_adapter(backend)
+        # Read before any session (the blind pass included) starts: a corrupted receipt row must
+        # fail before a paid session runs, not discard completed ones.
+        from ..candidate_capture import implementation_receipts
+        implementations = implementation_receipts(context.store.db, task_id)
         from ..testing.bugfix import assessment_schema, required as bugfix_required
         from ..testing.adequacy import _compatible_stages
         from ..profiles import stage_evidence_specs
@@ -228,7 +232,6 @@ class VerificationService:
         results, error = context._call(task_id, lambda timeout: _run_sessions(context, task_id, planned, timeout))
         # Completed sessions keep their receipts even when a sibling failed, so a retry is visible
         # and the gate judges each receipt on its own bindings.
-        implementation = read_record(context.store.db, 'implementation', task_id)['payload'] or {}
         for label, _, _, request in planned:
             if label in results and (error is None or results[label]['receipt'].get('status') == 'COMPLETE'):
                 receipt = results[label]['receipt']
@@ -243,7 +246,7 @@ class VerificationService:
                     if receipt.get('status') == 'COMPLETE' and receipt.get('evidence_kind') == 'independent_cli':
                         part_id, history = journal_scopes[label]
                         session = receipt.get('session_id')
-                        others = [implementation, *(result['receipt'] for other, result in results.items() if other != label)]
+                        others = [*implementations, *(result['receipt'] for other, result in results.items() if other != label)]
                         try:
                             if (not session or any(session == other.get('session_id') or
                                     receipt['execution_id'] == other.get('execution_id') for other in others)):

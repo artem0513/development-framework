@@ -257,6 +257,13 @@ def amend_packet(packet, change, *, max_bytes):
     return validate_packet(compact_packet(logical) if encoded else logical, max_bytes=max_bytes)
 
 
+BINARY_ASSET_STATUS = "DECLARED_BINARY_ASSET"
+BINARY_ASSET_LIMITATION = ("Declared native binary asset: its bytes are hash-bound but not interpreted by this transport; "
+                           "judge it from the declared reason, the named check_ids and their executed results")
+BINARY_GAP_HINT = ("; native binary bytes cannot be supplied as packet text: declare the file in the discovery "
+                   "binary_assets list (path, sha256, reason, optional check_ids) or bind a readable representation")
+
+
 class PacketService:
     def __init__(self, context: PacketContext, *, target):
         self.context = context
@@ -274,6 +281,7 @@ class PacketService:
         availability = source_availability(context.store, task["contract"], discovery, stage_id)
         policies = {item["path"]: item for item in availability}
         representations = {item["artifact_path"]: item for item in (discovery or {}).get("representations", [])}
+        binary_assets = {item["path"]: item for item in (discovery or {}).get("binary_assets", [])}
         plan = context.tasks.execution_plan(task_id)
         stage = next((item for item in task["contract"]["stages"] if item["id"] == stage_id), None)
         if stage_id is not None and stage is None:
@@ -422,6 +430,43 @@ class PacketService:
                                                     "limitation": ("Readable raw source is supplied as authority; the representation is supplementary"
                                                         if raw is not None else "Representation adequacy requires independent domain judgment; native binary bytes are not interpreted by this transport")})
                     continue
+                failure = None
+                if path in binary_assets and path not in artifact_paths:
+                    declaration = binary_assets[path]
+                    observed = snapshot["files"].get(path, "")
+                    observed_hash = observed.removesuffix(":x")
+                    if observed_hash != declaration["sha256"]:
+                        failure = ("declared binary asset is stale or unavailable (current bytes differ from the declared hash); "
+                                   "record a fresh binary_assets declaration with the new hash through `ase task discover --file`")
+                    elif observed.endswith(":x"):
+                        failure = "an executable file cannot be declared a binary asset; clear its executable bit or review it as source"
+                    else:
+                        try:
+                            # Every packet applies the current rule, also to declarations stored under an older one.
+                            from ..source_coverage import check_binary_asset
+                            check_binary_asset(context.store.repo, declaration)
+                        except ValueError as ex:
+                            failure = "declared binary asset no longer qualifies: " + str(ex)
+                    if failure is not None and coverage_required(path):
+                        raise ValueError(failure)
+                # A failed declaration grants nothing: an optional path is then read like any other.
+                if path in binary_assets and path not in artifact_paths and failure is None:
+                    declaration = binary_assets[path]
+                    observed_hash = snapshot["files"].get(path, "").removesuffix(":x")
+                    policy = source_policy(path) or {}
+                    # A later contract change can drop evidence a declaration named; never point
+                    # reviewers at checks the current contract no longer runs.
+                    current_checks = {item["id"] for item in task["contract"].get("evidence", [])}
+                    declared_checks = declaration.get("check_ids", [])
+                    row = {"path": path, "sha256": observed_hash, "status": "AVAILABLE",
+                           "body_status": BINARY_ASSET_STATUS, "required": policy.get("required", True),
+                           "relevant": policy.get("relevant", True), "blocking_stage_ids": policy.get("blocking_stage_ids"),
+                           "reason": declaration["reason"], "check_ids": [item for item in declared_checks if item in current_checks],
+                           "limitation": BINARY_ASSET_LIMITATION}
+                    if set(declared_checks) - current_checks:
+                        row["withdrawn_check_ids"] = sorted(set(declared_checks) - current_checks)
+                    omitted_sources.append(row)
+                    continue
                 data = source_bytes(context.store.repo, path)
                 content = data.decode("utf-8")
                 if "\0" in content:
@@ -433,7 +478,8 @@ class PacketService:
                     files.append({"path": path, "content": content, "sha256": digest})
             except (UnicodeError, OSError, ValueError) as ex:
                 if coverage_required(path):
-                    missing.append(path + ": " + str(ex))
+                    binary = isinstance(ex, UnicodeError) or "binary NUL" in str(ex)
+                    missing.append(path + ": " + str(ex) + (BINARY_GAP_HINT if binary else ""))
                 else:
                     availability.append({"path": path, "status": "UNCOVERED", "required": False,
                                          "limitation": str(ex), "reason": "Optional or outside the current stage's source requirement"})

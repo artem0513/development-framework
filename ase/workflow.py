@@ -1587,6 +1587,30 @@ class WorkflowController:
                 + task_id + '`: it runs the whole-task ' + checks + ', so their '
                 'missing whole-task receipts here are expected until then.'}
 
+    def _settle_blocked_candidate(self, task, stage, progress, result, sequence):
+        """Record a terminal blocked implementation attempt as settled, not interrupted.
+
+        The attempt proposed no edits, so explicit resume may reserve a fresh
+        candidate once the reported blocker is resolved.
+        """
+        from .core import redact
+        task_id = task["task_id"]
+        reasons = [result.get("blocker") or "Implementation attempt ended blocked"]
+        reasons += ["Implementation packet coverage gap: " + redact(gap) for gap in result.get("missing_coverage", [])[:5]]
+        remaining = len(result.get("missing_coverage", [])) - 5
+        if remaining > 0:
+            reasons.append(str(remaining) + " more packet coverage gap(s) are recorded in the implementation receipt")
+        coverage = ("restore readable sources, or declare native binary files (images, fonts) in the discovery binary_assets "
+                    "list through `ase task discover --file`; then " if result.get("blocker") == "SOURCE_COVERAGE_MISSING" else "")
+        verdict = {"status": "BLOCKED", "blocked_reasons": reasons, "needs_owner_input": False,
+                   "next_action": ("The implementation attempt ended blocked; the framework applied none of its edits. Resolve the reported blocker ("
+                                   + coverage + "run `ase task resume " + task_id + "`) to reserve a fresh candidate.")}
+        settled = {**progress, "phase": "CANDIDATE_BLOCKED", "candidate_blocker": verdict,
+                   "candidate_proposal_sequence": sequence}
+        settled.pop("capture_recovery_blocker", None)
+        self._save("cycle", task_id + ":" + stage["id"], settled)
+        return verdict
+
     def _run_stage(self, task, stage, runner, adapter, *, resume):
         """Settle one stage; the scheduler retains its blockers and runs independent work."""
         task_id, stage_id = task["task_id"], stage["id"]
@@ -1617,27 +1641,45 @@ class WorkflowController:
                 if progress.get('phase') == 'CAPTURE_BLOCKED' and not resume:
                     return {'status': 'BLOCKED', 'blocked_reasons': [progress['capture_recovery_blocker']]}
                 if resume and progress.get('phase') in {'IMPLEMENTING', 'CAPTURE_BLOCKED'} and progress.get('implementation_capture'):
+                    settled_blocked = None
                     try:
-                        from .candidate_capture import completed
+                        from .candidate_capture import completed, terminal_blocked
                         reference = progress['implementation_capture']
                         if (not isinstance(reference, dict) or
                                 (reference.get('task_id'), reference.get('stage_id'), reference.get('candidate_id')) != (task_id, stage_id, progress.get('candidate_id'))):
                             raise ValueError('Candidate capture reservation differs from the interrupted stage')
-                        candidate = completed(self, reference)
-                        self._save('implementation', task_id, candidate['receipt'])
-                        self._save('stage_implementation', progress_key, candidate['receipt'])
-                        if not read_record(self.store.db, 'baseline_implementation', task_id)['payload']:
-                            self._save('baseline_implementation', task_id, candidate['receipt'])
-                        from .local_edit_intent import prepare_local_edits
-                        progress = prepare_local_edits(self, task, stage, progress, candidate['receipt'],
-                            progress.get('candidate_authority'), prerequisite_binding, _target, EDIT_SCHEMA)
+                        try:
+                            candidate = completed(self, reference)
+                        except (ValueError, OSError, KeyError, TypeError) as incomplete:
+                            # A capture that authentically ended BLOCKED proposed no
+                            # edits: settle it instead of treating it as interrupted.
+                            try:
+                                if progress.get('launch_denied'):
+                                    raise ValueError('launch was denied by a changed repair plan')
+                                settled_blocked = terminal_blocked(self, reference)
+                            except (ValueError, OSError, KeyError, TypeError) as unsettled:
+                                raise ValueError(str(incomplete) + '; not a verified terminal blocked attempt: ' + str(unsettled)) from None
+                        if settled_blocked is None:
+                            self._save('implementation', task_id, candidate['receipt'])
+                            self._save('stage_implementation', progress_key, candidate['receipt'])
+                            if not read_record(self.store.db, 'baseline_implementation', task_id)['payload']:
+                                self._save('baseline_implementation', task_id, candidate['receipt'])
+                            from .local_edit_intent import prepare_local_edits
+                            progress = prepare_local_edits(self, task, stage, progress, candidate['receipt'],
+                                progress.get('candidate_authority'), prerequisite_binding, _target, EDIT_SCHEMA)
                     except (ValueError, OSError, KeyError, TypeError) as ex:
                         from .core import redact
                         progress.update(phase='CAPTURE_BLOCKED',
                             capture_recovery_blocker='Saved candidate capture requires reconciliation: ' + redact(ex))
                         self._save('cycle', progress_key, progress)
                         return {'status': 'BLOCKED', 'blocked_reasons': [progress['capture_recovery_blocker']]}
-                    if progress.get('candidate_blocker'):
+                    if settled_blocked is not None:
+                        # The same record the live path writes, so usage and independence see the session.
+                        self._save('blocked_implementation', progress_key, settled_blocked['receipt'])
+                        # Explicit resume continues with a fresh candidate that sees this feedback.
+                        candidate_feedback = self._settle_blocked_candidate(task, stage, progress, settled_blocked['result'], sequence)
+                        progress = read_record(self.store.db, 'cycle', progress_key)['payload']
+                    elif progress.get('candidate_blocker'):
                         return progress['candidate_blocker']
                 elif progress.get('phase') == 'CAPTURE_BLOCKED':
                     return {'status': 'BLOCKED', 'blocked_reasons': [progress['capture_recovery_blocker']]}
@@ -1750,24 +1792,39 @@ class WorkflowController:
                         # Popen only; probes and model waits hold no DB writer.
                         with transaction(self.store.db):
                             readiness = self._repair_readiness(task_id, stage_id, expected_plan_sha256=repair_plan_sha256)
-                            if not readiness['ready']:
-                                launch_denial.update(readiness)
-                                raise ValueError(readiness['reason'])
-                            yield
+                            if readiness['ready']:
+                                yield
+                                return
+                        # Durable before the refusal reaches the capture: a crash after the
+                        # capture is saved must not let resume settle a denied launch.
+                        launch_denial.update(readiness)
+                        progress['launch_denied'] = True
+                        self._save('cycle', progress_key, progress)
+                        raise ValueError(readiness['reason'])
                     launch_options['launch_guard'] = launch_guard
                 candidate = self._call(task_id, lambda timeout: runner.run(adapter, request,
                     timeout=timeout, cancel_requested=lambda: self._stop_requested(task_id), execution_id=capture['execution_id'],
                     **launch_options), capture_reference=capture)
-                self._save("implementation", task_id, candidate["receipt"])
-                # Preserve unfinished independent stages before a later stage
-                # replaces the task-wide latest candidate. This is a proposal
-                # receipt, not a checkpoint asserting that edits were applied.
-                self._save("stage_implementation", task_id + ":" + stage_id, candidate["receipt"])
+                blocked_attempt = candidate["result"]["status"] != "COMPLETE"
+                if blocked_attempt:
+                    # A blocked attempt proposed no edits. Keep it apart so it never
+                    # replaces the latest candidate that proposals and lead review read.
+                    self._save("blocked_implementation", task_id + ":" + stage_id, candidate["receipt"])
+                else:
+                    self._save("implementation", task_id, candidate["receipt"])
+                    # Preserve unfinished independent stages before a later stage
+                    # replaces the task-wide latest candidate. This is a proposal
+                    # receipt, not a checkpoint asserting that edits were applied.
+                    self._save("stage_implementation", task_id + ":" + stage_id, candidate["receipt"])
                 if launch_denial:
+                    # A launch denied by a changed repair plan stays a reconciliation
+                    # obligation; resume never settles it into a fresh candidate.
+                    progress['launch_denied'] = True
+                    self._save('cycle', task_id + ':' + stage_id, progress)
                     return {'status': 'BLOCKED', 'blocked_reasons': [launch_denial['reason']],
                         'next_action': launch_denial['next_action'], 'needs_owner_input': False}
-                if candidate["result"]["status"] != "COMPLETE":
-                    return {"status": "BLOCKED", "blocked_reasons": [candidate["result"]["blocker"]]}
+                if blocked_attempt:
+                    return self._settle_blocked_candidate(task, stage, progress, candidate["result"], sequence)
                 if not read_record(self.store.db, "baseline_implementation", task_id)["payload"]:
                     self._save("baseline_implementation", task_id, candidate["receipt"])
                 # Candidate generation may be long. Renew the actual prerequisite

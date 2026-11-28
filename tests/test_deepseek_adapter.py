@@ -222,7 +222,23 @@ class DeepSeekAdapterTests(TransportFixture):
 
     def test_the_workflow_default_runs_the_bundled_worker(self):
         from ase.adapters.deepseek import WORKER
+        from ase.store import Store
+        from ase.workflow import WorkflowController
         self.assertEqual(worker_args(), ["-I", str(WORKER)])
+        project = self.base / "workflow-project"
+        project.mkdir()
+        store = Store(project)
+        self.addCleanup(store.close)
+        controller = WorkflowController(store)
+        contract = {"execution_policy": {"backend": "claude", "role_backends": {"ac": "deepseek"}}}
+        with patch.object(controller.tasks, "snapshot", return_value={"contract": contract}):
+            runner = controller._runner("fixture", "ac")
+        # No backend_config record: the ac role runs this interpreter on the bundled worker, pinned.
+        self.assertEqual(Path(runner.config["executable"]).resolve(), Path(sys.executable).resolve())
+        self.assertEqual(runner.config["executable_args"], ["-I", str(WORKER)])
+        caps = DeepSeekAdapter().probe(runner.config)
+        self.assertEqual(caps["worker"], str(WORKER))
+        self.assertNotIn(caps.get("blocker"), ("WORKER_NOT_PINNED", "BASE_URL_NOT_ALLOWED"))
 
 
 if __name__ == "__main__":

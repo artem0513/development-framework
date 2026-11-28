@@ -95,6 +95,46 @@ def bound_representation(root, declaration):
     return {"path": declaration["path"], "content": content, "sha256": declaration["sha256"]}
 
 
+# The structural check reads the whole asset into memory; a larger native file binds a
+# readable representation instead of a declaration.
+BINARY_ASSET_MAX_BYTES = 64 * 1024 * 1024
+
+
+def check_binary_asset(root, declaration):
+    """A declared binary asset must be current, well-formed image/font bytes, never source text.
+
+    Readable text in any encoding stays reviewable and cannot be exempted; the format's
+    structure must match its extension and end where the file ends (ase/binary_formats.py).
+    """
+    from .binary_formats import check_format
+    # One bounded read: packets apply this check on every build.
+    try:
+        path = source_path(root, declaration["path"])
+        if path.stat().st_size > BINARY_ASSET_MAX_BYTES:
+            raise ValueError("Declared binary asset exceeds %d bytes; bind a readable representation: %s"
+                             % (BINARY_ASSET_MAX_BYTES, declaration["path"]))
+        with path.open("rb") as stream:
+            data = stream.read(BINARY_ASSET_MAX_BYTES + 1)
+    except OSError as ex:
+        raise ValueError("Declared binary asset is unavailable: " + declaration["path"] + ": " + str(ex)) from ex
+    if len(data) > BINARY_ASSET_MAX_BYTES:
+        raise ValueError("Declared binary asset exceeds %d bytes; bind a readable representation: %s"
+                         % (BINARY_ASSET_MAX_BYTES, declaration["path"]))
+    if hashlib.sha256(data).hexdigest() != declaration["sha256"]:
+        raise ValueError("Declared binary asset is stale: current bytes differ from the declared hash: " + declaration["path"])
+    try:
+        data.decode("utf-8")
+        readable = b"\0" not in data
+    except UnicodeError:
+        readable = False
+    if readable:  # the same rule readable_source applies to packet text
+        raise ValueError("Readable UTF-8 source must be reviewed, not declared as a binary asset: " + declaration["path"])
+    try:
+        check_format(declaration["path"], data)
+    except ValueError as ex:
+        raise ValueError(str(ex) + ": " + declaration["path"]) from ex
+
+
 def stage_affected(contract, stage_ids, stage_id):
     if stage_id is None or stage_ids is None:
         return True
@@ -233,13 +273,17 @@ def normalized_discovery_policy(discovery):
                 item.setdefault("required", True)
                 item["status"] = item.get("status", "UNRESOLVED").upper()
         intake[key] = rows(items)
-    return {"schema_version": 1,
+    policy = {"schema_version": 1,
             "scope": {"resources": sorted({path(item) for item in scope["resources"]}),
                       "outputs": sorted({path(item) for item in scope.get("outputs", [])})},
             "source_paths": sorted({path(item["path"]) for item in discovery["resources"]}),
             "dependencies": rows(dependencies), "representations": rows(representations),
             "intake": intake, "intake_validation": {key: intake_state["validation"][key]
                 for key in ("status", "reason") if key in intake_state["validation"]}}
+    if discovery.get("binary_assets"):
+        # Present only when declared, so older discoveries keep their policy hash.
+        policy["binary_assets"] = rows([{**item, "path": path(item["path"])} for item in discovery["binary_assets"]])
+    return policy
 
 
 def read_persisted_intake(discovery):

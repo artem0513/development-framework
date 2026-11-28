@@ -4,7 +4,7 @@ from datetime import datetime
 
 from .native_paths import logical_path, state_io
 from .protocol import canonical, decode_json, sha256
-from .runner import _read, verify_receipt
+from .runner import _read, verify_capture, verify_receipt
 from .runtime_policy import bind_policy
 
 
@@ -33,8 +33,49 @@ def _validate(value):
     identifier(value['stage_id'], 'capture stage')
 
 
+# Records holding a task's implementation receipts: the first and the latest candidate, each
+# stage's latest candidate and each stage's latest blocked attempt (kept apart from candidates).
+IMPLEMENTATION_KINDS = ('implementation', 'baseline_implementation', 'stage_implementation', 'blocked_implementation')
+
+
+def implementation_receipts(db, task_id):
+    """Every stored implementation receipt of the task, blocked attempts included.
+
+    Independent roles must not reuse any of their executions or provider sessions.
+    """
+    placeholders = ','.join('?' * len(IMPLEMENTATION_KINDS))
+    rows = db.execute(f"SELECT key,payload FROM runtime_records WHERE kind IN ({placeholders}) "
+                      "AND (key=? OR substr(key,1,?)=?)",
+                      (*IMPLEMENTATION_KINDS, task_id, len(task_id) + 1, task_id + ':')).fetchall()
+    receipts = []
+    for row in rows:
+        payload = decode_json(row['payload'])  # a corrupted row fails closed
+        if payload is not None and not isinstance(payload, dict):
+            raise ValueError('Implementation receipt record is malformed: ' + row['key'])
+        if payload:
+            receipts.append(payload)
+    return receipts
+
+
 def completed(controller, value, *, require_current_policy=True):
     """Validate the one reserved capture, independently of mutable latest rows."""
+    return _reserved(controller, value, lambda receipt: verify_receipt(
+        receipt, require_current_policy=require_current_policy))
+
+
+def terminal_blocked(controller, value):
+    """Authenticate a reserved capture that ended BLOCKED; it never proposed edits.
+
+    A terminal blocked attempt is a settled fact, not an interrupted call. Its
+    exact captured bytes are revalidated; it grants no acceptance and no edits.
+    """
+    reserved = _reserved(controller, value, lambda receipt: verify_capture(receipt, require_current_policy=False))
+    if reserved['receipt'].get('status') != 'BLOCKED' or reserved['result'].get('status') != 'BLOCKED':
+        raise ValueError('Candidate capture did not end blocked')
+    return reserved
+
+
+def _reserved(controller, value, verify):
     _validate(value)
     store = controller.store
     root = logical_path(store.root / 'tasks' / value['task_id'] / 'sessions' / value['execution_id'])
@@ -45,7 +86,7 @@ def completed(controller, value, *, require_current_policy=True):
             or receipt.get('role') != 'implementation'):
         raise ValueError('Candidate capture receipt differs from the reserved execution')
     try:
-        verified = verify_receipt(receipt, require_current_policy=require_current_policy)
+        verified = verify(receipt)
     except (AttributeError, KeyError, TypeError) as ex:
         raise ValueError('Candidate capture artifact metadata is malformed') from ex
     raw = _read(state_io(receipt['artifacts']['request']['path']), 8388608)

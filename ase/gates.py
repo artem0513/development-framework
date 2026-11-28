@@ -49,7 +49,8 @@ def evaluate_gate(contract, current, receipts, judgments):
             blocked.append("Independent " + role + " session missing or duplicated")
             continue
         receipt = matches[0]
-        if receipt.get("execution_id") in execution_ids or receipt.get("execution_id") == current.get("implementation_execution_id"):
+        if (receipt.get("execution_id") in execution_ids or receipt.get("execution_id") == current.get("implementation_execution_id")
+                or receipt.get("execution_id") in current.get("implementation_execution_ids", ())):
             rejected.append("Independent roles reused the same execution")
             continue
         execution_ids.add(receipt.get("execution_id"))
@@ -80,7 +81,7 @@ def evaluate_gate(contract, current, receipts, judgments):
             if not isinstance(session_id, str) or not session_id:
                 blocked.append("Independent " + role + " receipt has no provider session id")
                 continue
-            if session_id in session_ids:
+            if session_id in session_ids or session_id in current.get("implementation_session_ids", ()):
                 rejected.append("Independent roles reused the same provider session")
                 continue
             session_ids.add(session_id)
@@ -496,6 +497,13 @@ class GateService:
         current['lead_review_sha256'] = lead_service.binding(task_id, stage_id)
         implementation = read_record(self.store.db, "implementation", task_id)["payload"]
         current["implementation_execution_id"] = (implementation or {}).get("execution_id")
+        from .candidate_capture import implementation_receipts
+        # Blocked attempts live apart from candidates; their sessions are not independent either.
+        implementations = implementation_receipts(self.store.db, task_id)
+        current["implementation_execution_ids"] = sorted({item["execution_id"] for item in implementations
+                                                          if isinstance(item.get("execution_id"), str)})
+        current["implementation_session_ids"] = sorted({item["session_id"] for item in implementations
+                                                        if isinstance(item.get("session_id"), str) and item["session_id"]})
         from .testing.adequacy import TestAdequacy
         quality_service=TestAdequacy(self.store)
         current['test_adequacy_sha256']=quality_service.binding(task_id,stage_id)

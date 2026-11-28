@@ -7,7 +7,7 @@ import re
 
 from .core import redact, validate_command_argv
 from .native_paths import logical_path, state_io
-from .runner import verify_receipt
+from .runner import verify_capture, verify_receipt
 from .state import encode, hash_value, identifier, read_record
 from .evidence.compact import expand_packet
 
@@ -266,7 +266,10 @@ def _proposal(store, task, plan, stage, snapshot):
     root = logical_path(receipt["artifact_root"])
     if not root.is_relative_to(logical_path(store.root / "tasks" / task["task_id"] / "sessions")):
         raise ValueError("Proposal receipt is outside this task's sessions")
-    verified = verify_receipt(receipt, require_current_policy=False)
+    # Older runs saved a terminal blocked attempt as the latest candidate. An
+    # authentic blocked capture proposed no edits; it is not a proposal gap.
+    blocked_attempt = not captured and receipt.get("status") == "BLOCKED"
+    verified = (verify_capture if blocked_attempt else verify_receipt)(receipt, require_current_policy=False)
     request_bytes = state_io(receipt["artifacts"]["request"]["path"]).read_bytes()
     if hashlib.sha256(request_bytes).hexdigest() != receipt["artifacts"]["request"]["sha256"]:
         raise ValueError("Proposal request changed after receipt verification")
@@ -278,6 +281,11 @@ def _proposal(store, task, plan, stage, snapshot):
         raise ValueError("Captured proposal stage differs")
     if request.get("role") != "implementation" or receipt.get("role") != "implementation":
         raise ValueError("Proposal role differs")
+    if blocked_attempt:
+        return {"status": "BLOCKED_ATTEMPT", "execution_id": verified["execution_id"], "blocker": verified["result"].get("blocker"),
+                "limitation": ("The latest implementation attempt ended blocked and proposed no edits. Older runtimes saved such "
+                               "an attempt over the stage's latest candidate, so edits an earlier candidate applied in this "
+                               "stage are not shown here; judge them from the source diff against the baseline")}
     if logical_path(request["project"]["root"]) != logical_path(store.repo) or request["project"].get("project_id") != store.project_id:
         raise ValueError("Proposal project/workspace differs")
     if "scope" in actual_stage and actual_stage["scope"] != stage["scope"]:

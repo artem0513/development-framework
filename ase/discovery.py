@@ -539,7 +539,7 @@ def discover_capabilities(project, *, scope, backend_config):
 
 def validate_discovery(payload):
     """Validate persistable discovery structure, without interpreting its claims."""
-    allowed = {"root", "generated_at", "git_repository", "scope", "resources", "dependencies", "candidate_checks", "stack", "tools", "skills", "selected_tools", "selected_skills", "limitations", "intake", "representations", "authorization_granted", "semantic_validation"}
+    allowed = {"root", "generated_at", "git_repository", "scope", "resources", "dependencies", "candidate_checks", "stack", "tools", "skills", "selected_tools", "selected_skills", "limitations", "intake", "representations", "binary_assets", "authorization_granted", "semantic_validation"}
     _object(payload, allowed, "discovery")
     if payload.get("authorization_granted", False) is not False or payload.get("semantic_validation", False) is not False:
         raise ValueError("Discovery cannot grant authorization or semantic validation")
@@ -584,6 +584,27 @@ def validate_discovery(payload):
             if not isinstance(item.get(key), str) or not re.fullmatch(r"[a-f0-9]{64}", item[key]):
                 raise ValueError("Invalid artifact representation hash")
         _text(item.get("method"), "representation.method")
+    declared_assets = set()
+    for item in _list(value.get("binary_assets", []), "binary_assets", 500):
+        # Native binary bytes (images, fonts) cannot be reviewed as packet text.
+        # The declaration discloses that limitation to independent reviewers;
+        # it never states that the bytes are correct.
+        _object(item, {"path", "sha256", "reason", "check_ids"}, "binary asset")
+        item["path"] = _scope_path(item.get("path"))
+        if item["path"] in declared_assets or item["path"] in represented:
+            raise ValueError("Binary assets must be distinct and must not also have a readable representation")
+        declared_assets.add(item["path"])
+        boundaries = [*value["scope"]["resources"], *resource_paths, *[dependency["path"] for dependency in value["dependencies"]]]
+        if not any(Path(item["path"]).is_relative_to(Path(path)) for path in boundaries):
+            raise ValueError("Binary asset must be a scoped resource")
+        if not isinstance(item.get("sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", item["sha256"]):
+            raise ValueError("Invalid binary asset hash")
+        _text(item.get("reason"), "binary_asset.reason")
+        if "check_ids" in item:
+            check_list = _list(item["check_ids"], "binary_asset.check_ids", 50)
+            for check_id in check_list:
+                _text(check_id, "binary_asset.check_id", 200)
+            item["check_ids"] = sorted(set(check_list))
     check_ids = set()
     for item in _list(value.get("candidate_checks"), "candidate_checks"):
         _object(item, {"id", "argv", "kind", "parser", "cwd", "source_refs", "selected", "requires_inspection"}, "candidate check")
@@ -739,6 +760,9 @@ def record_discovery(store, task_id, payload, *, expected_revision):
             bound_representation(store.repo, declaration)
         except (OSError, UnicodeError) as ex:
             raise ValueError("Artifact representation is unavailable: " + str(ex)) from ex
+    from .source_coverage import check_binary_asset
+    for declaration in value.get("binary_assets", []):
+        check_binary_asset(store.repo, declaration)
     db = store.db
     db.execute("BEGIN IMMEDIATE")
     try:
@@ -777,6 +801,15 @@ def record_discovery(store, task_id, payload, *, expected_revision):
                             if any(Path(item["artifact_path"]).is_relative_to(Path(path)) for path in boundaries)]
                 if retained:
                     value["representations"] = copy.deepcopy(retained)
+            if "binary_assets" not in value:
+                boundaries = [*scope["resources"], *[item["path"] for item in scope["dependencies"]]]
+                retained = [item for item in previous_value.get("binary_assets", [])
+                            if any(Path(item["path"]).is_relative_to(Path(path)) for path in boundaries)]
+                if retained:
+                    # Retained declarations keep their hash binding: changed
+                    # bytes stay a coverage gap until a fresh declaration. They
+                    # are kept as recorded; packets apply the current asset rule.
+                    value["binary_assets"] = copy.deepcopy(retained)
         previous_intake = previous_value.get("intake") if previous_value else None
         if previous_intake:
             if "intake" not in value:
@@ -803,6 +836,15 @@ def record_discovery(store, task_id, payload, *, expected_revision):
                         for source_id in replacement["source_refs"])
                     if (resolved or narrowed) and not evidence_changed:
                         raise ValueError("Resolving or narrowing a source gap requires new attributed evidence: " + gap["id"])
+        artifact_outputs = {item["path"] for item in task_contract.get("evidence", []) if item.get("kind") == "artifact"}
+        evidence_ids = {item["id"] for item in task_contract.get("evidence", [])}
+        for declaration in value.get("binary_assets", []):
+            if declaration["path"] in artifact_outputs:
+                raise ValueError("A required artifact deliverable needs a readable representation, not a binary asset declaration: "
+                                 + declaration["path"])
+            unknown_checks = sorted(set(declaration.get("check_ids", [])) - evidence_ids)
+            if unknown_checks:
+                raise ValueError("Binary asset check_ids must name contract evidence: " + ", ".join(unknown_checks))
         intake = value.get("intake", {})
         mapped_gaps = [gap for gap in [*intake.get("gaps", []), *intake.get("contradictions", [])]
                        if "blocking_stage_ids" in gap]

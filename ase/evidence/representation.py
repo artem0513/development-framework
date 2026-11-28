@@ -282,7 +282,8 @@ def known_sessions(store, task_id, stage_id, current, extra=()):
     """(execution ids, provider session ids) of every independent session already recorded for this gate."""
     from ..runner import verify_receipt
     from ..state import read_record
-    sessions, executions = set(), {current.get("implementation_execution_id")} - {None}
+    sessions = set(current.get("implementation_session_ids", ()))
+    executions = ({current.get("implementation_execution_id")} | set(current.get("implementation_execution_ids", ()))) - {None}
     adequacy = task_id + ":adequacy" + (":" + stage_id if stage_id else "")
     for kind, key in [("verification", task_id + ":ac"), ("verification", task_id + ":review"),
                       ("verification", adequacy), *extra]:

@@ -568,10 +568,8 @@ class TestAdequacy:
         others=[]
         for role in ('ac','review'):
             others.append(read_record(self.store.db,'verification',task_id+':'+role)['payload'])
-        others.append(read_record(self.store.db,'implementation',task_id)['payload'])
-        for row in self.store.db.execute("SELECT key,payload FROM runtime_records WHERE kind='stage_implementation'"):
-            if row['key'].startswith(task_id+':'):
-                others.append(decode_json(row['payload']))
+        from ..candidate_capture import implementation_receipts
+        others.extend(implementation_receipts(self.store.db,task_id))
         for other in others:
             if isinstance(other,dict) and (other.get('execution_id')==execution or other.get('session_id')==session):
                 raise ValueError('Adequacy reused another role execution or provider session')

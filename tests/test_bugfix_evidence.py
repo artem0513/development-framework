@@ -377,7 +377,9 @@ class BugfixPlanTests(existing.AdequacyFixture):
         self.assertFalse(result['needs_owner_input'])
         self.assertIn('investigat',result['next_action'].lower())
         self.assertEqual(self._candidate_invocations(trusted),[])
-        receipt=read_record(self.store.db,'stage_implementation','adequacy:code')['payload']
+        # A blocked attempt is kept apart from the latest candidate record.
+        self.assertIsNone(read_record(self.store.db,'stage_implementation','adequacy:code')['payload'])
+        receipt=read_record(self.store.db,'blocked_implementation','adequacy:code')['payload']
         self.assertIsNone(receipt['pid'])
         self.assertEqual(receipt['status'],'BLOCKED')
         self.assertTrue(verify_capture(receipt)['capture_only'])
@@ -392,6 +394,25 @@ class BugfixPlanTests(existing.AdequacyFixture):
             resumed=controller._run_stage(task,task['contract']['stages'][0],runner,adapter,resume=True)
         self.assertEqual(resumed['status'],'BLOCKED')
         self.assertIn('reconciliation',resumed['blocked_reasons'][0])
+        self.assertEqual(self._candidate_invocations(trusted),[])
+
+    def test_a_denied_launch_is_durable_before_its_capture_is_saved(self):
+        task,controller,runner,adapter,trusted=self._repair_execution()
+        build=adapter.build_invocation
+        def replace_before_spawn(*args,**kwargs):
+            self._replace_repair_plan('WORKAROUND')
+            return build(*args,**kwargs)
+        save=controller._save
+        class CrashAfterCapture(Exception):pass
+        def crash_after_capture(kind,key,payload):
+            if kind=='blocked_implementation':
+                raise CrashAfterCapture()
+            return save(kind,key,payload)
+        with patch.object(adapter,'build_invocation',side_effect=replace_before_spawn),patch.object(
+                controller,'_save',side_effect=crash_after_capture),self.assertRaises(CrashAfterCapture):
+            controller._run_stage(task,task['contract']['stages'][0],runner,adapter,resume=False)
+        # Resume must see the denial even though nothing after the capture was saved.
+        self.assertTrue(read_record(self.store.db,'cycle','adequacy:code')['payload']['launch_denied'])
         self.assertEqual(self._candidate_invocations(trusted),[])
 
     def test_workaround_saved_just_before_actual_spawn_prevents_model_invocation(self):
