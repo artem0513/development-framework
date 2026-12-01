@@ -170,6 +170,12 @@ class ProductionReasoningScenariosTests(unittest.TestCase):
         clean = {'disposition': 'pass'}
         self.assertEqual(score([{'findings': [{**cited, 'severity': 'P3'}], 'unverified_material': ['scope']}], clean),
                          {'found': None, 'false_positives': 1})
+        # A value repeated in several consumers: a finding at any listed place counts, one elsewhere does not.
+        places = {'disposition': 'block', 'path': ['src/c.py', 'src/b.py']}
+        self.assertEqual(score([{'findings': [elsewhere]}], places), {'found': True, 'false_positives': 0})
+        self.assertEqual(score([{'findings': [cited]}], places), {'found': False, 'false_positives': 1})
+        key = {'expected': [{'id': 'limit', 'path': ['src/c.py', 'src/b.py'], 'severity': 'P2'}], 'must_not_flag': []}
+        self.assertEqual(reviewer_evaluation.score_answer_key([{'findings': [elsewhere]}], key)['found'], ['limit'])
         rows = [{'case': 'c', 'number': 1, 'verified': True, 'payloads': [{'findings': [cited]}]},
                 {'case': 'c', 'number': 2, 'verified': True, 'payloads': [{'findings': []}]},
                 {'case': 'c', 'number': 3, 'verified': False, 'payloads': []}]
@@ -225,7 +231,7 @@ class ProductionReasoningScenariosTests(unittest.TestCase):
             selected = evaluation.capture(args)
         controller.assert_not_called()
         store.assert_not_called()
-        self.assertEqual(len(selected), 10)
+        self.assertEqual(len(selected), 13)
         self.assertFalse(list(args.output.rglob('*.sqlite3')))
         self.assertFalse((args.output / 'launch.json').exists())
         before = {path.name: path.read_bytes() for path in args.output.iterdir()}

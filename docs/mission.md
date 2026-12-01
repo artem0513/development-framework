@@ -564,6 +564,17 @@ Responsibilities:
 
 Do not send messages to external services without explicit authorization.
 
+## meeting-copilot
+
+Responsibilities:
+
+- Answer the owner briefly during a live call from a forked session that holds the work context.
+- Give ready-to-say reply lines in the call's language.
+- Track decisions, requested changes, questions, verified facts and corrections.
+- Produce a compact handoff that the main session applies to its work items.
+
+Stay read-only during the call unless the owner asks for a specific action. A handoff never authorizes sending messages or publishing.
+
 ## project-bootstrap
 
 Responsibilities:

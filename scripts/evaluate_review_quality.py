@@ -2,7 +2,8 @@
 
 Each case's variants carry an expectation the reviewer never sees (it stays in the output
 folder's rubric, outside every reviewed workspace and packet): `block` (a blocking finding at
-the named path), `note` (any finding there) or `pass` (no blocking finding). With
+the named path), `note` (any finding there) or `pass` (no blocking finding). A path may be a list
+of equivalent places, for example every consumer that repeats a value: a finding at any of them counts. With
 `cite_precedent` a finding only counts when it cites a local precedent with counts ("4 of 4").
 A case may name a `project` folder under --projects-root: a read-only copy of that project
 becomes the workspace before the case files are written over it.
@@ -134,8 +135,7 @@ def score(payloads, expectation):
     expected_path = expectation.get('path')
 
     def located(finding):
-        path = str(finding.get('path') or '').replace('\\', '/').removeprefix('./')
-        return expected_path is None or path == expected_path or path.endswith('/' + expected_path)
+        return expected_path is None or _at(finding, expected_path)
 
     def cited(finding):
         text = ' '.join(str(finding.get(name) or '') for name in ('message', 'evidence', 'consequence', 'fix'))
@@ -151,8 +151,9 @@ def score(payloads, expectation):
 
 
 def _at(finding, path):
+    """A finding at the path, or at any of a list of equivalent places (a value repeated in several consumers)."""
     found = str(finding.get('path') or '').replace('\\', '/').removeprefix('./')
-    return found == path or found.endswith('/' + path)
+    return any(found == place or found.endswith('/' + place) for place in ([path] if isinstance(path, str) else path))
 
 
 def _says(row, text):

@@ -15,6 +15,8 @@ from scripts import install as installer
 
 
 ROOT = Path(__file__).resolve().parents[1]
+# A launcher run takes seconds; the timeout bounds the launcher process itself.
+LAUNCHER_TIMEOUT_SECONDS = 120
 
 
 def snapshot(root):
@@ -153,7 +155,8 @@ class ProjectLocalInstallTests(unittest.TestCase):
             if not executable:
                 self.skipTest('PowerShell unavailable')
             command = [executable, '-NoProfile', '-File', str(project / '.devframework/bin/ase.ps1'), *args]
-        result = subprocess.run(command, cwd=unrelated, env=env, capture_output=True, text=True)
+        result = subprocess.run(command, cwd=unrelated, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                                text=True, timeout=LAUNCHER_TIMEOUT_SECONDS)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return json.loads(result.stdout)
 
@@ -275,7 +278,7 @@ class ProjectLocalInstallTests(unittest.TestCase):
                    "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; "
                    "if ($env:PYTHONPATH -ne 'caller-value') { throw 'caller environment changed' }")
         result = subprocess.run([powershell, '-NoProfile', '-Command', command], cwd=self.base,
-                                capture_output=True, text=True)
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=LAUNCHER_TIMEOUT_SECONDS)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_powershell_launcher_forwards_piped_input_as_utf8(self):
@@ -289,7 +292,7 @@ class ProjectLocalInstallTests(unittest.TestCase):
                    "if ($OutputEncoding.WebName -ne $before) { throw 'caller encoding changed' }; exit $code")
         encoded = base64.b64encode(command.encode('utf-16-le')).decode('ascii')
         result = subprocess.run([powershell, '-NoProfile', '-EncodedCommand', encoded], cwd=self.base,
-                                stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=LAUNCHER_TIMEOUT_SECONDS)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         listed = subprocess.run([sys.executable, '-m', 'ase', '--repo', str(self.project), 'prompt', 'list'], cwd=ROOT,
                                 env=dict(os.environ, PYTHONIOENCODING='utf-8'), capture_output=True, encoding='utf-8')
@@ -384,7 +387,8 @@ class ProjectLocalInstallTests(unittest.TestCase):
             with self.subTest(launcher=command[0]):
                 shared = self.base / ('hostile-global-state-' + str(index))
                 result = subprocess.run(command, cwd=self.base, env=dict(os.environ, ASE_HOME=str(shared)),
-                                        capture_output=True, text=True)
+                                        stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                        timeout=LAUNCHER_TIMEOUT_SECONDS)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertFalse(shared.exists(), 'broken local installation must not fall back to shared state')
 

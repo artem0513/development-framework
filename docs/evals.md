@@ -73,6 +73,50 @@ output directory each time. An independent grader compares each `final.json` wit
 source and `rubric.json`. Check the actual plan and owner question even when the decision label
 matches. Treat session or input failures separately from decision scores.
 
+## Real-task backtest
+
+Synthetic scenarios can miss a failure that real work shows. `scripts/eval/backtest.py` replays
+merged tasks of a real repository with two framework commits and asks whether the change made
+the implementer better or worse. The repository stays private: the manifest, tickets, diffs,
+transcripts and results live under the ignored `outputs/backtest/`, never in a tracked file.
+
+```powershell
+python -B scripts/eval/backtest.py check --manifest outputs/backtest-input/manifest.json
+python -B scripts/eval/backtest.py run --manifest outputs/backtest-input/manifest.json --old <commit> --new <commit> --runs 2 --judges 2 --budget-usd 300
+```
+
+The manifest names the local repository and, per task, an `id`, the `ticket` text (or a
+`ticket_file` next to the manifest), the `merged` commit, optionally the `parent` (default: its
+first parent), the lead's `review_items` and `allowed_commands` (Bash permission patterns such as
+`make build:*`; without them the implementer can read, edit and run read-only git only).
+
+- Blind implementer: every run gets a fresh copy holding only the parent's history (fetched by
+  commit id: no remote, tags, reflog, borrowed objects or merged commit), with the framework
+  installed project-locally from a detached checkout of the old or new commit. The first install
+  per version runs that commit's fixture tests, and a canary session must quote the installed
+  routing before any run starts. The merged diff is written to the output folder only when
+  judging starts. Git options that read or write outside the copy are denied, and a post-run
+  audit of the tool calls leaves out any run that reached a protected folder (the repositories,
+  the output folder or another run). This is CLI permissions plus an audit, not a sandbox.
+  `check` and `run` refuse a ticket that quotes a merged line.
+- Blind judge: a separate Claude session reads the ticket, the merged human diff, one candidate
+  diff with the implementer's reply (its folder name removed) and a plain parent checkout, never
+  the version. It scores solves, pattern, scope and regressions 0-2 each and grades fixed review
+  items (the manifest's, or extracted once per task from the merged diff) for a 0-10 score; the
+  rubric is `RUBRIC` in the script. Runs stopped by a time or cost limit are judged on what they left.
+- Verdicts: per task "better" or "worse" needs separated run scores, a mean difference of at least
+  one point and more than the judges' own spread; otherwise "no measurable difference". The
+  report says when the runs cannot reach significance (fewer than four per version for one task,
+  fewer than six tasks overall). Judges are Claude-family like the implementer, so this is not a
+  cross-family judgment.
+
+Runs and judgments are resumable: rerun the same command with the same `--output` (delete a run
+folder to repeat it), or add judges with `judge --output <folder> --judges 3`. `--budget-usd`
+stops new sessions once the folder's ledger reaches that much; `--session-budget-usd` caps each
+session. Each command works in a new folder inside `--work-root` (default: the system temp
+folder) and removes only that folder; it must be outside both repositories and the output, with
+no CLAUDE.md, CLAUDE.local.md, AGENTS.md or `.claude/` instructions above it.
+
 ## Review-quality evaluation set
 
 The decision evals above measure lead behaviour. Review quality has its own repeatable,

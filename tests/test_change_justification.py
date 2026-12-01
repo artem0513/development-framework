@@ -274,9 +274,13 @@ class ExtractAndRootTests(unittest.TestCase):
 class IntentAndConfigTests(unittest.TestCase):
     def test_intent_requires_defaults_and_a_one_line_problem(self):
         justification.validate_intent(INTENT)
-        for broken, needle in (({**INTENT, 'confirmed_by': {}}, 'problem, requirements and unchanged'),
+        justification.validate_intent({**INTENT, 'pattern': 'message -> raised by the guard: src/guards.py:5'})
+        for broken, needle in (({**INTENT, 'confirmed_by': {}}, 'problem, pattern, requirements and unchanged'),
                                ({**INTENT, 'unchanged': ['access']}, 'default categories'),
                                ({**INTENT, 'problem': 'two\nlines'}, 'one line'),
+                               ({**INTENT, 'pattern': 'limit ->\noptions class'}, 'intent.pattern is one line'),
+                               ({**INTENT, 'pattern': 'x' * (justification.MAX_PATTERN_CHARACTERS + 1)}, 'bounded'),
+                               ({**INTENT, 'pattern': ''}, 'bounded'),
                                ({**INTENT, 'requirements': [{'id': 'X1', 'text': 't'}]}, 'R1..Rn'),
                                ({**INTENT, 'requirements': [{'id': 'R1', 'text': 't', 'changes': ['colours']}]}, 'changes')):
             with self.subTest(needle=needle), self.assertRaisesRegex(ValueError, needle):
@@ -515,6 +519,59 @@ class SessionSchemaTests(unittest.TestCase):
         self.assertEqual(complexity['properties']['existing_mechanisms']['minItems'], 1)
         self.assertIn('workarounds', complexity['required'])
         self.assertEqual(base['required'], ['findings'])
+        self.assertIn('elsewhere', rows['items']['required'])
+        self.assertEqual(rows['items']['properties']['expected_elsewhere'], {'type': 'boolean'})
+        gaps = complexity['properties']['pattern_gaps']
+        self.assertIn('pattern_gaps', complexity['required'])
+        self.assertEqual(gaps['items']['properties']['kind']['enum'], list(sessions.PATTERN_GAPS))
+        self.assertEqual(gaps['items']['required'], ['hunk_id', 'kind', 'pattern', 'reason'])
+
+    def test_every_validator_asks_where_the_codebase_handles_the_concern(self):
+        for purpose in sessions.PURPOSES:
+            with self.subTest(purpose=purpose):
+                self.assertIn(sessions.ELSEWHERE, sessions.INSTRUCTIONS[purpose])
+                self.assertIn(sessions.IN_PLACE, sessions.INSTRUCTIONS[purpose])
+                self.assertIn('path:line', sessions.INSTRUCTIONS[purpose])
+
+    def test_blind_reader_places_a_hunk_elsewhere_only_with_a_cited_pattern(self):
+        hunk, = hunks_of('LIMIT = 10\n', 'LIMIT = 20\n', 'src/app/upload.ts')
+        entries = {hunk['id']: {'hunk': hunk['id'], **IMPLEMENTS}}
+
+        def judged(elsewhere, expected=True, approval=None):
+            row = {'hunk_id': hunk['id'], 'justification': 'R1', 'behaviour_changing': True, 'categories': [],
+                   'reason': 'r', 'expected_elsewhere': expected, 'elsewhere': elsewhere}
+            current = {key: {**entry, **({'owner_approval': approval} if approval else {})} for key, entry in entries.items()}
+            with patch.object(sessions, '_payload', return_value={'hunk_justifications': [row]}):
+                return sessions.blind_gate({'intent': INTENT}, current, [hunk], {})
+
+        cited = 'src/Options/UploadOptions.cs:7 holds every upload limit; the client reads it from settings.'
+        self.assertEqual(judged('', expected=False), [])
+        self.assertEqual(judged('The limit belongs in configuration.'), [])
+        self.assertEqual(judged('Keep the ratio at 1.5:1 like the others.'), [])
+        found = judged(cited)
+        self.assertEqual(len(found), 1)
+        self.assertIn('src/Options/UploadOptions.cs:7', found[0])
+        # A "no" that cites the inline precedent it follows is not a finding.
+        self.assertEqual(judged('No: src/digest.py:7 and src/feed.py:2 filter inline, so this is in place.', expected=False), [])
+        self.assertEqual(judged(cited, approval=APPROVAL), [])
+        legacy = {'hunk_id': hunk['id'], 'justification': 'R1', 'behaviour_changing': True, 'categories': [], 'reason': 'r'}
+        with patch.object(sessions, '_payload', return_value={'hunk_justifications': [legacy, {**legacy, 'elsewhere': cited}]}):
+            self.assertEqual(sessions.blind_gate({'intent': INTENT}, entries, [hunk], {}), [])
+
+    def test_complexity_pattern_gap_needs_a_cited_pattern_and_the_owner_can_decide_it(self):
+        gap = {'hunk_id': 'a#1', 'kind': sessions.PATTERN_GAPS[1], 'reason': 'Only the dialog checks the limit.'}
+        payload = {'existing_mechanisms': [], 'existing_alternatives': [], 'workarounds': [],
+                   'pattern_gaps': [{**gap, 'pattern': 'The server validates such rules.'},
+                                    {**gap, 'pattern': 'src/Api/UploadsController.cs:31 rejects oversized batches'}]}
+        with patch.object(sessions, '_payload', return_value=payload):
+            found, noted = sessions.complexity_gate({}, [])
+        self.assertEqual((len(found), noted), (1, []))
+        self.assertIn('UploadsController.cs:31', found[0])
+        self.assertIn(sessions.PATTERN_GAPS[1], found[0])
+        entries = {'a#1': {'hunk': 'a#1', 'reason': 'implements:R1', 'why': 'w', 'owner_approval': APPROVAL}}
+        with patch.object(sessions, '_payload', return_value=payload):
+            found, noted = sessions.complexity_gate({}, [], entries, None)
+        self.assertEqual((found, len(noted)), ([], 1))
 
     def test_complexity_counts_a_none_found_answer_with_explanation_as_no_finding(self):
         things = [{'hunk': 'a#1', 'kind': 'parameters', 'line': 'def f(a, b)'}, {'hunk': 'a#1', 'kind': 'types', 'line': 'class A'}]
@@ -555,12 +612,13 @@ PROVIDER = test_review_packet.PROVIDER.replace(
     " purpose = request['handoff'].get('purpose')\n"
     " if purpose == 'blind_justification':\n"
     "  payload['hunk_justifications'] = [{'hunk_id': row['id'], 'justification': 'R1', 'behaviour_changing': True,\n"
-    "   'categories': [], 'reason': 'The rename the ticket asks for.'} for row in request['handoff']['hunks']]\n"
+    "   'categories': [], 'reason': 'The rename the ticket asks for.', 'expected_elsewhere': False, 'elsewhere': ''}\n"
+    "   for row in request['handoff']['hunks']]\n"
     " if purpose == 'ticket_author_view':\n"
     "  payload['author_questions'] = [{'hunk_id': request['handoff']['hunks'][0]['id'], 'question': 'Why this file?'}]\n"
     " if purpose == 'complexity_review':\n"
     "  payload.update(existing_mechanisms=[{'item': n + 1, 'existing': 'none found', 'reason': 'searched'}\n"
-    "   for n in range(len(request['handoff']['new_things']))], existing_alternatives=[], workarounds=[])\n")
+    "   for n in range(len(request['handoff']['new_things']))], existing_alternatives=[], workarounds=[], pattern_gaps=[])\n")
 
 
 @unittest.skipUnless(shutil.which('git'), 'git required')

@@ -160,10 +160,25 @@ class HelperRuleTests(unittest.TestCase):
             self.assertIn("goes into the existing helper class of its domain", text)
             self.assertIn("not only duplicates", text)
             self.assertIn("search first and answer with the fact", text)
-        skills = {"skills/task-orchestrator/SKILL.md": ("Domain values go through the project's helpers", "Answer with the fact"),
+            # Only a plain internal status or kind value the sibling checks already compare inline stays inline.
+            self.assertIn("internal status or kind value that sibling checks already compare inline, with no constant or "
+                          "helper for it, stays inline (never a conversion or an external-system code or number)", text)
+        skills = {"skills/task-orchestrator/SKILL.md": ("Domain values go through the project's helpers", "Answer with the fact",
+                                                        "internal status or kind value that sibling checks already compare "
+                                                        "inline with no constant or helper",
+                                                        "a conversion or an external-system code or number is never exempt"),
                   "skills/independent-code-reviewer/SKILL.md": ("Domain values. In production code the diff adds",
-                                                                "the same conversion, its inverse or the same literal inlined more than once"),
-                  "skills/task-orchestrator/references/lead-critical-passes.md": ("sweeps the whole diff for domain conversions",)}
+                                                                "the same conversion, its inverse or the same literal inlined more than once",
+                                                                "internal status or kind value that sibling checks already compare "
+                                                                "inline with no constant or helper",
+                                                                "never a conversion or an external-system code or number"),
+                  "skills/task-orchestrator/references/lead-critical-passes.md": (
+                      "sweeps the whole diff for domain conversions", "domain's existing helper class",
+                      "internal status or kind its siblings compare inline with no constant or helper"),
+                  "skills/task-orchestrator/references/change-justification.md": (
+                      "plain internal status or kind literal", "no constant or helper exists for it",
+                      "never a conversion or an", "external-system code or number).",
+                      "compare inline, with no constant or helper for it, is not such a value")}
         for path, phrases in skills.items():
             text = (ROOT / path).read_text(encoding="utf-8")
             for phrase in phrases:

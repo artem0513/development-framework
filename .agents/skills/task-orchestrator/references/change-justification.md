@@ -8,6 +8,31 @@ solves it. Add something new (a type, layer, parameter, flag, branch or endpoint
 existing is sufficient, and say why it is not. Every line in the diff must be one the ticket author
 would understand and accept from the ticket alone.
 
+Discover how the codebase handles the concern before designing. Classify it (a tunable value or
+limit, a permission, a validation rule, a message, a data filter, a mapping) and read two or three
+places where the codebase already handles the same class. Follow that pattern: where such values
+live (an options class, app configuration, constants), how they reach other tiers (a settings
+endpoint or service), which tier enforces the rule (server, client or both) and where defaults are
+set (a shared component, an options default).
+- Cross-tier: when the ticket concerns a rule a user can bypass by calling the server directly (a
+  limit, a permission, a validation), check how the server enforces the same condition today. A
+  client-only change is incomplete unless the server already enforces the rule or the ticket
+  explicitly limits the scope to the client. Where the server has no such check yet, the plan names
+  the new server check, so the owner approves that new refusal with the plan.
+- Single source: a value used in several places is defined once, at the source the pattern
+  dictates, with one unit end to end; never repeated per consumer. A plain internal status or kind
+  its siblings compare inline, with no constant or helper for it, is not such a value.
+- "Fully solves" includes the tiers and configuration the pattern requires: small does not mean
+  client-only or hardcoded. When the pattern for the class is an inline condition at the producer,
+  the change is that inline condition, with the plain internal status or kind literal its sibling
+  checks already compare inline (no constant or helper exists for it; never a conversion or an
+  external-system code or number).
+- A condition derived from an existing mapping or other single source of truth fits the codebase;
+  it is not over-engineering. Changing a shared helper's contract (a throw that now returns null, a
+  new return value its other callers see) still needs the ticket or the pattern as its reason.
+- Discovery is read-only and short: a few searches and the two or three references. It adopts
+  what exists and never by itself justifies a new abstraction.
+
 You have judgment and are held accountable for the result. You may:
 - ask the ticket author when something is unclear;
 - propose a larger or smaller solution as an open decision for the owner, never silently in the diff.
@@ -28,10 +53,15 @@ on (`change_justification: {"version": 1}`); the quick lane takes `--intent FILE
 ```json
 "intent": {
   "problem": "Who is harmed, what happens, through which entry point (one line).",
+  "pattern": "upload limit -> options class + settings endpoint, server check: src/a.cs:12, src/b.cs:40, src/c.ts:8",
   "requirements": [{"id": "R1", "text": "A behaviour change the ticket asks for."}],
   "unchanged": ["access", "visibility", "order", "messages", "signatures", "shared_files"]
 }
 ```
+
+- `pattern` records the discovery in one line: `<class> -> <where the codebase handles it>`, with
+  two or three references (`path:line`), or `none found` with where you looked. The validators do
+  not see it; they find the pattern themselves.
 
 - `requirements` hold only the behaviour changes the ticket asks for. A requirement that itself
   changes an unchanged category names it in `changes` (`"changes": ["messages"]` for "show this
@@ -79,22 +109,31 @@ outside the repository or in an ignored folder (it is not part of the diff):
    `similar_line_ratio` (0.5-1; 1 means only exact moves count as reordering); and the complexity
    counters `new_types`, `new_flags`, `new_conditions`, `new_endpoints`, `new_extension_points`.
 2. **Blind reader** (session): explains each hunk from the ticket alone. `cannot justify`
-   (unrequested restructuring included) is a finding; so is a mismatch with the ledger.
+   (unrequested restructuring included) is a finding; so is a mismatch with the ledger. It also
+   asks whether the codebase owner would expect the hunk's value or rule to live, or be enforced,
+   elsewhere given the existing pattern for that class; a yes (`expected_elsewhere`) with a cited
+   `path:line` in `elsewhere` is a finding, a yes without a citation or a cited no is not.
 3. **Ablation** (`ase task ablate TASK`): reverts each ledger chain, and each chain member alone,
    in a disposable copy and reruns the acceptance checks. A hunk the checks pass without is
    unnecessary. What no
    automated check covers is recorded as `coverage_gap` and reported. Ablation is relative to the
    task's own tests.
-4. **Ticket-author view** (session): asks the most uncomfortable questions about the diff. Answer
+4. **Ticket-author view** (session): asks the most uncomfortable questions about the diff,
+   including "would the codebase owner expect this value or rule to live or be enforced elsewhere?"
+   when it can cite the existing pattern as `path:line`. Answer
    each with `ase task author-answers TASK --file answers.json` (`grounds`: the hunk's own `Rk`
    or an owner approval). An ungrounded question blocks; the questions and answers go
    into the final report.
 5. **Complexity and workarounds**: a script counts what is new (types, exceptions, parameters,
    flags, conditions, endpoints, extension points); a session cites an existing mechanism that
    could replace each, and flags workarounds (a consumer compensating for a source fault, a flag
-   that compensates for the change's own side effect, a symptom patched instead of its cause). A
-   finding the owner decides otherwise is recorded as `owner_approval` on that hunk's entry and
-   reported, not blocking.
+   that compensates for the change's own side effect, a symptom patched instead of its cause). It
+   also flags pattern gaps, each citing the existing pattern as `path:line`: a value hardcoded or
+   repeated where the codebase has a configuration or settings pattern for its class, and a rule
+   enforced on one tier where the pattern enforces it on the server too. A condition derived from
+   an existing mapping or single source of truth is reuse, not a finding. A finding the owner
+   decides otherwise is recorded as `owner_approval` on that hunk's entry and reported, not
+   blocking.
 
 Fix each finding yourself, or raise it openly to the owner, then validate again. A human sees the
 PR only after every validator passes.
@@ -109,4 +148,7 @@ PR only after every validator passes.
 - an edit to a controller base, root component, shared guard or job infrastructure in a feature task;
 - a role added to another area's endpoint instead of a thin endpoint in the owning area's controller;
 - a new mechanism for an unclear message, built before locating where the exact string is produced;
+- a value repeated as a literal in each consumer where the codebase keeps values of its class in
+  configuration exposed to other tiers, or a rule enforced on one tier where the codebase enforces
+  such rules on the server;
 - handling of an edge case (partial results, new UI states) the ticket did not name and the change did not introduce.

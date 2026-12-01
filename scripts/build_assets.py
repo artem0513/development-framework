@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT))
 OWNED_SKILLS = (
     'task-orchestrator', 'task-intake', 'task-discovery', 'project-context-manager',
     'project-bootstrap', 'independent-ac-verifier', 'independent-code-reviewer',
-    'quality-gate', 'communication-assistant', 'time-reporter', 'gh-fix-ci',
+    'quality-gate', 'communication-assistant', 'time-reporter', 'gh-fix-ci', 'meeting-copilot',
 )
 ROLES = {'ase-implementer': 'task-orchestrator', 'ase-ac-verifier': 'independent-ac-verifier',
          'ase-code-reviewer': 'independent-code-reviewer'}
@@ -42,8 +42,10 @@ SHARED_RULES = ('Obey the workspace\'s framework instruction file (AGENTS.md, AG
                 'counts when it is itself the requirement. Each new domain conversion or magic value (date/code formats, '
                 'units, external-system numbers or keys) uses an existing helper or constant, goes into the existing '
                 'helper class of its domain, or becomes a named constant with a reason; self-checks, reviews and cleanup '
-                'passes check every one, not only duplicates. When asked whether something exists, search first and '
-                'answer with the fact. ')
+                'passes check every one, not only duplicates. A plain internal status or kind value that sibling checks '
+                'already compare inline, with no constant or helper for it, stays inline (never a conversion or an '
+                'external-system code or number). When asked whether something exists, search '
+                'first and answer with the fact. ')
 READ_ONLY_ROLES = ('ase-ac-verifier', 'ase-code-reviewer')
 READ_ONLY_RULE = 'Stay read-only: do not edit, create or delete files; use the shell only for inspection, tests and ase commands. '
 # Codex custom agents cannot narrow sandbox_mode (the parent session's policy applies), so only the rule above.
@@ -56,7 +58,7 @@ MIRRORS = {'agents': '.codex/agents', 'templates/agents/claude': '.claude/agents
 def descriptions(root=ROOT):
     found = {path.parent.name for path in (root / 'skills').glob('*/SKILL.md')}
     if found != set(OWNED_SKILLS):
-        raise ValueError('Canonical skills must contain exactly the 11 owned entrypoints')
+        raise ValueError('Canonical skills must contain exactly the 12 owned entrypoints')
     result = {}
     for skill in OWNED_SKILLS:
         text = (root / 'skills' / skill / 'SKILL.md').read_text(encoding='utf-8')

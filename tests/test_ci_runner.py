@@ -116,6 +116,27 @@ class CanonicalTestRunnerTests(unittest.TestCase):
         durations = json.loads((self.base / "outputs" / "test-durations.json").read_text(encoding="utf-8"))
         self.assertEqual(set(durations), {"test_pass.py", "test_fail.py", "test_temp.py"})
 
+    def test_tests_never_wait_on_the_callers_open_input(self):
+        # A PowerShell launcher under test reads piped input to its end; an inherited open pipe hung the run.
+        self.write_test("test_input.py", " def test_input_is_closed(self):\n"
+            "  import sys\n  self.assertEqual(sys.stdin.read(), '')\n")
+        for args in ((), ("--parallel", "1", "--logs", "logs")):
+            with self.subTest(args=args):
+                process = subprocess.Popen([sys.executable, "-B", str(RUNNER), *args], cwd=self.base,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                try:
+                    returncode = process.wait(timeout=30)  # the caller's input stays open the whole time
+                    output = process.stdout.read()
+                finally:
+                    if process.poll() is None:
+                        if os.name == "nt":
+                            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True)
+                        process.kill()
+                        process.wait(timeout=10)
+                    process.stdin.close()
+                    process.stdout.close()
+                self.assertEqual(returncode, 0, output)
+
     def test_stale_group_summary_cannot_report_tests_that_never_ran(self):
         self.write_test("test_exit.py", " def test_exit(self): os._exit(0)\n")
         self.write_test("test_never.py", " def test_never(self): self.fail('never reached')\n")

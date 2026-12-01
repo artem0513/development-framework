@@ -48,7 +48,7 @@ MODULES = (
         'testing/__init__.py testing/execution.py', 'bun_counts command_log_paths secret_execution ci_runner',
         ('storage','tasks','discovery','execution')),
     _module('review', 'Run independent acceptance and review sessions against current evidence.',
-        'review/__init__.py review/service.py review/schema.py review/blind.py review/examples.py review/hunks.py review/justification.py review/justification_sessions.py review/ablation.py review/complexity.py usage.py findings.py ci_check.py prompts.py report_md.py finish.py quick.py', 'stage_history revision_history audit_prerequisite usage findings ci_check agent_hooks report_md eval_suite replica_eval_fixture scope_eval_fixture helper_eval_fixture finish review_schema quick blind_review change_justification',
+        'review/__init__.py review/service.py review/schema.py review/blind.py review/examples.py review/hunks.py review/justification.py review/justification_sessions.py review/ablation.py review/complexity.py usage.py findings.py ci_check.py prompts.py report_md.py finish.py quick.py', 'stage_history revision_history audit_prerequisite usage findings ci_check agent_hooks report_md eval_suite replica_eval_fixture scope_eval_fixture helper_eval_fixture backtest_eval finish review_schema quick blind_review change_justification',
         ('tasks','evidence','backends','test-design'), ('independent-ac-verifier','independent-code-reviewer')),
     _module('lead-review', 'Original-main-bot whole-task critiques, approved requirements and capture recovery.',
         'lead_review.py lead_inputs.py', 'lead_review lead_review_crash lead_review_integration lead_inputs',
@@ -82,8 +82,8 @@ MODULES = (
         'publishing.py transfer.py doctor.py', 'publishing_v2 publishing_observed_inputs transfer portable_install project_install project_local_install private_install ci_inspector public_content',
         ('storage','tasks','evidence','memory'), ('project-bootstrap','gh-fix-ci')),
     _module('coordination', 'CLI and workflow manager joining modules in the approved stage order.',
-        '__init__.py __main__.py workflow.py modules.py coordinator.py', 'cli_v2 workflow_v2 workflow_scenarios module_boundaries reasoning_rule_installation coordinator_events binary_asset_recovery bugfix_evidence',
-        ('tasks','discovery','implementation','testing','review','reporting','delegation','recovery'), ('task-orchestrator',)),
+        '__init__.py __main__.py workflow.py modules.py coordinator.py', 'cli_v2 workflow_v2 workflow_scenarios module_boundaries reasoning_rule_installation coordinator_events binary_asset_recovery bugfix_evidence meeting_copilot',
+        ('tasks','discovery','implementation','testing','review','reporting','delegation','recovery'), ('task-orchestrator','meeting-copilot')),
     # core.py holds shared runtime used by v2 (execute, redact, protected paths, test counts, command
     # validation) plus LocalRecords (time, decisions, session summaries, read-only v1 history). The v1
     # execution engine was retired; new v2 features go elsewhere, only shared helpers stay here.

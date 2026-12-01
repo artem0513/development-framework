@@ -461,8 +461,10 @@ OUT_OF_SCOPE_RULE = ('A defect outside the ticket that this change did not cause
                      'code counts when it is itself the requirement. ')
 HELPER_RULE = ('Each new domain conversion or magic value (date/code formats, units, external-system numbers or keys) '
                'uses an existing helper or constant, goes into the existing helper class of its domain, or becomes a named '
-               'constant with a reason; self-checks, reviews and cleanup passes check every one, not only duplicates. When '
-               'asked whether something exists, search first and answer with the fact. ')
+               'constant with a reason; self-checks, reviews and cleanup passes check every one, not only duplicates. A plain '
+               'internal status or kind value that sibling checks already compare inline, with no constant or helper '
+               'for it, stays inline (never a conversion or an external-system code or number). '
+               'When asked whether something exists, search first and answer with the fact. ')
 
 
 # The owner's short project hints, kept in one local file and copied into every routing block.

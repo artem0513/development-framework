@@ -410,8 +410,8 @@ def parser():
     quick.add_argument("--summary", required=True, help="Planned change in one or two sentences")
     quick.add_argument("--user-message-ref", required=True)
     quick.add_argument("--backend", default="claude", choices=("codex", "claude", "copilot"))
-    quick.add_argument("--intent", required=True, help="Path to the intent contract JSON file: problem, requirements R1..Rn, "
-                       "unchanged (see references/change-justification.md)")
+    quick.add_argument("--intent", required=True, help="Path to the intent contract JSON file: problem, pattern, requirements "
+                       "R1..Rn, unchanged (see references/change-justification.md)")
     quick.add_argument("--base", help="Default branch; refuses the quick lane if the branch is already over its budget")
     finish = task.add_parser("finish", help="Before push/PR: gate + clean tree + ci-check + PR body in one answer")
     finish.add_argument("task_id")

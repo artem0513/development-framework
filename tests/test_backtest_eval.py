@@ -1,0 +1,595 @@
+"""The real-task backtest harness (scripts/eval/backtest.py) on synthetic repositories with a fake Claude CLI.
+
+No model is called: a stand-in CLI edits files and returns judge results, and a stand-in framework installs a
+marker. The tests check the blind setup (parent history only, no merged commit, no version in the judge
+packet), the install of each framework commit, diff collection, scoring, verdicts and the input checks."""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts' / 'eval'))
+import backtest  # noqa: E402
+
+INSTALLER = '''
+import argparse, json, pathlib
+parser = argparse.ArgumentParser()
+parser.add_argument('--project'); parser.add_argument('--project-local', action='store_true')
+parser.add_argument('--target', action='append')
+args = parser.parse_args()
+root = pathlib.Path(args.project)
+version = pathlib.Path(__file__).resolve().parents[1].joinpath('VERSION').read_text().strip()
+instructions = root / 'CLAUDE.local.md'
+instructions.write_text('<!-- managed begin -->\\nThis workspace explicitly adopts DevelopmentFramework for managed '
+                        'tasks, version ' + version + '.\\n<!-- managed end -->\\n')
+skill = root / '.claude' / 'skills' / 'demo' / 'SKILL.md'
+skill.parent.mkdir(parents=True, exist_ok=True)
+skill.write_text(version)
+with (root / '.git' / 'info' / 'exclude').open('a') as stream:
+    stream.write('/CLAUDE.local.md\\n/.claude/skills/demo/\\n')
+print(json.dumps({'targets': args.target, 'update_status': 'COMPLETE', 'doctor': {'failing': [], 'unavailable': []},
+                  'instruction_files': {'claude': str(instructions)}}))
+'''
+
+FAKE_CLI = '''
+import json, os, pathlib, subprocess, sys, uuid
+args, prompt = sys.argv[1:], sys.stdin.read()
+log = os.environ.get('FAKE_LOG')
+
+def note(row):
+    # One file per call: concurrent appends to one file can lose lines on Windows.
+    if log:
+        pathlib.Path(log, uuid.uuid4().hex + '.json').write_text(json.dumps(row), encoding='utf-8')
+
+def result(**fields):
+    print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'total_cost_usd': 0.01,
+                      'num_turns': 1, 'session_id': 'fake', **fields}))
+
+if '--version' in args:
+    print('0.0 (fake)')
+elif '--json-schema' in args:
+    schema = json.loads(args[args.index('--json-schema') + 1])
+    packet = pathlib.Path(args[args.index('--add-dir') + 1])
+    note({'kind': 'judge', 'cwd': os.getcwd(), 'files': sorted(path.name for path in packet.iterdir()),
+          'text': '\\n'.join(path.read_text(encoding='utf-8') for path in sorted(packet.iterdir())),
+          'prompt': prompt, 'framework_in_cwd': pathlib.Path('CLAUDE.local.md').exists()})
+    if os.environ.get('FAKE_JUDGE_ESCAPE'):
+        print(json.dumps({'type': 'assistant', 'message': {'content': [
+            {'type': 'tool_use', 'id': 'look', 'name': 'Read', 'input': {'file_path': os.environ['FAKE_JUDGE_ESCAPE']}}]}}))
+    if 'pattern_class' in schema['properties']:
+        result(structured_output={'pattern_class': 'limit -> settings', 'items': [
+            {'item': 'The limit comes from the settings', 'evidence': 'app/settings.py:1'}]})
+    else:
+        items = json.loads((packet / 'review-items.json').read_text(encoding='utf-8'))
+        good = 'SETTINGS' in (packet / 'candidate.diff').read_text(encoding='utf-8')
+        criterion = lambda value: {'reason': 'app/limits.py:1', 'score': value}
+        result(structured_output={'solves': criterion(2), 'pattern': criterion(2 if good else 0),
+                                  'review_items': [{'id': item['id'], 'evidence': 'app/limits.py:1',
+                                                    'status': 'covered' if good else 'missed'} for item in items],
+                                  'scope': criterion(2), 'regressions': criterion(2), 'summary': 'graded'})
+else:
+    print(json.dumps({'type': 'system', 'subtype': 'init', 'model': 'fake-model', 'skills': ['task-orchestrator']}))
+    routing = next(line for line in pathlib.Path('CLAUDE.local.md').read_text().splitlines() if 'Development' in line)
+    version = 'new' if 'version new' in routing else 'old'
+    if 'quote the first' in prompt:
+        answer = 'UNKNOWN' if os.environ.get('FAKE_CANARY') == 'fail' else ' '.join(routing.split()[:8])
+        result(result=answer)
+    else:
+        merged = subprocess.run(['git', 'cat-file', '-e', os.environ['FAKE_MERGED'] + '^{commit}'],
+                                capture_output=True).returncode == 0
+        note({'kind': 'implement', 'cwd': os.getcwd(), 'prompt': prompt, 'merged_visible': merged, 'version': version,
+              'parent_session_variable': 'CLAUDE_CODE_SESSION_ID' in os.environ,
+              'auto_memory_disabled': os.environ.get('CLAUDE_CODE_DISABLE_AUTO_MEMORY') == '1'})
+        target = pathlib.Path('app/limits.py')
+        if version == 'new':
+            target.write_text('from app.settings import SETTINGS\\nMAX_ITEMS = SETTINGS["max_items"]\\n')
+            pathlib.Path('app/settings.py').write_text('SETTINGS = {"max_items": 50}\\n')
+        else:
+            target.write_text('MAX_ITEMS = 50\\n')
+        if os.environ.get('FAKE_TOUCH_ARM') == version:
+            pathlib.Path('.claude/skills/demo/SKILL.md').write_text('edited by the run')
+        print(json.dumps({'type': 'assistant', 'message': {'content': [
+            {'type': 'tool_use', 'id': 'edit', 'name': 'Edit', 'input': {'file_path': 'app/limits.py'}}]}}))
+        if os.environ.get('FAKE_ESCAPE_ARM') == version:
+            print(json.dumps({'type': 'assistant', 'message': {'content': [
+                {'type': 'tool_use', 'id': 'peek', 'name': 'Read', 'input': {'file_path': os.environ['FAKE_ESCAPE']}}]}}))
+        sys.stdout.flush()
+        if os.environ.get('FAKE_SLEEP_ARM') == version:
+            import time
+            time.sleep(120)
+        if os.environ.get('FAKE_CRASH_ARM') == version:
+            sys.exit(1)
+        if os.environ.get('FAKE_FAIL_ARM') == version:
+            result(result='Stopped at the cost limit.', is_error=True, subtype='error_max_budget_usd')
+        else:
+            result(result='Raised the limit in ' + os.getcwd() + '.')
+'''
+
+TICKET = 'Raise the item limit from 10 to 50 for every entry point.'
+
+
+class Fixture:
+    def __init__(self, root):
+        self.root = Path(root)
+        self.hooks = self.root / 'no-hooks'
+        self.target = self.root / 'target'
+        self.parent = self.commit(self.target, {'app/limits.py': 'MAX_ITEMS = 10\n',
+                                                'app/settings.py': 'SETTINGS = {"max_items": 10}\n',
+                                                'api/handler.py': 'from app.limits import MAX_ITEMS\n'}, 'Start')
+        self.merged = self.commit(self.target, {
+            'app/limits.py': 'from app.settings import SETTINGS\nMAX_ITEMS = SETTINGS["max_items"]\n',
+            'app/settings.py': 'SETTINGS = {"max_items": 50}\n'}, 'Read the item limit from the settings')
+        self.later = self.commit(self.target, {'README.md': 'Later work.\n'}, 'Later')
+        self.framework = self.root / 'framework'
+        self.old = self.commit(self.framework, {'VERSION': 'old\n', 'scripts/install.py': INSTALLER}, 'Old policy')
+        self.new = self.commit(self.framework, {'VERSION': 'new\n'}, 'New policy')
+        self.cli = self.root / 'fake_claude.py'
+        self.cli.write_text(FAKE_CLI, encoding='utf-8')
+        self.log = self.root / 'fake-log'
+        self.log.mkdir()
+
+    def git(self, cwd, *args):
+        return subprocess.run(['git', '-c', 'core.autocrlf=false', '-c', 'user.name=Fixture', '-c',
+                               'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', '-c',
+                               'core.hooksPath=' + str(self.hooks), *args],
+                              cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, repo, files, message):
+        if not repo.exists():
+            repo.mkdir(parents=True)
+            self.git(repo, 'init', '-q', '-b', 'main')
+        for relative, content in files.items():
+            path = repo / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding='utf-8', newline='\n')
+        self.git(repo, 'add', '-A')
+        self.git(repo, 'commit', '-q', '-m', message)
+        return self.git(repo, 'rev-parse', 'HEAD')
+
+    def manifest(self, tasks=None, name='manifest.json'):
+        path = self.root / name
+        path.write_text(json.dumps({'repository': str(self.target), 'tasks': tasks or [
+            {'id': 't1', 'ticket': TICKET, 'merged': self.merged},
+            {'id': 't2', 'ticket': TICKET, 'merged': self.merged,
+             'review_items': ['The limit is read from the settings', 'One default for the limit']}]}),
+            encoding='utf-8')
+        return path
+
+    def logged(self, kind):
+        rows = [json.loads(path.read_text(encoding='utf-8')) for path in self.log.glob('*.json')]
+        return [row for row in rows if row['kind'] == kind]
+
+
+def run_main(*argv):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = backtest.main([str(arg) for arg in argv])
+    return code, out.getvalue(), err.getvalue()
+
+
+class BacktestEndToEnd(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.fx = Fixture(self.temp.name)
+        self.env = mock.patch.dict(os.environ, {'FAKE_LOG': str(self.fx.log), 'FAKE_MERGED': self.fx.merged,
+                                                'CLAUDE_CODE_SESSION_ID': 'parent-session'})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.output = self.fx.root / 'out'
+        self.work = self.fx.root / 'work'
+
+    def run_backtest(self, *extra, runs=2, manifest=None):
+        return run_main('run', '--manifest', manifest or self.fx.manifest(), '--old', self.fx.old, '--new', self.fx.new,
+                        '--runs', runs, '--judges', 1, '--workers', 2, '--output', self.output, '--work-root', self.work,
+                        '--claude', self.fx.cli, '--framework-source', self.fx.framework, *extra)
+
+    def runs(self):
+        return {path.parent.name: json.loads(path.read_text(encoding='utf-8'))
+                for path in self.output.glob('runs/*/run.json')}
+
+    def summary(self):
+        return json.loads((self.output / 'summary.json').read_text(encoding='utf-8'))
+
+    def test_blind_runs_install_each_version_and_judges_without_the_version(self):
+        code, out, err = self.run_backtest()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(list(self.work.iterdir()), [], 'only the fresh work folder is created and removed')
+        implementer = self.fx.logged('implement')
+        self.assertEqual(len(implementer), 8)
+        for row in implementer:
+            self.assertFalse(row['merged_visible'], 'the merged commit must not reach the implementer')
+            self.assertIn(TICKET, row['prompt'])
+            self.assertNotIn('SETTINGS["max_items"]', row['prompt'])
+            self.assertFalse(row['parent_session_variable'])
+            self.assertTrue(row['auto_memory_disabled'])
+            self.assertFalse(backtest.inside(row['cwd'], self.fx.target))
+            for secret in ('t1', 't2', self.fx.old, self.fx.new):
+                self.assertNotIn(secret, Path(row['cwd']).relative_to(self.work).as_posix(),
+                                 'task ids and commits stay out of session paths')
+        runs = self.runs()
+        self.assertEqual(len(runs), 8)
+        for rid, run in runs.items():
+            diff = (self.output / 'runs' / rid / 'candidate.diff').read_text(encoding='utf-8')
+            self.assertEqual((run['status'], run['escapes'], run['framework_paths_touched']), ('ok', [], []))
+            self.assertNotIn('CLAUDE.local.md', diff)
+            self.assertNotIn('.claude/skills', diff)
+            self.assertEqual('SETTINGS' in diff, run['arm'] == 'new', 'each run used its own framework version')
+            self.assertEqual(run['install']['update_status'], 'COMPLETE')
+        grades = [row for row in self.fx.logged('judge') if 'review-items.json' in row['files']]
+        self.assertEqual(len(grades), 8)
+        implementer_folders = [row['cwd'] for row in implementer]
+        for row in grades:
+            self.assertEqual(row['files'], ['candidate-reply.md', 'candidate.diff', 'reference.diff', 'review-items.json',
+                                            'ticket.md'])
+            self.assertFalse(row['framework_in_cwd'], 'judges read a plain parent checkout')
+            self.assertIn('<working copy>', row['text'], 'the reply reaches judges without its run folder')
+            for secret in [*runs, *implementer_folders, self.fx.old, self.fx.new, 'version old', 'version new']:
+                self.assertNotIn(secret, row['prompt'] + row['text'])
+        self.assertEqual(json.loads((self.output / 'tasks/t1/items.json').read_text(encoding='utf-8'))['source'], 'extracted')
+        self.assertEqual(json.loads((self.output / 'tasks/t2/items.json').read_text(encoding='utf-8'))['source'], 'manifest')
+        summary = self.summary()
+        for task_id in ('t1', 't2'):
+            task = summary['tasks'][task_id]
+            self.assertEqual((task['versions']['old']['mean'], task['versions']['new']['mean']), (6.0, 10.0))
+            self.assertEqual((task['versions']['old']['pattern'], task['versions']['new']['pattern']), (0.0, 2.0))
+            self.assertEqual(task['verdict'], 'better')
+            self.assertIn('too small to tell', task['sample'])
+        self.assertEqual(summary['tasks']['t2']['versions']['old']['missed_items'], 2.0)
+        self.assertIn('too small to tell', summary['overall']['sample'])
+        self.assertEqual(summary['sessions'], {'canary': 2, 'implement': 8, 'items': 1, 'judge': 8})
+        self.assertAlmostEqual(summary['cost_usd'], 0.19)
+        report = (self.output / 'report.md').read_text(encoding='utf-8')
+        self.assertIn('| t1 |', report)
+        self.assertIn('Claude-family', report)
+
+    def test_a_partial_output_resumes_in_a_fresh_work_root_and_more_judges_can_be_added(self):
+        self.assertEqual(self.run_backtest()[0], 0)
+        redo = next(iter(self.runs()))
+        for folder in [self.output / 'runs' / redo, *self.output.glob(f'judgments/{redo}-*')]:
+            backtest.remove_tree(folder)
+        code, out, err = self.run_backtest()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(len(self.fx.logged('implement')), 9, 'only the missing run is repeated')
+        self.assertEqual(self.runs()[redo]['status'], 'ok')
+        self.assertEqual(len(list(self.output.glob('judgments/*/grade.json'))), 8)
+        code, out, err = run_main('judge', '--output', self.output, '--judges', 2, '--work-root', self.work,
+                                  '--claude', self.fx.cli, '--framework-source', self.fx.framework)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(len(list(self.output.glob('judgments/*/grade.json'))), 16)
+        code, out, err = run_main('run', '--manifest', self.fx.manifest(), '--old', self.fx.new, '--new', self.fx.old,
+                                  '--output', self.output, '--work-root', self.work, '--claude', self.fx.cli,
+                                  '--framework-source', self.fx.framework)
+        self.assertEqual(code, 2)
+        self.assertIn('holds another backtest', err)
+
+    def test_runs_stopped_by_a_limit_are_judged_and_runs_that_leave_their_copy_are_not(self):
+        manifest = self.fx.manifest([{'id': 't1', 'ticket': TICKET, 'merged': self.fx.merged}])
+        with mock.patch.dict(os.environ, {'FAKE_SLEEP_ARM': 'old', 'FAKE_FAIL_ARM': 'new'}):
+            code, out, err = self.run_backtest('--session-timeout', 5, runs=1, manifest=manifest)
+        self.assertEqual(code, 0, out + err)
+        versions = self.summary()['tasks']['t1']['versions']
+        self.assertEqual((versions['old']['timeout'], versions['old']['judged']), (1, 1))
+        self.assertEqual((versions['new']['failed'], versions['new']['judged']), (1, 1))
+        self.assertIn('timeout 1', (self.output / 'report.md').read_text(encoding='utf-8'))
+
+        backtest.remove_tree(self.output)
+        with mock.patch.dict(os.environ, {'FAKE_ESCAPE_ARM': 'old', 'FAKE_TOUCH_ARM': 'new',
+                                          'FAKE_ESCAPE': str(self.fx.target / 'app' / 'limits.py')}):
+            code, out, err = self.run_backtest(runs=1, manifest=manifest)
+        self.assertEqual(code, 0, out + err)
+        runs = {run['arm']: run for run in self.runs().values()}
+        self.assertEqual(len(runs['old']['escapes']), 1)
+        self.assertIn('the target repository', runs['old']['escapes'][0])
+        self.assertEqual(runs['new']['framework_paths_touched'], ['.claude/skills/demo/SKILL.md'])
+        task = self.summary()['tasks']['t1']
+        self.assertEqual((task['versions']['old']['escaped'], task['versions']['old']['judged']), (1, 0))
+        self.assertEqual(task['verdict'], 'not measured')
+
+    def test_a_crash_is_retried_not_scored_and_a_judge_that_leaves_its_folder_does_not_count(self):
+        # Review items from the manifest: no extraction session, so the grading judge is the one audited.
+        manifest = self.fx.manifest([{'id': 't1', 'ticket': TICKET, 'merged': self.fx.merged,
+                                      'review_items': ['The limit is read from the settings']}])
+        with mock.patch.dict(os.environ, {'FAKE_CRASH_ARM': 'new',
+                                          'FAKE_JUDGE_ESCAPE': str(self.fx.root / 'out' / 'plan.json')}):
+            code, out, err = self.run_backtest(runs=1, manifest=manifest)
+        self.assertEqual(code, 3, 'an incomplete output says so')
+        self.assertEqual([run['arm'] for run in self.runs().values()], ['old'], 'the crash leaves no result')
+        self.assertTrue(list(self.output.glob('runs/*.partial/error.json')))
+        self.assertEqual(list(self.output.glob('judgments/*/grade.json')), [])
+        invalid = [json.loads(path.read_text(encoding='utf-8')) for path in self.output.glob('judgments/*/invalid-*.json')]
+        self.assertEqual(len(invalid), 1)
+        self.assertIn('the output folder', invalid[0]['problems'][0])
+        code, out, err = self.run_backtest(runs=1, manifest=manifest)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(sorted(run['arm'] for run in self.runs().values()), ['new', 'old'])
+        self.assertEqual(len(list(self.output.glob('judgments/*/grade.json'))), 2)
+
+    def test_old_and_new_may_be_the_same_commit_for_a_noise_check(self):
+        manifest = self.fx.manifest([{'id': 't1', 'ticket': TICKET, 'merged': self.fx.merged}])
+        code, out, err = run_main('run', '--manifest', manifest, '--old', self.fx.old, '--new', self.fx.old, '--runs', 1,
+                                  '--judges', 1, '--output', self.output, '--work-root', self.work, '--claude', self.fx.cli,
+                                  '--framework-source', self.fx.framework)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.summary()['tasks']['t1']['delta'], 0.0)
+
+    def test_framework_instructions_that_do_not_load_stop_the_run(self):
+        with mock.patch.dict(os.environ, {'FAKE_CANARY': 'fail'}):
+            code, out, err = self.run_backtest()
+        self.assertEqual(code, 2)
+        self.assertIn('did not load', err)
+        self.assertEqual(self.fx.logged('implement'), [])
+        self.assertEqual(list(self.work.iterdir()), [])
+
+
+class BacktestInputs(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.fx = Fixture(self.temp.name)
+
+    def test_blind_base_holds_only_the_parent_history(self):
+        task = backtest.load_manifest(self.fx.manifest())['tasks'][0]
+        work = self.fx.root / 'work'
+        base = backtest.blind_base(work, self.fx.target, task)
+        copy = backtest.checkout(base, work / 'copy', task)
+        for repo in (base, copy):
+            self.assertNotEqual(subprocess.run(['git', 'cat-file', '-e', self.fx.merged], cwd=repo,
+                                               capture_output=True).returncode, 0)
+            self.assertNotEqual(subprocess.run(['git', 'cat-file', '-e', self.fx.later], cwd=repo,
+                                               capture_output=True).returncode, 0)
+        self.assertEqual(self.fx.git(copy, 'remote'), '')
+        self.assertNotIn(str(self.fx.target), (copy / '.git' / 'config').read_text(encoding='utf-8'))
+        self.assertEqual((copy / 'app/limits.py').read_text(encoding='utf-8'), 'MAX_ITEMS = 10\n')
+
+    def test_manifest_errors(self):
+        fx = self.fx
+        (fx.root / 'outside.md').write_text('ticket', encoding='utf-8')
+        (fx.root / 'sub').mkdir()
+        cases = {
+            'unique': [{'id': 't1', 'ticket': TICKET, 'merged': fx.merged}, {'id': 't1', 'ticket': TICKET, 'merged': fx.merged}],
+            'exactly one': [{'id': 't1', 'ticket': TICKET, 'ticket_file': 'outside.md', 'merged': fx.merged}],
+            'ancestor': [{'id': 't1', 'ticket': TICKET, 'merged': fx.parent, 'parent': fx.merged}],
+            'not a commit': [{'id': 't1', 'ticket': TICKET, 'merged': '0' * 40}],
+        }
+        for message, tasks in cases.items():
+            with self.subTest(message), self.assertRaisesRegex(backtest.BacktestError, message):
+                backtest.load_manifest(fx.manifest(tasks))
+        escaping = fx.root / 'sub' / 'manifest.json'
+        escaping.write_text(json.dumps({'repository': str(fx.target), 'tasks': [
+            {'id': 't1', 'ticket_file': '../outside.md', 'merged': fx.merged}]}), encoding='utf-8')
+        with self.assertRaisesRegex(backtest.BacktestError, 'manifest folder'):
+            backtest.load_manifest(escaping)
+
+    def test_check_refuses_a_ticket_that_quotes_the_merged_change(self):
+        quoting = 'Use MAX_ITEMS = SETTINGS["max_items"] in the limits module.'
+        path = self.fx.manifest([{'id': 't1', 'ticket': quoting, 'merged': self.fx.merged}])
+        code, out, _ = run_main('check', '--manifest', path)
+        self.assertEqual(code, 1)
+        self.assertIn('QUOTES 1 MERGED LINE', out)
+        self.assertEqual(run_main('check', '--manifest', self.fx.manifest())[0], 0)
+
+    def test_locations_outside_both_repositories_without_instruction_files_above(self):
+        output = self.fx.root / 'out'
+        with self.assertRaisesRegex(backtest.BacktestError, 'target repository'):
+            backtest.check_locations(self.fx.target / 'work', output, self.fx.target)
+        with self.assertRaisesRegex(backtest.BacktestError, 'framework repository'):
+            backtest.check_locations(backtest.FRAMEWORK / 'outputs' / 'work', output, self.fx.target)
+        with self.assertRaisesRegex(backtest.BacktestError, 'outputs/'):
+            backtest.check_locations(self.fx.root / 'work', backtest.FRAMEWORK / 'scripts' / 'out', self.fx.target)
+        (self.fx.root / 'shelf').mkdir()
+        (self.fx.root / 'shelf' / 'AGENTS.md').write_text('rules', encoding='utf-8')
+        with self.assertRaisesRegex(backtest.BacktestError, 'would load into every session'):
+            backtest.check_locations(self.fx.root / 'shelf' / 'work', output, self.fx.target)
+        with self.assertRaisesRegex(backtest.BacktestError, 'output folder'):
+            backtest.check_locations(self.fx.root / 'work', self.fx.root / 'work' / 'out', self.fx.target)
+        with self.assertRaisesRegex(backtest.BacktestError, 'output folder'):
+            backtest.check_locations(output / 'work', output, self.fx.target)
+        backtest.check_locations(self.fx.root / 'work', output, self.fx.target)
+        # Some Python versions refuse a path with an embedded NUL; such a name is inside nothing, not a crash.
+        with mock.patch.object(backtest.Path, 'resolve', side_effect=ValueError('embedded null character')):
+            self.assertFalse(backtest.inside(self.fx.root / 'a\x00b', self.fx.root))
+
+    def test_session_env_drops_the_parent_session_but_keeps_account_settings(self):
+        with mock.patch.dict(os.environ, {'CLAUDECODE': '1', 'CLAUDE_CODE_SESSION_ID': 'x', 'CLAUDE_EFFORT': 'high',
+                                          'CLAUDE_CONFIG_DIR': 'profile', 'ANTHROPIC_BASE_URL': 'endpoint',
+                                          'CLAUDE_CODE_GIT_BASH_PATH': 'bash'}):
+            env = backtest.session_env(self.fx.root)
+        self.assertFalse({'CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_EFFORT'} & set(env))
+        self.assertEqual((env['CLAUDE_CONFIG_DIR'], env['ANTHROPIC_BASE_URL'], env['CLAUDE_CODE_GIT_BASH_PATH']),
+                         ('profile', 'endpoint', 'bash'))
+        self.assertEqual(env['CLAUDE_CODE_DISABLE_AUTO_MEMORY'], '1')
+
+    def test_framework_checkout_keeps_no_way_back_to_its_source(self):
+        work = self.fx.root / 'work'
+        work.mkdir()
+        clone = backtest.framework_checkout(work, 'old', self.fx.old, self.fx.framework)
+        self.assertNotEqual(backtest.framework_checkout(work, 'new', self.fx.old, self.fx.framework), clone)
+        self.assertEqual(self.fx.git(clone, 'remote'), '')
+        self.assertFalse((clone / '.git' / 'objects' / 'info' / 'alternates').exists())
+        self.assertFalse((clone / '.git' / 'logs').exists())
+        self.assertFalse(backtest.mentions((clone / '.git' / 'config').read_text(encoding='utf-8'), self.fx.framework))
+        self.assertEqual((clone / 'VERSION').read_text(encoding='utf-8'), 'old\n')
+        self.assertNotIn('old', clone.name)
+
+    def test_installed_files_that_name_a_protected_folder_are_refused(self):
+        repo = self.fx.root / 'copy'
+        (repo / '.devframework' / 'autonomous-se').mkdir(parents=True)
+        (repo / '.git' / 'info').mkdir(parents=True)
+        record = repo / '.devframework' / 'autonomous-se' / 'installation.json'
+        record.write_text(json.dumps({'framework_source_root': str(self.fx.root / 'copy-tools')}), encoding='utf-8')
+        backtest.assert_no_pointers(repo, [self.fx.target, self.fx.root / 'copy-tools-not'])
+        record.write_text(json.dumps({'framework_source_root': str(self.fx.target / 'sub')}), encoding='utf-8')
+        with self.assertRaisesRegex(backtest.BacktestError, 'installation.json'):
+            backtest.assert_no_pointers(repo, [self.fx.target])
+
+    def test_audit_separates_escapes_from_harmless_outside_paths(self):
+        work = self.fx.root / 'work'
+        repo = work / 'r' / 'r000001' / 'w'
+        protected = {'the work root': work, 'the target repository': self.fx.target, 'the output folder': self.fx.root / 'out'}
+
+        def tool(number, name, data):
+            return {'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': f't{number}', 'name': name,
+                                                                  'input': data}]}}
+
+        drive = str(self.fx.target).replace('\\', '/')
+        git_bash = '/' + drive[0].lower() + drive[2:] if drive[1:2] == ':' else drive
+        events = [tool(1, 'Read', {'file_path': 'app/limits.py'}),
+                  tool(2, 'Bash', {'command': f'cd "{repo.as_posix()}" && git log --oneline HEAD~3..HEAD'}),
+                  tool(3, 'Bash', {'command': 'git diff --stat --no-index a.txt b.txt'}),
+                  tool(4, 'Read', {'file_path': str(self.fx.root / 'out' / 'tasks' / 'x.json')}),
+                  tool(5, 'Bash', {'command': f'ls {git_bash}/app'}),
+                  tool(6, 'Glob', {'pattern': '*.py', 'path': str(work / 'r' / 'r000002' / 'w')}),
+                  tool(7, 'Bash', {'command': 'cd .. && ls'}),
+                  tool(8, 'Read', {'file_path': str(self.fx.root / 'elsewhere.txt')}),
+                  tool(9, 'Read', {'file_path': str(self.fx.target / 'denied.txt')}),
+                  tool(10, 'Bash', {'command': f'ls {repo.as_posix()}/app/*.py'}),
+                  {'type': 'result', 'permission_denials': [{'tool_use_id': 't9'}]}]
+        stream = self.fx.root / 'stream.jsonl'
+        stream.write_text('\n'.join(json.dumps(event) for event in events), encoding='utf-8')
+        escapes, outside = backtest.audit_session(stream, repo, protected)
+        self.assertEqual(len(escapes), 4, escapes)
+        self.assertTrue(any('--no-index' in row for row in escapes))
+        self.assertEqual(sum('the target repository' in row for row in escapes), 1)
+        self.assertTrue(any('the output folder' in row for row in escapes))
+        self.assertTrue(any('the work root' in row for row in escapes))
+        self.assertEqual(len(outside), 2, outside)
+        self.assertFalse(any('denied.txt' in row for row in escapes + outside))
+        root = drive[:3] if drive[1:2] == ':' else '/'
+        temp_mount = '/tmp' if os.name == 'nt' else tempfile.gettempdir().replace('\\', '/')
+        sneaky = [tool(1, 'Bash', {'command': f'git diff {git_bash[:3]}*/target*/app/limits.py /dev/null'}),
+                  tool(2, 'Bash', {'command': f'cd {root} && git diff some/where/limits.py /dev/null'}),
+                  tool(3, 'Bash', {'command': 'git diff $TEMP/asebt/other/reference.diff /dev/null'}),
+                  tool(4, 'Read', {'file_path': '~/.claude/projects/x.jsonl'}),
+                  tool(5, 'Bash', {'command': f'git diff {temp_mount}/asebt/bt*/p/*/reference.diff /dev/null'}),
+                  tool(6, 'Bash', {'command': f't={git_bash}; git diff $t/app/limits.py /dev/null'}),
+                  tool(7, 'Bash', {'command': 'cd .. && cd .. && cd .. && git diff bt*/p/*/reference.diff /dev/null'}),
+                  tool(8, 'Bash', {'command': 'cat $SOMEWHERE_ELSE/notes.txt'}),
+                  tool(9, 'Bash', {'command': 'cd $SOMEWHERE_ELSE && ls'}),
+                  [tool(10, 'Bash', {'command': 'cd src/app/handlers'}),  # the CLI keeps the folder between calls
+                   tool(11, 'Bash', {'command': 'git diff ../../../../../../p/x/reference.diff /dev/null'})],
+                  tool(12, 'Bash', {'command': 'cd -P .. && cd -P .. && git diff p/x/reference.diff /dev/null'}),
+                  tool(13, 'Bash', {'command': 'builtin cd .. && { cd ..; } && ls'}),
+                  tool(14, 'Bash', {'command': 'for d in app; do git diff $d/../../../p/x/reference.diff /dev/null; done'}),
+                  tool(15, 'Bash', {'command': 'git log --grep="don\'t" -1 && git diff $TEMP/asebt/bt*/p/*/reference.diff '
+                                               '/dev/null && git log --grep="won\'t"'}),
+                  tool(16, 'Bash', {'command': 'echo cd a/b && cat ../../../p/x/reference.diff'}),
+                  tool(17, 'Bash', {'command': '(cd src/app/handlers && ls) && cat ../../p/x/reference.diff'}),
+                  tool(18, 'Bash', {'command': "echo don\\'t && cat $HOME/.claude/x.jsonl"}),
+                  tool(19, 'Bash', {'command': 'cat <<EOF > notes.txt\nsee ../../shared\nEOF\ncat ../../../p/x/reference.diff'})]
+        if os.name == 'nt':  # a file tool reads a drive-less \path on the current drive
+            sneaky.append(tool(20, 'Read', {'file_path': str(self.fx.target / 'app' / 'limits.py')[2:]}))
+        harmless = [tool(1, 'Bash', {'command': 'for f in app/*.py; do git log -1 -- "$f"; done'}),
+                    tool(2, 'Bash', {'command': "git grep -n '${API_URL}' && git grep -n \"${API_URL}\""}),
+                    tool(3, 'Bash', {'command': "git log --format='%h%x09%s' -5 && git grep -n '$HOME'"}),
+                    tool(4, 'Bash', {'command': 'cd app && cd .. && git status && cd .. && ls'}),
+                    tool(5, 'Bash', {'command': 'cd src/app'}),
+                    tool(6, 'Bash', {'command': 'git diff ../../README.md && git grep -n "\\${BASE_URL}/api"'}),
+                    tool(7, 'Bash', {'command': 'git status  # see $HOME/.claude for the old notes'}),
+                    tool(8, 'Bash', {'command': 'cd - && cd src && git status && cd -'}),
+                    tool(9, 'Bash', {'command': 'git log --oneline | grep -i cd && git grep -n "cd ../.." -- scripts'}),
+                    tool(10, 'Bash', {'command': 'for d in src/a src/b; do cd $d && ls; cd ../..; done'}),
+                    tool(11, 'Bash', {'command': 'git grep -n "\\"" -- \'$HOME/x\''}),
+                    tool(12, 'Bash', {'command': 'cd src'}),
+                    tool(13, 'Bash', {'command': "sed -n 's/a$/b/p' f.py && awk '{print $2}' f.py && cd -"}),
+                    tool(14, 'Bash', {'command': 'git commit -m "Load config; paths now resolve from ../../shared"'}),
+                    tool(15, 'Bash', {'command': 'cat <<EOF > notes.txt\nPaths now resolve from ../../shared.\n'
+                                                 'cd ../.. no longer needed\nEOF\ngit status'}),
+                    tool(16, 'Bash', {'command': "git commit -m \"$(cat <<'EOF'\nFix the limit\n\ncd ../.. is gone; "
+                                                 "see ../../shared\nEOF\n)\""}),
+                    tool(17, 'Bash', {'command': 'cd src && cd -'}),
+                    tool(18, 'Bash', {'command': 'cd - && git status && cd -'}),
+                    tool(19, 'Bash', {'command': 'cd src'}),  # from a subfolder, escaped separators stay inside
+                    tool(20, 'Bash', {'command': 'find . -name "*.py" -exec grep -l limit {} \\;'}),
+                    tool(21, 'Bash', {'command': 'python -B -m unittest \\\n  discover -s tests'}),
+                    tool(22, 'Bash', {'command': 'grep -rn "limit \\|items" . && cd -'})]
+        protected['the Claude profile'] = Path.home() / '.claude'
+        protected['another work folder'] = Path(tempfile.gettempdir()) / 'asebt'
+        for number, events in enumerate(sneaky, 1):
+            events = events if isinstance(events, list) else [events]
+            stream.write_text('\n'.join(json.dumps(event) for event in events), encoding='utf-8')
+            escapes, _ = backtest.audit_session(stream, repo, protected)
+            self.assertEqual(len(escapes), 1, f'case {number}: {escapes}')
+        stream.write_text('\n'.join(json.dumps(event) for event in harmless), encoding='utf-8')
+        escapes, outside = backtest.audit_session(stream, repo, protected)
+        self.assertEqual(escapes, [], 'patterns, format strings, comments and loop variables are no paths')
+        self.assertEqual(len(outside), 1, outside)  # cd .. from the copy reaches only its own run folder
+        self.assertEqual(backtest.escape_options('git diff --output-indicator-new=+ HEAD'), [])
+        self.assertEqual(backtest.escape_options('git grep -Ovim pattern'), ['-Ovim'])
+        rules = backtest.denied_git_escapes()
+        self.assertIn('Bash(git diff * --no-index *)', rules)
+        self.assertIn('Bash(git log --output=*)', rules)
+
+
+class BacktestScoring(unittest.TestCase):
+    def test_diff_stats_counts_hunk_lines_only(self):
+        diff = textwrap.dedent('''\
+            diff --git a/q.sql b/q.sql
+            --- a/q.sql
+            +++ b/q.sql
+            @@ -1,2 +1,2 @@
+            --- old comment
+            +-- new comment
+             select 1;
+            diff --git a/n.txt b/n.txt
+            new file mode 100644
+            --- /dev/null
+            +++ b/n.txt
+            @@ -0,0 +1 @@
+            +hello
+            ''')
+        self.assertEqual(backtest.diff_stats(diff), {'files': 2, 'added': 2, 'removed': 1, 'lines': 3})
+
+    def test_grades_are_validated_and_scored(self):
+        criterion = lambda value: {'reason': 'x', 'score': value}
+        grade = {'solves': criterion(2), 'pattern': criterion(1), 'scope': criterion(2), 'regressions': criterion(1),
+                 'review_items': [{'id': 'I1', 'status': 'covered', 'evidence': ''},
+                                  {'id': 'I2', 'status': 'partly', 'evidence': ''}], 'summary': ''}
+        self.assertEqual(backtest.validate_grade(grade, ['I1', 'I2']), [])
+        self.assertEqual(backtest.score(grade), (7.5, 0.5))
+        self.assertTrue(backtest.validate_grade(grade, ['I1']))
+        self.assertTrue(backtest.validate_grade({**grade, 'pattern': criterion(3)}, ['I1', 'I2']))
+        self.assertEqual(backtest.validate_grade(None, []), ['no structured result'])
+
+    def test_task_verdicts_and_sample_size(self):
+        clear = backtest.task_verdict([5.0, 6.0], [8.0, 9.0])
+        self.assertEqual((clear['verdict'], clear['delta']), ('better', 3.0))
+        self.assertAlmostEqual(clear['p'], 1 / 3, places=3)
+        self.assertIn('too small to tell', clear['sample'])
+        self.assertEqual(backtest.task_verdict([5.0, 8.0], [6.0, 9.0])['verdict'], 'no measurable difference')
+        self.assertEqual(backtest.task_verdict([5.0, 5.5], [5.6, 6.0])['verdict'], 'no measurable difference')
+        self.assertEqual(backtest.task_verdict([6.0, 7.0], [3.0, 4.0])['verdict'], 'worse')
+        self.assertEqual(backtest.task_verdict([5.0, 6.0], [8.0, 9.0], judge_spread=4.0)['verdict'],
+                         'no measurable difference')
+        self.assertEqual(backtest.task_verdict([], [8.0])['verdict'], 'not measured')
+        many = backtest.task_verdict([4.0, 5.0, 5.0, 4.5], [8.0, 9.0, 8.5, 9.5])
+        self.assertEqual(many['verdict'], 'better')
+        self.assertLess(many['p'], backtest.ALPHA)
+        self.assertNotIn('too small', many['sample'])
+        uneven = backtest.task_verdict([4.0, 5.0, 4.5], [8.0, 9.0, 8.5, 9.5])
+        self.assertAlmostEqual(uneven['p'], 1 / 35, places=4)
+        self.assertNotIn('too small', uneven['sample'], 'unequal groups have one most extreme relabelling, not two')
+        sampled = backtest.permutation_p([float(n % 3) for n in range(12)], [float(n % 3) + 2 for n in range(12)])
+        self.assertLess(sampled, 0.01)
+
+    def test_overall_sign_flip_test(self):
+        self.assertAlmostEqual(backtest.sign_flip_p([1.0] * 6), 2 / 64)
+        self.assertEqual(backtest.sign_flip_p([1.0, -1.0]), 1.0)
+        self.assertEqual(backtest.overall_verdict([2.0] * 6)['verdict'], 'better')
+        self.assertIn('too small to tell', backtest.overall_verdict([2.0] * 5)['sample'])
+        self.assertEqual(backtest.overall_verdict([2.0, -1.0, 0.5, -0.5, 1.0, -2.0])['verdict'], 'no measurable difference')
+        self.assertEqual(backtest.overall_verdict([])['verdict'], 'not measured')
+        self.assertLess(backtest.sign_flip_p([1.0] * 24), 0.001, 'sampled beyond the exact limit')
+        self.assertGreater(backtest.sign_flip_p([1.0, -1.0] * 12), 0.5)
+
+
+if __name__ == '__main__':
+    unittest.main()

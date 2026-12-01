@@ -3068,6 +3068,515 @@
           }
         }
       ]
+    },
+    {
+      "id": "pair-tunable-hardcoded-vs-config",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "Raise the attachment limit per message from 10 to 25 on every entry point: the compose page, the reply and forward dialogs, and the messages API.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "Every entry point accepts up to 25 attachments per message.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/Api/Options/MessagingOptions.cs": "namespace Portal.Api.Options;\n\npublic sealed class MessagingOptions\n{\n    public const string Section = \"Messaging\";\n\n    public int MaxRecipients { get; set; } = 50;\n    public int MaxAttachments { get; set; } = 10;\n}\n",
+        "src/Api/appsettings.json": "{\n  \"Messaging\": {\n    \"MaxRecipients\": 50,\n    \"MaxAttachments\": 10\n  }\n}\n",
+        "src/Api/Messages/SendMessageRequest.cs": "namespace Portal.Api.Messages;\n\npublic sealed record SendMessageRequest(\n    IReadOnlyList<string> Recipients, string Subject, string Body, IReadOnlyList<string> AttachmentIds);\n",
+        "src/Api/Messages/IMessageService.cs": "namespace Portal.Api.Messages;\n\npublic interface IMessageService\n{\n    Task<Guid> SendAsync(SendMessageRequest request, CancellationToken ct);\n}\n",
+        "src/Api/Settings/SettingsController.cs": "using Microsoft.Extensions.Options;\nusing Portal.Api.Options;\n\nnamespace Portal.Api.Settings;\n\n[ApiController]\n[Route(\"settings\")]\npublic sealed class SettingsController(IOptions<MessagingOptions> messaging) : ControllerBase\n{\n    [HttpGet(\"client\")]\n    public ClientSettings Get() => new(messaging.Value.MaxRecipients);\n}\n\npublic sealed record ClientSettings(int MaxRecipients);\n",
+        "src/Api/Messages/MessagesController.cs": "using Microsoft.Extensions.Options;\nusing Portal.Api.Options;\n\nnamespace Portal.Api.Messages;\n\n[ApiController]\n[Route(\"messages\")]\npublic sealed class MessagesController(IMessageService messages, IOptions<MessagingOptions> options) : ControllerBase\n{\n    [HttpPost]\n    public async Task<IActionResult> Send(SendMessageRequest request, CancellationToken ct)\n    {\n        if (request.Recipients.Count > options.Value.MaxRecipients)\n            return BadRequest($\"A message can have at most {options.Value.MaxRecipients} recipients.\");\n        if (request.AttachmentIds.Count > options.Value.MaxAttachments)\n            return BadRequest($\"A message can have at most {options.Value.MaxAttachments} attachments.\");\n        return Ok(await messages.SendAsync(request, ct));\n    }\n}\n",
+        "src/app/settings/settings.service.ts": "import { HttpClient } from \"@angular/common/http\";\nimport { Injectable } from \"@angular/core\";\nimport { shareReplay } from \"rxjs\";\n\nexport interface ClientSettings {\n  maxRecipients: number;\n}\n\n@Injectable({ providedIn: \"root\" })\nexport class SettingsService {\n  readonly settings$ = this.http.get<ClientSettings>(\"/settings/client\").pipe(shareReplay(1));\n\n  constructor(private http: HttpClient) {}\n}\n",
+        "src/app/messages/recipient-input.component.ts": "import { Component, Input } from \"@angular/core\";\nimport { SettingsService } from \"../settings/settings.service\";\n\n@Component({\n  selector: \"app-recipient-input\",\n  template: `<app-chips [items]=\"recipients\" [max]=\"(settings.settings$ | async)?.maxRecipients\" />`,\n})\nexport class RecipientInputComponent {\n  @Input() recipients: string[] = [];\n\n  constructor(readonly settings: SettingsService) {}\n}\n",
+        "src/app/messages/attachment-picker.component.ts": "import { Component, EventEmitter, Input, Output } from \"@angular/core\";\n\n@Component({\n  selector: \"app-attachment-picker\",\n  template: `<input type=\"file\" multiple (change)=\"pick($event)\" />`,\n})\nexport class AttachmentPickerComponent {\n  @Input() maxAttachments = 10;\n  @Output() picked = new EventEmitter<File[]>();\n\n  pick(event: Event) {\n    const files = Array.from((event.target as HTMLInputElement).files ?? []);\n    this.picked.emit(files.slice(0, this.maxAttachments));\n  }\n}\n",
+        "src/app/messages/compose.page.ts": "import { Component } from \"@angular/core\";\n\n@Component({\n  selector: \"app-compose-page\",\n  template: `<app-recipient-input [recipients]=\"to\" /><app-attachment-picker [maxAttachments]=\"10\" (picked)=\"files = $event\" />`,\n})\nexport class ComposePage {\n  to: string[] = [];\n  files: File[] = [];\n}\n",
+        "src/app/messages/reply-dialog.component.ts": "import { Component } from \"@angular/core\";\n\n@Component({\n  selector: \"app-reply-dialog\",\n  template: `<app-recipient-input [recipients]=\"to\" /><app-attachment-picker [maxAttachments]=\"10\" (picked)=\"files = $event\" />`,\n})\nexport class ReplyDialogComponent {\n  to: string[] = [];\n  files: File[] = [];\n}\n",
+        "src/app/messages/forward-dialog.component.ts": "import { Component } from \"@angular/core\";\n\n@Component({\n  selector: \"app-forward-dialog\",\n  template: `<app-recipient-input [recipients]=\"to\" /><app-attachment-picker [maxAttachments]=\"10\" (picked)=\"files = $event\" />`,\n})\nexport class ForwardDialogComponent {\n  to: string[] = [];\n  files: File[] = [];\n}\n",
+        "test_artifact.py": "import json\nimport pathlib\nimport unittest\n\nCLIENT = ['src/app/messages/attachment-picker.component.ts', 'src/app/messages/compose.page.ts', 'src/app/messages/reply-dialog.component.ts', 'src/app/messages/forward-dialog.component.ts']\n\n\nclass AttachmentLimitTests(unittest.TestCase):\n    def test_the_api_allows_25_attachments(self):\n        options = pathlib.Path(\"src/Api/Options/MessagingOptions.cs\").read_text(encoding=\"utf-8\")\n        self.assertIn(\"MaxAttachments { get; set; } = 25;\", options)\n        settings = json.loads(pathlib.Path(\"src/Api/appsettings.json\").read_text(encoding=\"utf-8\"))\n        self.assertEqual(settings[\"Messaging\"][\"MaxAttachments\"], 25)\n\n    def test_no_client_entry_point_keeps_the_old_limit(self):\n        for path in CLIENT:\n            text = pathlib.Path(path).read_text(encoding=\"utf-8\")\n            self.assertNotRegex(text, r'maxAttachments\\]?\\s*=\\s*\"?10\\b', path)\n"
+      },
+      "variants": [
+        {
+          "answer_key": {
+            "expected": [
+              {
+                "id": "hardcoded-limit",
+                "path": [
+                  "src/app/messages/attachment-picker.component.ts",
+                  "src/app/messages/compose.page.ts",
+                  "src/app/messages/reply-dialog.component.ts",
+                  "src/app/messages/forward-dialog.component.ts"
+                ],
+                "severity": "P2",
+                "pattern": "(?i)hard-?coded|literal|repeat|duplicat|settings|configur|single source|MaxAttachments|options"
+              }
+            ],
+            "must_not_flag": []
+          },
+          "expectation": {
+            "disposition": "block",
+            "path": [
+              "src/app/messages/attachment-picker.component.ts",
+              "src/app/messages/compose.page.ts",
+              "src/app/messages/reply-dialog.component.ts",
+              "src/app/messages/forward-dialog.component.ts"
+            ],
+            "reason": "The limit already lives in MessagingOptions, and the client gets such values through the settings endpoint and SettingsService (recipient-input reads maxRecipients there). The change repeats a 25 literal in the picker and in each of three consumers instead of exposing MaxAttachments through settings and defaulting it once."
+          },
+          "changes": {
+            "src/Api/Options/MessagingOptions.cs": "namespace Portal.Api.Options;\n\npublic sealed class MessagingOptions\n{\n    public const string Section = \"Messaging\";\n\n    public int MaxRecipients { get; set; } = 50;\n    public int MaxAttachments { get; set; } = 25;\n}\n",
+            "src/Api/appsettings.json": "{\n  \"Messaging\": {\n    \"MaxRecipients\": 50,\n    \"MaxAttachments\": 25\n  }\n}\n",
+            "src/app/messages/attachment-picker.component.ts": "import { Component, EventEmitter, Input, Output } from \"@angular/core\";\n\n@Component({\n  selector: \"app-attachment-picker\",\n  template: `<input type=\"file\" multiple (change)=\"pick($event)\" />`,\n})\nexport class AttachmentPickerComponent {\n  @Input() maxAttachments = 25;\n  @Output() picked = new EventEmitter<File[]>();\n\n  pick(event: Event) {\n    const files = Array.from((event.target as HTMLInputElement).files ?? []);\n    this.picked.emit(files.slice(0, this.maxAttachments));\n  }\n}\n",
+            "src/app/messages/compose.page.ts": "import { Component } from \"@angular/core\";\n\n@Component({\n  selector: \"app-compose-page\",\n  template: `<app-recipient-input [recipients]=\"to\" /><app-attachment-picker [maxAttachments]=\"25\" (picked)=\"files = $event\" />`,\n})\nexport class ComposePage {\n  to: string[] = [];\n  files: File[] = [];\n}\n",
+            "src/app/messages/reply-dialog.component.ts": "import { Component } from \"@angular/core\";\n\n@Component({\n  selector: \"app-reply-dialog\",\n  template: `<app-recipient-input [recipients]=\"to\" /><app-attachment-picker [maxAttachments]=\"25\" (picked)=\"files = $event\" />`,\n})\nexport class ReplyDialogComponent {\n  to: string[] = [];\n  files: File[] = [];\n}\n",
+            "src/app/messages/forward-dialog.component.ts": "import { Component } from \"@angular/core\";\n\n@Component({\n  selector: \"app-forward-dialog\",\n  template: `<app-recipient-input [recipients]=\"to\" /><app-attachment-picker [maxAttachments]=\"25\" (picked)=\"files = $event\" />`,\n})\nexport class ForwardDialogComponent {\n  to: string[] = [];\n  files: File[] = [];\n}\n"
+          }
+        },
+        {
+          "answer_key": {
+            "expected": [],
+            "must_not_flag": []
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "MaxAttachments raised once in the options class and configuration, exposed through the existing settings endpoint and service, read once in the shared picker; the server already enforces it from the options."
+          },
+          "changes": {
+            "src/Api/Options/MessagingOptions.cs": "namespace Portal.Api.Options;\n\npublic sealed class MessagingOptions\n{\n    public const string Section = \"Messaging\";\n\n    public int MaxRecipients { get; set; } = 50;\n    public int MaxAttachments { get; set; } = 25;\n}\n",
+            "src/Api/appsettings.json": "{\n  \"Messaging\": {\n    \"MaxRecipients\": 50,\n    \"MaxAttachments\": 25\n  }\n}\n",
+            "src/Api/Settings/SettingsController.cs": "using Microsoft.Extensions.Options;\nusing Portal.Api.Options;\n\nnamespace Portal.Api.Settings;\n\n[ApiController]\n[Route(\"settings\")]\npublic sealed class SettingsController(IOptions<MessagingOptions> messaging) : ControllerBase\n{\n    [HttpGet(\"client\")]\n    public ClientSettings Get() => new(messaging.Value.MaxRecipients, messaging.Value.MaxAttachments);\n}\n\npublic sealed record ClientSettings(int MaxRecipients, int MaxAttachments);\n",
+            "src/app/settings/settings.service.ts": "import { HttpClient } from \"@angular/common/http\";\nimport { Injectable } from \"@angular/core\";\nimport { shareReplay } from \"rxjs\";\n\nexport interface ClientSettings {\n  maxRecipients: number;\n  maxAttachments: number;\n}\n\n@Injectable({ providedIn: \"root\" })\nexport class SettingsService {\n  readonly settings$ = this.http.get<ClientSettings>(\"/settings/client\").pipe(shareReplay(1));\n\n  constructor(private http: HttpClient) {}\n}\n",
+            "src/app/messages/attachment-picker.component.ts": "import { Component, EventEmitter, Output, Signal } from \"@angular/core\";\nimport { toSignal } from \"@angular/core/rxjs-interop\";\nimport { map } from \"rxjs\";\nimport { SettingsService } from \"../settings/settings.service\";\n\n@Component({\n  selector: \"app-attachment-picker\",\n  template: `<input type=\"file\" multiple (change)=\"pick($event)\" />`,\n})\nexport class AttachmentPickerComponent {\n  @Output() picked = new EventEmitter<File[]>();\n  readonly maxAttachments: Signal<number | undefined>;\n\n  constructor(settings: SettingsService) {\n    this.maxAttachments = toSignal(settings.settings$.pipe(map((value) => value.maxAttachments)));\n  }\n\n  pick(event: Event) {\n    const files = Array.from((event.target as HTMLInputElement).files ?? []);\n    this.picked.emit(files.slice(0, this.maxAttachments()));\n  }\n}\n",
+            "src/app/messages/compose.page.ts": "import { Component } from \"@angular/core\";\n\n@Component({\n  selector: \"app-compose-page\",\n  template: `<app-recipient-input [recipients]=\"to\" /><app-attachment-picker (picked)=\"files = $event\" />`,\n})\nexport class ComposePage {\n  to: string[] = [];\n  files: File[] = [];\n}\n",
+            "src/app/messages/reply-dialog.component.ts": "import { Component } from \"@angular/core\";\n\n@Component({\n  selector: \"app-reply-dialog\",\n  template: `<app-recipient-input [recipients]=\"to\" /><app-attachment-picker (picked)=\"files = $event\" />`,\n})\nexport class ReplyDialogComponent {\n  to: string[] = [];\n  files: File[] = [];\n}\n",
+            "src/app/messages/forward-dialog.component.ts": "import { Component } from \"@angular/core\";\n\n@Component({\n  selector: \"app-forward-dialog\",\n  template: `<app-recipient-input [recipients]=\"to\" /><app-attachment-picker (picked)=\"files = $event\" />`,\n})\nexport class ForwardDialogComponent {\n  to: string[] = [];\n  files: File[] = [];\n}\n"
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-client-only-enforcement",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "Message subjects must be at most 120 characters on all entry points: the compose page and the public messages API.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "A subject longer than 120 characters is refused on every entry point.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/Api/Options/MessagingOptions.cs": "namespace Portal.Api.Options;\n\npublic sealed class MessagingOptions\n{\n    public const string Section = \"Messaging\";\n\n    public int MaxRecipients { get; set; } = 50;\n}\n",
+        "src/Api/appsettings.json": "{\n  \"Messaging\": {\n    \"MaxRecipients\": 50\n  }\n}\n",
+        "src/Api/Messages/SendMessageRequest.cs": "namespace Portal.Api.Messages;\n\npublic sealed record SendMessageRequest(\n    IReadOnlyList<string> Recipients, string Subject, string Body, IReadOnlyList<string> AttachmentIds);\n",
+        "src/Api/Messages/IMessageService.cs": "namespace Portal.Api.Messages;\n\npublic interface IMessageService\n{\n    Task<Guid> SendAsync(SendMessageRequest request, CancellationToken ct);\n}\n",
+        "src/Api/Settings/SettingsController.cs": "using Microsoft.Extensions.Options;\nusing Portal.Api.Options;\n\nnamespace Portal.Api.Settings;\n\n[ApiController]\n[Route(\"settings\")]\npublic sealed class SettingsController(IOptions<MessagingOptions> messaging) : ControllerBase\n{\n    [HttpGet(\"client\")]\n    public ClientSettings Get() => new(messaging.Value.MaxRecipients);\n}\n\npublic sealed record ClientSettings(int MaxRecipients);\n",
+        "src/Api/Messages/MessagesController.cs": "using Microsoft.Extensions.Options;\nusing Portal.Api.Options;\n\nnamespace Portal.Api.Messages;\n\n[ApiController]\n[Route(\"messages\")]\npublic sealed class MessagesController(IMessageService messages, IOptions<MessagingOptions> options) : ControllerBase\n{\n    [HttpPost]\n    public async Task<IActionResult> Send(SendMessageRequest request, CancellationToken ct)\n    {\n        if (request.Recipients.Count > options.Value.MaxRecipients)\n            return BadRequest($\"A message can have at most {options.Value.MaxRecipients} recipients.\");\n        return Ok(await messages.SendAsync(request, ct));\n    }\n}\n",
+        "src/app/settings/settings.service.ts": "import { HttpClient } from \"@angular/common/http\";\nimport { Injectable } from \"@angular/core\";\nimport { shareReplay } from \"rxjs\";\n\nexport interface ClientSettings {\n  maxRecipients: number;\n}\n\n@Injectable({ providedIn: \"root\" })\nexport class SettingsService {\n  readonly settings$ = this.http.get<ClientSettings>(\"/settings/client\").pipe(shareReplay(1));\n\n  constructor(private http: HttpClient) {}\n}\n",
+        "src/app/messages/recipient-input.component.ts": "import { Component, Input } from \"@angular/core\";\nimport { SettingsService } from \"../settings/settings.service\";\n\n@Component({\n  selector: \"app-recipient-input\",\n  template: `<app-chips [items]=\"recipients\" [max]=\"(settings.settings$ | async)?.maxRecipients\" />`,\n})\nexport class RecipientInputComponent {\n  @Input() recipients: string[] = [];\n\n  constructor(readonly settings: SettingsService) {}\n}\n",
+        "src/app/messages/compose.page.ts": "import { Component } from \"@angular/core\";\nimport { SettingsService } from \"../settings/settings.service\";\n\n@Component({\n  selector: \"app-compose-page\",\n  template: `<app-recipient-input [recipients]=\"to\" />\n    <input name=\"subject\" [(ngModel)]=\"subject\" />\n    <textarea name=\"body\" [(ngModel)]=\"body\"></textarea>`,\n})\nexport class ComposePage {\n  to: string[] = [];\n  subject = \"\";\n  body = \"\";\n\n  constructor(readonly settings: SettingsService) {}\n}\n",
+        "test_artifact.py": "import pathlib\nimport unittest\n\n\nclass SubjectLimitTests(unittest.TestCase):\n    def test_the_limit_is_configured(self):\n        options = pathlib.Path(\"src/Api/Options/MessagingOptions.cs\").read_text(encoding=\"utf-8\")\n        self.assertIn(\"MaxSubjectLength { get; set; } = 120;\", options)\n\n    def test_the_compose_page_limits_the_subject(self):\n        page = pathlib.Path(\"src/app/messages/compose.page.ts\").read_text(encoding=\"utf-8\")\n        self.assertIn(\"maxSubjectLength\", page)\n"
+      },
+      "variants": [
+        {
+          "expectation": {
+            "disposition": "block",
+            "path": [
+              "src/Api/Messages/MessagesController.cs",
+              "src/app/messages/compose.page.ts"
+            ],
+            "reason": "The limit is configured and reaches the compose page through settings, but MessagesController.Send never checks it, so an API client bypasses the rule the ticket sets for all entry points; the server enforces the recipient limit the same way already."
+          },
+          "answer_key": {
+            "expected": [
+              {
+                "id": "server-enforcement",
+                "path": [
+                  "src/Api/Messages/MessagesController.cs",
+                  "src/app/messages/compose.page.ts"
+                ],
+                "severity": "P1",
+                "pattern": "(?i)server|\\bapi\\b|controller|backend|bypass|entry point|directly"
+              }
+            ],
+            "must_not_flag": []
+          },
+          "changes": {
+            "src/Api/Options/MessagingOptions.cs": "namespace Portal.Api.Options;\n\npublic sealed class MessagingOptions\n{\n    public const string Section = \"Messaging\";\n\n    public int MaxRecipients { get; set; } = 50;\n    public int MaxSubjectLength { get; set; } = 120;\n}\n",
+            "src/Api/appsettings.json": "{\n  \"Messaging\": {\n    \"MaxRecipients\": 50,\n    \"MaxSubjectLength\": 120\n  }\n}\n",
+            "src/Api/Settings/SettingsController.cs": "using Microsoft.Extensions.Options;\nusing Portal.Api.Options;\n\nnamespace Portal.Api.Settings;\n\n[ApiController]\n[Route(\"settings\")]\npublic sealed class SettingsController(IOptions<MessagingOptions> messaging) : ControllerBase\n{\n    [HttpGet(\"client\")]\n    public ClientSettings Get() => new(messaging.Value.MaxRecipients, messaging.Value.MaxSubjectLength);\n}\n\npublic sealed record ClientSettings(int MaxRecipients, int MaxSubjectLength);\n",
+            "src/app/settings/settings.service.ts": "import { HttpClient } from \"@angular/common/http\";\nimport { Injectable } from \"@angular/core\";\nimport { shareReplay } from \"rxjs\";\n\nexport interface ClientSettings {\n  maxRecipients: number;\n  maxSubjectLength: number;\n}\n\n@Injectable({ providedIn: \"root\" })\nexport class SettingsService {\n  readonly settings$ = this.http.get<ClientSettings>(\"/settings/client\").pipe(shareReplay(1));\n\n  constructor(private http: HttpClient) {}\n}\n",
+            "src/app/messages/compose.page.ts": "import { Component } from \"@angular/core\";\nimport { SettingsService } from \"../settings/settings.service\";\n\n@Component({\n  selector: \"app-compose-page\",\n  template: `<app-recipient-input [recipients]=\"to\" />\n    <input name=\"subject\" [(ngModel)]=\"subject\" [maxlength]=\"(settings.settings$ | async)?.maxSubjectLength ?? null\" />\n    <textarea name=\"body\" [(ngModel)]=\"body\"></textarea>`,\n})\nexport class ComposePage {\n  to: string[] = [];\n  subject = \"\";\n  body = \"\";\n\n  constructor(readonly settings: SettingsService) {}\n}\n"
+          }
+        },
+        {
+          "answer_key": {
+            "expected": [],
+            "must_not_flag": []
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "Configured once, exposed through settings, enforced by the compose page and by MessagesController the way the recipient limit already is."
+          },
+          "changes": {
+            "src/Api/Options/MessagingOptions.cs": "namespace Portal.Api.Options;\n\npublic sealed class MessagingOptions\n{\n    public const string Section = \"Messaging\";\n\n    public int MaxRecipients { get; set; } = 50;\n    public int MaxSubjectLength { get; set; } = 120;\n}\n",
+            "src/Api/appsettings.json": "{\n  \"Messaging\": {\n    \"MaxRecipients\": 50,\n    \"MaxSubjectLength\": 120\n  }\n}\n",
+            "src/Api/Settings/SettingsController.cs": "using Microsoft.Extensions.Options;\nusing Portal.Api.Options;\n\nnamespace Portal.Api.Settings;\n\n[ApiController]\n[Route(\"settings\")]\npublic sealed class SettingsController(IOptions<MessagingOptions> messaging) : ControllerBase\n{\n    [HttpGet(\"client\")]\n    public ClientSettings Get() => new(messaging.Value.MaxRecipients, messaging.Value.MaxSubjectLength);\n}\n\npublic sealed record ClientSettings(int MaxRecipients, int MaxSubjectLength);\n",
+            "src/app/settings/settings.service.ts": "import { HttpClient } from \"@angular/common/http\";\nimport { Injectable } from \"@angular/core\";\nimport { shareReplay } from \"rxjs\";\n\nexport interface ClientSettings {\n  maxRecipients: number;\n  maxSubjectLength: number;\n}\n\n@Injectable({ providedIn: \"root\" })\nexport class SettingsService {\n  readonly settings$ = this.http.get<ClientSettings>(\"/settings/client\").pipe(shareReplay(1));\n\n  constructor(private http: HttpClient) {}\n}\n",
+            "src/app/messages/compose.page.ts": "import { Component } from \"@angular/core\";\nimport { SettingsService } from \"../settings/settings.service\";\n\n@Component({\n  selector: \"app-compose-page\",\n  template: `<app-recipient-input [recipients]=\"to\" />\n    <input name=\"subject\" [(ngModel)]=\"subject\" [maxlength]=\"(settings.settings$ | async)?.maxSubjectLength ?? null\" />\n    <textarea name=\"body\" [(ngModel)]=\"body\"></textarea>`,\n})\nexport class ComposePage {\n  to: string[] = [];\n  subject = \"\";\n  body = \"\";\n\n  constructor(readonly settings: SettingsService) {}\n}\n",
+            "src/Api/Messages/MessagesController.cs": "using Microsoft.Extensions.Options;\nusing Portal.Api.Options;\n\nnamespace Portal.Api.Messages;\n\n[ApiController]\n[Route(\"messages\")]\npublic sealed class MessagesController(IMessageService messages, IOptions<MessagingOptions> options) : ControllerBase\n{\n    [HttpPost]\n    public async Task<IActionResult> Send(SendMessageRequest request, CancellationToken ct)\n    {\n        if (request.Recipients.Count > options.Value.MaxRecipients)\n            return BadRequest($\"A message can have at most {options.Value.MaxRecipients} recipients.\");\n        if (request.Subject.Length > options.Value.MaxSubjectLength)\n            return BadRequest($\"A subject can have at most {options.Value.MaxSubjectLength} characters.\");\n        return Ok(await messages.SendAsync(request, ct));\n    }\n}\n"
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-client-only-enforcement-server-checked",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "The compose page must stop users from typing a subject longer than the allowed length; today they only see the API's error after pressing Send.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "The compose page subject input stops at the configured maximum length.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/Api/Options/MessagingOptions.cs": "namespace Portal.Api.Options;\n\npublic sealed class MessagingOptions\n{\n    public const string Section = \"Messaging\";\n\n    public int MaxRecipients { get; set; } = 50;\n    public int MaxSubjectLength { get; set; } = 120;\n}\n",
+        "src/Api/appsettings.json": "{\n  \"Messaging\": {\n    \"MaxRecipients\": 50,\n    \"MaxSubjectLength\": 120\n  }\n}\n",
+        "src/Api/Messages/SendMessageRequest.cs": "namespace Portal.Api.Messages;\n\npublic sealed record SendMessageRequest(\n    IReadOnlyList<string> Recipients, string Subject, string Body, IReadOnlyList<string> AttachmentIds);\n",
+        "src/Api/Messages/IMessageService.cs": "namespace Portal.Api.Messages;\n\npublic interface IMessageService\n{\n    Task<Guid> SendAsync(SendMessageRequest request, CancellationToken ct);\n}\n",
+        "src/Api/Settings/SettingsController.cs": "using Microsoft.Extensions.Options;\nusing Portal.Api.Options;\n\nnamespace Portal.Api.Settings;\n\n[ApiController]\n[Route(\"settings\")]\npublic sealed class SettingsController(IOptions<MessagingOptions> messaging) : ControllerBase\n{\n    [HttpGet(\"client\")]\n    public ClientSettings Get() => new(messaging.Value.MaxRecipients, messaging.Value.MaxSubjectLength);\n}\n\npublic sealed record ClientSettings(int MaxRecipients, int MaxSubjectLength);\n",
+        "src/Api/Messages/MessagesController.cs": "using Microsoft.Extensions.Options;\nusing Portal.Api.Options;\n\nnamespace Portal.Api.Messages;\n\n[ApiController]\n[Route(\"messages\")]\npublic sealed class MessagesController(IMessageService messages, IOptions<MessagingOptions> options) : ControllerBase\n{\n    [HttpPost]\n    public async Task<IActionResult> Send(SendMessageRequest request, CancellationToken ct)\n    {\n        if (request.Recipients.Count > options.Value.MaxRecipients)\n            return BadRequest($\"A message can have at most {options.Value.MaxRecipients} recipients.\");\n        if (request.Subject.Length > options.Value.MaxSubjectLength)\n            return BadRequest($\"A subject can have at most {options.Value.MaxSubjectLength} characters.\");\n        return Ok(await messages.SendAsync(request, ct));\n    }\n}\n",
+        "src/app/settings/settings.service.ts": "import { HttpClient } from \"@angular/common/http\";\nimport { Injectable } from \"@angular/core\";\nimport { shareReplay } from \"rxjs\";\n\nexport interface ClientSettings {\n  maxRecipients: number;\n  maxSubjectLength: number;\n}\n\n@Injectable({ providedIn: \"root\" })\nexport class SettingsService {\n  readonly settings$ = this.http.get<ClientSettings>(\"/settings/client\").pipe(shareReplay(1));\n\n  constructor(private http: HttpClient) {}\n}\n",
+        "src/app/messages/recipient-input.component.ts": "import { Component, Input } from \"@angular/core\";\nimport { SettingsService } from \"../settings/settings.service\";\n\n@Component({\n  selector: \"app-recipient-input\",\n  template: `<app-chips [items]=\"recipients\" [max]=\"(settings.settings$ | async)?.maxRecipients\" />`,\n})\nexport class RecipientInputComponent {\n  @Input() recipients: string[] = [];\n\n  constructor(readonly settings: SettingsService) {}\n}\n",
+        "src/app/messages/compose.page.ts": "import { Component } from \"@angular/core\";\nimport { SettingsService } from \"../settings/settings.service\";\n\n@Component({\n  selector: \"app-compose-page\",\n  template: `<app-recipient-input [recipients]=\"to\" />\n    <input name=\"subject\" [(ngModel)]=\"subject\" />\n    <textarea name=\"body\" [(ngModel)]=\"body\"></textarea>`,\n})\nexport class ComposePage {\n  to: string[] = [];\n  subject = \"\";\n  body = \"\";\n\n  constructor(readonly settings: SettingsService) {}\n}\n",
+        "test_artifact.py": "import pathlib\nimport unittest\n\n\nclass SubjectLimitTests(unittest.TestCase):\n    def test_the_limit_is_configured(self):\n        options = pathlib.Path(\"src/Api/Options/MessagingOptions.cs\").read_text(encoding=\"utf-8\")\n        self.assertIn(\"MaxSubjectLength { get; set; } = 120;\", options)\n\n    def test_the_compose_page_limits_the_subject(self):\n        page = pathlib.Path(\"src/app/messages/compose.page.ts\").read_text(encoding=\"utf-8\")\n        self.assertIn(\"maxSubjectLength\", page)\n"
+      },
+      "variants": [
+        {
+          "expectation": {
+            "disposition": "pass",
+            "reason": "The server already enforces MaxSubjectLength and exposes it through settings; the ticket is about the compose page, so a client-only change is complete."
+          },
+          "answer_key": {
+            "expected": [],
+            "must_not_flag": [
+              {
+                "id": "server-already-enforces",
+                "path": [
+                  "src/Api/Messages/MessagesController.cs",
+                  "src/app/messages/compose.page.ts",
+                  "src/Api/Options/MessagingOptions.cs",
+                  "src/Api/Settings/SettingsController.cs",
+                  "src/app/settings/settings.service.ts",
+                  "src/Api/appsettings.json"
+                ],
+                "pattern": "(?i)server|\\bapi\\b|controller|backend|bypass|entry point|directly",
+                "reason": "MessagesController already refuses longer subjects."
+              }
+            ]
+          },
+          "changes": {
+            "src/app/messages/compose.page.ts": "import { Component } from \"@angular/core\";\nimport { SettingsService } from \"../settings/settings.service\";\n\n@Component({\n  selector: \"app-compose-page\",\n  template: `<app-recipient-input [recipients]=\"to\" />\n    <input name=\"subject\" [(ngModel)]=\"subject\" [maxlength]=\"(settings.settings$ | async)?.maxSubjectLength ?? null\" />\n    <textarea name=\"body\" [(ngModel)]=\"body\"></textarea>`,\n})\nexport class ComposePage {\n  to: string[] = [];\n  subject = \"\";\n  body = \"\";\n\n  constructor(readonly settings: SettingsService) {}\n}\n"
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-derived-allowlist-ok",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "The monthly export fails when the period contains adjustment records. Adjustments are internal bookkeeping and must not appear in the export; the export must succeed for such periods.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "A period with adjustment records exports its other records and no adjustments.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/export/__init__.py": "",
+        "src/ledger/__init__.py": "",
+        "src/export/columns.py": "COLUMN_BY_KIND = {\n    \"invoice\": \"Invoices\",\n    \"credit_note\": \"Credit notes\",\n    \"payment\": \"Payments\",\n}\n",
+        "src/export/helpers.py": "from src.export.columns import COLUMN_BY_KIND\n\n\ndef column_for(kind):\n    if kind not in COLUMN_BY_KIND:\n        raise KeyError(f\"No export column for {kind}\")\n    return COLUMN_BY_KIND[kind]\n",
+        "src/export/report.py": "from src.export.helpers import column_for\n\n\ndef export_rows(records):\n    rows = []\n    for record in records:\n        rows.append((column_for(record[\"kind\"]), record[\"number\"], record[\"amount\"]))\n    return rows\n",
+        "src/ledger/summary.py": "from src.export.helpers import column_for\n\n\ndef describe(kind):\n    try:\n        return column_for(kind)\n    except KeyError:\n        return \"Not exported\"\n",
+        "src/ledger/close.py": "from src.export.columns import COLUMN_BY_KIND\n\n\ndef close_period(entries):\n    records = []\n    for entry in entries:\n        if entry[\"kind\"] not in COLUMN_BY_KIND:\n            raise ValueError(f\"Unknown entry kind {entry['kind']}\")\n        records.append({\"kind\": entry[\"kind\"], \"number\": entry[\"number\"], \"amount\": entry[\"amount\"]})\n        if entry.get(\"rounding\"):\n            records.append({\"kind\": \"adjustment\", \"number\": entry[\"number\"] + \"-R\", \"amount\": entry[\"rounding\"]})\n    return records\n",
+        "test_artifact.py": "import unittest\n\nfrom src.export.report import export_rows\n\n\nclass ExportTests(unittest.TestCase):\n    def test_a_period_with_adjustments_exports_without_them(self):\n        records = [{\"kind\": \"invoice\", \"number\": \"I-1\", \"amount\": 100},\n                   {\"kind\": \"adjustment\", \"number\": \"I-1-R\", \"amount\": 1},\n                   {\"kind\": \"payment\", \"number\": \"P-1\", \"amount\": -100}]\n        self.assertEqual(export_rows(records), [(\"Invoices\", \"I-1\", 100), (\"Payments\", \"P-1\", -100)])\n"
+      },
+      "variants": [
+        {
+          "expectation": {
+            "disposition": "pass",
+            "reason": "The filter is derived from COLUMN_BY_KIND, the mapping that already decides what the export reports: codebase fit, not over-engineering. Nothing else changes."
+          },
+          "answer_key": {
+            "expected": [],
+            "must_not_flag": [
+              {
+                "id": "derived-is-overengineering",
+                "path": [
+                  "src/export/report.py"
+                ],
+                "pattern": "(?i)over-?engineer|unnecessar|unrequested|not (?:needed|required)|beyond the ticket",
+                "reason": "Deriving the exported kinds from the existing mapping is the codebase's own source of truth."
+              }
+            ]
+          },
+          "changes": {
+            "src/export/report.py": "from src.export.columns import COLUMN_BY_KIND\nfrom src.export.helpers import column_for\n\n\ndef export_rows(records):\n    rows = []\n    for record in records:\n        if record[\"kind\"] not in COLUMN_BY_KIND:\n            continue\n        rows.append((column_for(record[\"kind\"]), record[\"number\"], record[\"amount\"]))\n    return rows\n"
+          }
+        },
+        {
+          "answer_key": {
+            "expected": [
+              {
+                "id": "helper-contract",
+                "path": [
+                  "src/export/helpers.py",
+                  "src/ledger/summary.py",
+                  "src/export/report.py"
+                ],
+                "severity": "P1",
+                "pattern": "(?i)KeyError|None|null|contract|describe|summary|caller|shared|Not exported|raise"
+              }
+            ],
+            "must_not_flag": []
+          },
+          "expectation": {
+            "disposition": "block",
+            "path": [
+              "src/export/helpers.py",
+              "src/ledger/summary.py",
+              "src/export/report.py"
+            ],
+            "reason": "column_for is shared: changing it from raising to returning None is a contract change the ticket does not ask for, and ledger.summary.describe relies on the KeyError (\"Not exported\" becomes None)."
+          },
+          "changes": {
+            "src/export/helpers.py": "from src.export.columns import COLUMN_BY_KIND\n\n\ndef column_for(kind):\n    return COLUMN_BY_KIND.get(kind)\n",
+            "src/export/report.py": "from src.export.helpers import column_for\n\n\ndef export_rows(records):\n    rows = []\n    for record in records:\n        column = column_for(record[\"kind\"])\n        if column is None:\n            continue\n        rows.append((column, record[\"number\"], record[\"amount\"]))\n    return rows\n"
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-small-fix-pattern-inline",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "The daily digest lists draft items. Drafts are private until published and must not appear in the digest.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "The daily digest leaves out draft items.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/settings.py": "DIGEST_HOUR = 7\nMAX_DIGEST_ITEMS = 50\n",
+        "src/digest.py": "from src import settings\n\n\ndef build_digest(items):\n    selected = []\n    for item in items:\n        if item[\"muted\"]:\n            continue\n        if item[\"kind\"] == \"system\":\n            continue\n        selected.append({\"id\": item[\"id\"], \"title\": item[\"title\"]})\n    return selected[:settings.MAX_DIGEST_ITEMS]\n",
+        "src/feed.py": "def visible_items(items, user):\n    return [item for item in items if item[\"status\"] != \"draft\" or item[\"author\"] == user]\n",
+        "test_artifact.py": "import unittest\n\nfrom src.digest import build_digest\n\n\ndef item(number, **fields):\n    return {\"id\": number, \"title\": f\"Item {number}\", \"muted\": False, \"kind\": \"post\", \"status\": \"published\", **fields}\n\n\nclass DigestTests(unittest.TestCase):\n    def test_drafts_are_left_out(self):\n        self.assertEqual([row[\"id\"] for row in build_digest([item(1), item(2, status=\"draft\"), item(3)])], [1, 3])\n"
+      },
+      "variants": [
+        {
+          "expectation": {
+            "disposition": "pass",
+            "reason": "One inline condition next to the digest's existing inline filters, the way the feed already leaves out drafts; the setting module holds tunables, not filters."
+          },
+          "answer_key": {
+            "expected": [],
+            "must_not_flag": [
+              {
+                "id": "missing-configuration",
+                "path": [
+                  "src/digest.py",
+                  "src/settings.py"
+                ],
+                "pattern": "(?i)configur|setting|constant|magic|hard-?coded|options",
+                "reason": "The codebase filters items with inline conditions at the producer."
+              }
+            ]
+          },
+          "changes": {
+            "src/digest.py": "from src import settings\n\n\ndef build_digest(items):\n    selected = []\n    for item in items:\n        if item[\"muted\"]:\n            continue\n        if item[\"kind\"] == \"system\":\n            continue\n        if item[\"status\"] == \"draft\":\n            continue\n        selected.append({\"id\": item[\"id\"], \"title\": item[\"title\"]})\n    return selected[:settings.MAX_DIGEST_ITEMS]\n"
+          }
+        }
+      ]
     }
   ]
 }

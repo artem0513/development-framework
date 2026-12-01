@@ -9,9 +9,13 @@ the implementer's reasoning.
   the questioned hunk's requirement or an owner approval (`ase task author-answers`). Questions and
   answers go into the final report.
 - The complexity validator gets the script's list of new things, searches the codebase for an
-  existing mechanism that does the same, and flags workarounds.
+  existing mechanism that does the same, and flags workarounds and pattern gaps.
+- All three ask whether the codebase owner would expect a value or rule to live, or be enforced,
+  elsewhere given the codebase's existing pattern for its class. From the blind reader and the
+  complexity validator such a claim is a finding only with a cited `path:line` of that pattern.
 """
 import copy
+import re
 
 from ..state import hash_value, read_record, transaction, write_record
 from .hunks import CATEGORIES
@@ -27,30 +31,55 @@ CANNOT_JUSTIFY = 'cannot justify'
 NONE_FOUND = 'none found'
 WORKAROUNDS = ('consumer compensates for a source fault', 'flag compensates for the change\'s own side effect',
                'patches a symptom instead of the cause')
+PATTERN_GAPS = ('value hardcoded or repeated where the codebase has a configuration or settings pattern for its class',
+                'rule enforced on one tier where the pattern enforces it on the server too')
+# A claim that the codebase keeps or enforces something elsewhere names that place: a file with an
+# extension and a line, as in "src/Options/UploadOptions.cs:12". Without one it is a hunch, not a finding.
+# The extension starts with a letter, so a ratio such as "1.5:1" is no citation.
+PATTERN_CITATION = re.compile(r'[\w.\\/-]+\.[A-Za-z]\w*:\d+')
 MAX_QUESTIONS = 5
 MAX_FIELD_CHARACTERS = 1000
 MAX_HUNK_LINES = 400
 WITHHELD = ('Validation pass: the plan, proposal, change ledger, implementation notes and earlier verdicts are '
             'withheld. Judge the diff against the ticket, its confirmed contract and the surrounding code only.')
+ELSEWHERE = ('would the codebase owner expect this value or rule to live, or be enforced, elsewhere given how the '
+             'codebase already handles its class of concern (an options class or configuration, a settings endpoint or '
+             'service, a server-side check, one shared default)?')
+IN_PLACE = ('Search for two or three places handling the same class. Where that pattern is an inline condition at the '
+            'producer, an inline condition is in place; a condition derived from an existing mapping or other single '
+            'source of truth is in place, not over-engineering.')
 INSTRUCTIONS = {
     BLIND: ('Blind reader. Explain every hunk in handoff.hunks from the ticket and its confirmed requirements (R1..Rn) '
             'alone. Give the requirement it serves; a test, or code a requirement\'s hunks need, takes that requirement. '
             'Refactoring is done only when a requirement asks for it: a hunk that restructures code no requirement needs, '
             'or any other hunk the ticket does not need, is "' + CANNOT_JUSTIFY + '", however reasonable it looks. '
-            'Mark whether it changes behaviour and which unchanged categories it touches. Leave findings empty.'),
+            'Mark whether it changes behaviour and which unchanged categories it touches; a changed contract of a shared '
+            'helper (a throw that now returns null, a new return value its other callers see) touches signatures. '
+            'Also ask for each hunk: ' + ELSEWHERE + ' ' + IN_PLACE + ' Set expected_elsewhere to true only when the '
+            'answer is yes, and then put that existing pattern as path:line and why in elsewhere; otherwise set it to '
+            'false and leave elsewhere empty. Leave findings empty.'),
     AUTHOR: ('Ticket-author view. You wrote this ticket and see only it, its confirmed contract and the diff '
              '(handoff.hunks). Ask the most uncomfortable questions you would ask before accepting it, up to five, each '
              'tied to one hunk: why was this moved, why can everyone see this now, why a new type here, why does this '
-             'signature change, why is this needed for my ticket at all. Ask about what looks least justified. Leave '
-             'findings empty.'),
+             'signature change, why is this needed for my ticket at all. Ask about what looks least justified. When '
+             'you can cite the existing pattern as path:line, one question may also be: ' + ELSEWHERE + ' ' + IN_PLACE
+             + ' Leave findings empty.'),
     COMPLEXITY: ('Complexity and workaround check. handoff.new_things lists what the diff adds (types, exceptions, '
                  'parameters, flags, conditions, endpoints, extension points), counted by a script. For each, search '
                  'the surrounding codebase for an existing mechanism that already does the same and cite it as path:line, '
-                 'or answer "' + NONE_FOUND + '" when you searched and found nothing. List in existing_alternatives any '
+                 'or answer "' + NONE_FOUND + '" when you searched and found nothing. Cite one only when it could replace '
+                 'the new thing; when the new thing already uses or extends that existing mechanism (a field added to the '
+                 'existing settings record, a condition derived from the existing mapping), answer "' + NONE_FOUND + '" '
+                 'and say so in reason. List in existing_alternatives any '
                  'hunk that an existing way in the codebase (a sibling endpoint, guard, helper or pattern) does more '
                  'simply, citing it as path:line. Separately list workarounds: a '
                  'consumer compensating instead of a fix at the source, a flag that compensates for the change\'s own '
-                 'side effect, or a symptom patched instead of its cause. Leave findings empty.'),
+                 'side effect, or a symptom patched instead of its cause. Separately list pattern_gaps, asking for each '
+                 'hunk: ' + ELSEWHERE + ' ' + IN_PLACE + ' A gap is a value hardcoded or repeated per consumer where the codebase keeps '
+                 'values of its class in configuration or an options class exposed through its settings channel, or a '
+                 'rule users can bypass by calling the server that the diff enforces on one tier only where the codebase '
+                 'enforces such rules on the server too (not when the server already enforces it or the ticket limits '
+                 'the scope to the client). Cite the existing pattern as path:line in pattern. Leave findings empty.'),
 }
 
 
@@ -79,7 +108,8 @@ def schema(base, purpose, hunk_ids, requirement_ids, new_things=()):
     if purpose == BLIND:
         row = {'hunk_id': hunk, 'justification': {'type': 'string', 'enum': [*requirement_ids, CANNOT_JUSTIFY]},
                'behaviour_changing': {'type': 'boolean'},
-               'categories': {'type': 'array', 'items': {'type': 'string', 'enum': list(CATEGORIES)}}, 'reason': bounded}
+               'categories': {'type': 'array', 'items': {'type': 'string', 'enum': list(CATEGORIES)}}, 'reason': bounded,
+               'expected_elsewhere': {'type': 'boolean'}, 'elsewhere': {'type': 'string', 'maxLength': MAX_FIELD_CHARACTERS}}
         fields['hunk_justifications'] = (row, {'minItems': len(hunk_ids), 'maxItems': len(hunk_ids)})
     elif purpose == AUTHOR:
         fields['author_questions'] = ({'hunk_id': hunk, 'question': bounded},
@@ -92,6 +122,8 @@ def schema(base, purpose, hunk_ids, requirement_ids, new_things=()):
                                            {'maxItems': len(hunk_ids)})
         fields['workarounds'] = ({'hunk_id': hunk, 'kind': {'type': 'string', 'enum': list(WORKAROUNDS)}, 'reason': bounded},
                                  {'maxItems': len(hunk_ids)})
+        fields['pattern_gaps'] = ({'hunk_id': hunk, 'kind': {'type': 'string', 'enum': list(PATTERN_GAPS)},
+                                   'pattern': bounded, 'reason': bounded}, {'maxItems': len(hunk_ids)})
     for name, (row, limits) in fields.items():
         value['properties'][name] = {'type': 'array', **limits, 'items': {
             'type': 'object', 'properties': row, 'required': list(row), 'additionalProperties': False}}
@@ -120,7 +152,8 @@ def _ledger_reason(entries, hunk_id):
 
 
 def blind_gate(contract, entries, hunks, receipt, store=None):
-    """Findings from the blind reader, compared with the ledger (receipt currency is checked separately)."""
+    """Findings from the blind reader, compared with the ledger, and its cited pattern placements (receipt currency is
+    checked separately)."""
     from .justification import _approval_problem
     rows = {row.get('hunk_id'): row for row in (_payload(receipt).get('hunk_justifications') or []) if isinstance(row, dict)}
     requirements = {row['id']: row for row in (contract.get('intent') or {}).get('requirements', [])}
@@ -143,11 +176,16 @@ def blind_gate(contract, entries, hunks, receipt, store=None):
         approved = approval is not None and _approval_problem(store, approval) is None
         if row.get('behaviour_changing') and touched and not approved:
             rejected.append(label + ' changes behaviour in unchanged ' + ', '.join(touched) + ' without owner approval')
+        elsewhere = str(row.get('elsewhere') or '')
+        if row.get('expected_elsewhere') is True and PATTERN_CITATION.search(elsewhere) and not approved:
+            rejected.append(label + ' belongs where the codebase handles its class of concern: ' + elsewhere[:300]
+                            + ' (follow that pattern, or raise it to the owner)')
     return rejected
 
 
 def complexity_gate(receipt, new_things, entries=None, store=None):
-    """(findings, owner-dispositioned notes): a new thing an existing mechanism could replace, and each workaround.
+    """(findings, owner-dispositioned notes): a new thing an existing mechanism could replace, each workaround and
+    each cited pattern gap.
 
     A finding on a hunk whose ledger entry carries a valid owner approval is the owner's recorded decision: it is
     reported, not blocking.
@@ -171,6 +209,11 @@ def complexity_gate(receipt, new_things, entries=None, store=None):
         if isinstance(row, dict):
             rows.append((row.get('hunk_id'), 'Complexity check: hunk ' + str(row.get('hunk_id')) + ' is a workaround ('
                          + str(row.get('kind')) + '): ' + str(row.get('reason', ''))[:300]))
+    for row in payload.get('pattern_gaps') or []:
+        if isinstance(row, dict) and PATTERN_CITATION.search(str(row.get('pattern', ''))):
+            rows.append((row.get('hunk_id'), 'Complexity check: hunk ' + str(row.get('hunk_id')) + ' leaves the codebase '
+                         'pattern (' + str(row.get('kind')) + '): ' + str(row.get('pattern'))[:200] + ': '
+                         + str(row.get('reason', ''))[:200]))
     approved = {hunk_id for hunk_id, entry in (entries or {}).items() if entry.get('owner_approval') is not None
                 and _approval_problem(store, entry['owner_approval']) is None}
     return ([text for hunk_id, text in rows if hunk_id not in approved],

@@ -76,12 +76,12 @@ class PortableInstallTests(unittest.TestCase):
         result = installer.apply_install(json.loads(json.dumps(manifest)))
         self.assertEqual(result["scope"], "project")
         canonical = sorted((ROOT / "skills").glob("*/SKILL.md"))
-        self.assertEqual(len(canonical), 11)
+        self.assertEqual(len(canonical), 12)
         for target, relative, native in (("codex", ".agents/skills", ".codex/agents"),
                                          ("claude", ".claude/skills", ".claude/agents"),
                                          ("copilot", ".github/skills", ".github/agents")):
             installed = self.project / relative
-            self.assertEqual(len(list(installed.glob("*/SKILL.md"))), 11)
+            self.assertEqual(len(list(installed.glob("*/SKILL.md"))), 12)
             for source in (ROOT / "skills").rglob("*"):
                 if source.is_file() and "__pycache__" not in source.parts and source.suffix != ".pyc":
                     self.assertEqual((installed / source.relative_to(ROOT / "skills")).read_bytes(), source.read_bytes())

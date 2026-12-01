@@ -4,7 +4,8 @@ Use before choosing how to implement a software or infrastructure change. Build 
 change that meets the ticket's acceptance criteria and fits the project's existing patterns, the
 way a careful developer on this team would. Correct code with unrequested machinery is a failed
 delivery: the team has to remove it. A workaround that avoids touching the right code is not
-"small" either. Scale the steps below to the task: one line each for a trivial change. See the
+"small" either, nor is a client-only or hardcoded change where the codebase's pattern for that
+concern uses configuration or server enforcement. Scale the steps below to the task: one line each for a trivial change. See the
 [calibration examples](solution-calibration.md).
 
 ## 0. Understand the problem first; code comes after
@@ -42,6 +43,18 @@ for its named ancestor stage and apply its relevant decisions within the child t
   services/apps, how they exchange data and **who owns each contract**; components and the
   existing path for this kind of work; the files to change and their size. Use code, config,
   docs/ADRs, Git history and PR/issue discussion; mark what is unverified.
+- **Discover the pattern for the concern's class.** Before designing, classify the concern (a
+  tunable value or limit, a permission, a validation rule, a message, a data filter, a mapping)
+  and read two or three places where the codebase already handles that class: where such values
+  live (options class, configuration, constants), how they reach other tiers (settings endpoint or
+  service), which tier enforces the rule and where defaults are set. Follow it: a value used in
+  several places is defined once at that source, in one unit end to end; a rule a user can bypass
+  by calling the server (limit, permission, validation) is enforced on the server too, unless the
+  server already enforces it or the ticket limits the scope to the client; a new server check is
+  named in the plan for the owner's approval. Where the pattern is an
+  inline condition at the producer, follow that. Discovery is a few read-only searches; it never
+  creates an abstraction by itself. Record it as the intent's `pattern` ([change
+  justification](change-justification.md)).
 - **Reuse first.** Before adding any mechanism, search for the project's existing one
   (email/notification command, job, transaction pattern, validation, caching, auth check) and use
   it. Record what you searched and found. Adding a case at the project's existing extension point

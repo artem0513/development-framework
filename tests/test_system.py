@@ -17,6 +17,8 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+# A launcher run takes seconds; the timeout bounds the launcher process itself.
+LAUNCHER_TIMEOUT_SECONDS = 120
 CLEAN_COMMIT_CHECK = "installed from a clean framework commit"
 # A dirty source cannot vouch for what it installed, so its source checks are unavailable too.
 DIRTY_SOURCE_CHECKS = [CLEAN_COMMIT_CHECK, "review-quality fixture tests pass", "public-content generic checks pass"]
@@ -346,8 +348,9 @@ class SystemTests(unittest.TestCase):
         else:
             command = [str(codex / "bin" / "ase")]
         def launcher(*args):
-            result = subprocess.run([*command, "--repo", str(self.repo), *args], env=launch_env,
-                                    cwd=self.base, capture_output=True, text=True)
+            # A launcher forwards piped input, so it never inherits the runner's input.
+            result = subprocess.run([*command, "--repo", str(self.repo), *args], env=launch_env, cwd=self.base,
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=LAUNCHER_TIMEOUT_SECONDS)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return json.loads(result.stdout)
         def assert_state_home(state_dir, target):

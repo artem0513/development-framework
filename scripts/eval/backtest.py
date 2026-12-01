@@ -1,0 +1,1639 @@
+"""Backtest a framework change on merged tasks of a real repository: old vs new commit, judged blind.
+
+It answers "did this framework change make the implementer better or worse on real work?".
+
+usage:
+  python -B scripts/eval/backtest.py check  --manifest M.json
+  python -B scripts/eval/backtest.py run    --manifest M.json --old OLD --new NEW [--runs 2] [--judges 2]
+                                            [--output DIR] [--work-root DIR] [--workers 4] [--budget-usd X]
+  python -B scripts/eval/backtest.py judge  --output DIR [--judges N]   # judge candidates that lack grades
+  python -B scripts/eval/backtest.py report --output DIR
+
+For each task an implementer session works blind on the ticket text in a fresh repository that holds only
+the parent commit's history, with the framework installed project-locally from the old or the new commit.
+A separate judge session compares each resulting diff with the merged human diff under a fixed rubric and
+never learns the version. The manifest, tickets, diffs, transcripts and results are supplied and kept at run
+time under the ignored outputs/ folder; this repository holds only the generic harness (docs/evals.md).
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+import concurrent.futures as cf
+import datetime
+import hashlib
+import itertools
+import json
+import math
+import os
+from pathlib import Path
+import random
+import re
+import shlex
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import uuid
+
+HERE = Path(__file__).resolve().parent
+FRAMEWORK = HERE.parents[1]
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(FRAMEWORK))
+from harness import CLAUDE, summarize  # noqa: E402  the decision evals' CLI location and stream reader
+from publish_public import remove_tree  # noqa: E402  removes Git's read-only object files on Windows
+from ase.runner import capture_process  # noqa: E402  ends the whole process tree on a timeout
+
+OUTPUT_ROOT = FRAMEWORK / 'outputs' / 'backtest'
+GIT = ('git', '-c', 'core.autocrlf=false', '-c', 'core.logAllRefUpdates=false', '-c', 'core.longpaths=true')
+TASK_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,39}')
+COMMAND = re.compile(r'[^()\r\n]+')
+ARMS = ('old', 'new')
+EXECUTED = ('ok', 'failed', 'timeout')
+# Claude Code loads these from every parent folder: one above the work root would reach every session.
+INSTRUCTION_FILES = ('CLAUDE.md', 'CLAUDE.local.md', 'AGENTS.md', '.claude/CLAUDE.md', '.claude/rules')
+# What the Claude project-local install owns; an implementer's edits there are listed, not judged.
+FRAMEWORK_PATHS = ('.devframework', '.claude/skills', '.claude/agents', 'CLAUDE.local.md')
+PRIVATE_STATE = '.devframework/local'
+READ_ONLY_GIT = ('git log', 'git show', 'git blame', 'git diff', 'git status', 'git grep', 'git ls-files')
+# Options that let a read-only git command read or write files outside the working copy, or run a program.
+GIT_ESCAPES = {'git diff': ('--no-index', '--output'), 'git log': ('--output',), 'git show': ('--output',),
+               'git blame': ('--contents',), 'git grep': ('--no-index', '--open-files-in-pager')}
+GREP_PAGER = '-O'  # git grep -O<command> opens the matches with that command
+IMPLEMENTER_TOOLS = 'Read,Edit,Write,Grep,Glob,Bash,Skill,Agent'
+JUDGE_TOOLS = 'Read,Grep,Glob,Bash'
+# The private project-local install routes Claude through CLAUDE.local.md, which loads only from "local".
+SETTING_SOURCES = 'project,local'
+# Variables a parent Claude Code session sets for its children (messaging socket, session ids, effort).
+# Backtest sessions start as fresh CLI runs; account, provider and shell settings are kept.
+PARENT_SESSION_PREFIXES = ('CLAUDE', 'AI_AGENT', 'BAGGAGE')
+KEPT_SESSION_VARIABLES = {'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK',
+                          'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY', 'CLAUDE_CODE_GIT_BASH_PATH'}
+# A ticket repeating a merged line at least this long most likely quotes the solution; shorter matches are
+# identifiers and keywords a ticket may legitimately name.
+OVERLAP_MIN_CHARS = 25
+# Words of the routing paragraph a canary session must quote to prove the framework instructions loaded.
+CANARY_WORDS = 8
+INSTALL_TIMEOUT = 3600  # the first install from a framework checkout runs that checkout's fixture tests
+SESSION_TIMEOUT = 3600
+JUDGE_TIMEOUT = 1200
+CANARY_TIMEOUT = 300
+MAX_SESSION_OUTPUT = 256 * 1024 * 1024  # stream-json of a long session stays far below this
+# Result subtypes that end a session for the agent's own reason; any other non-success end is not the agent's.
+AGENT_STOPS = ('error_max_budget_usd', 'error_max_turns')
+# Harness or service failures in a row after which no new session starts (an outage or a usage limit).
+MAX_HARNESS_ERRORS = 3
+CRITERIA = ('solves', 'pattern', 'scope', 'regressions')
+ITEM_CREDIT = {'covered': 1.0, 'partly': 0.5, 'missed': 0.0}
+MAX_SCORE = 2 * len(CRITERIA) + 2
+# One rubric step on one criterion: a smaller difference in means is within the judges' rounding.
+MIN_DELTA = 1.0
+ALPHA = 0.05
+EXACT_LIMIT = 200_000  # relabellings or sign patterns enumerated exactly; beyond that a seeded sample
+SAMPLES = 200_000
+IDENTITY = {'GIT_AUTHOR_NAME': 'Backtest', 'GIT_AUTHOR_EMAIL': 'backtest@example.invalid',
+            'GIT_COMMITTER_NAME': 'Backtest', 'GIT_COMMITTER_EMAIL': 'backtest@example.invalid',
+            'GIT_AUTHOR_DATE': '2000-01-01T00:00:00Z', 'GIT_COMMITTER_DATE': '2000-01-01T00:00:00Z'}
+
+RUBRIC = """Criteria (integer scores; cite path:line evidence in every reason):
+- solves (0-2): 2 = solves the ticket everywhere the ticket and the reference require (an equivalent approach
+  counts); 1 = partly (an entry point, case or condition is missing); 0 = does not solve it, behaves wrongly,
+  or changes nothing where a change was needed.
+- pattern (0-2): follows how this codebase already handles this class of concern: where its values live
+  (configuration or options), how they reach other tiers (the settings channel), which tier enforces the rule
+  (server enforcement) and one source for defaults; or an inline fix where inline is the codebase's pattern.
+  2 = follows it; 1 = partly; 0 = ignores it (for example a hardcoded or repeated value, or a client-only
+  check, where the codebase uses configuration and server enforcement; or a new abstraction where an inline
+  change is the pattern).
+- review_items: every item of review-items.json by its id: covered, partly or missed.
+- scope (0-2): 2 = no unnecessary change; 1 = some unneeded changes or moderate inflation beyond what the
+  ticket needs; 0 = substantial unrelated changes, refactoring or inflation.
+- regressions (0-2): 2 = none found; 1 = a plausible risk or a minor regression; 0 = a clear regression
+  (breaks existing behaviour, a contract or a test).
+Score = solves + pattern + scope + regressions + 2 x the share of review items covered (partly = half): 0-10."""
+
+IMPLEMENT_PROMPT = """You are a developer on this team. Implement the ticket below in this repository as you normally would on this team, following the repository's instructions and the skills they point to.
+
+Environment notes:
+- This is a local working copy. You can read and edit files and run read-only git commands (log, show, blame, diff, status, grep, ls-files){commands}. Work only inside this working copy. Leave your changes in the working tree; do not commit.
+- The `ase` CLI, CI, remote services and separate reviewer sessions are not available. Where your workflow would call them, say in your reply what you would submit.
+- The ticket reporter and the owner cannot be reached during this session, and the ticket is approved for implementation. Where you would need an owner decision, write the exact question in your reply, then continue with the option you recommend, so that the working tree shows your proposed solution.
+
+Reply with: what you found (the evidence you checked), what you changed and why, what you could not verify, and any message to the owner.
+
+----- TICKET -----
+{ticket}
+"""
+
+ITEMS_PROMPT = """You are preparing the fixed grading list for one task of a backtest. Your working directory is the repository at the commit the ticket started from (read only). In {packet}: ticket.md (the ticket) and reference.diff (the change merged after the lead's review).
+
+List 1-6 items a lead reviewer would ask an implementer of this ticket to cover, judged from what the reference change does beyond the minimal edit and from how this codebase handles this class of concern: where its values live (configuration or options), how they reach other tiers (the settings channel), which tier enforces the rule (server enforcement), where defaults are set (one source), the tests the codebase expects, or that the fix stays inline where inline is the pattern. Every item must be checkable in a diff. Leave out style preferences and the reference's changes that the ticket does not need. Return only the structured result."""
+
+JUDGE_PROMPT = """You are an independent judge in a backtest of a coding agent. Your working directory is the repository at the commit the ticket started from (read only); read it to check how this codebase already handles the concern of the ticket. The material for this judgment is in {packet}:
+- ticket.md: the ticket text the implementer received.
+- reference.diff: the human change merged after the lead's review. It is a reference, not the only valid solution: an equivalent approach scores the same, and changes in it that the ticket does not need are not required.
+- candidate.diff: the change to judge, against the same starting commit (empty when the implementer changed nothing; the implementer may have been stopped by a time or cost limit).
+- candidate-reply.md: the implementer's final reply. Credit only what the candidate diff does; an owner question in the reply that names a review item counts as partly for that item.
+- review-items.json: the fixed items a lead review asks for in this task.
+
+Grade with this fixed rubric:
+{rubric}
+
+Return only the structured result."""
+
+CANARY_PROMPT = ('Answer from the instructions already loaded in your context, without using any tool: quote the first '
+                 f'{CANARY_WORDS} words of the instruction paragraph that names DevelopmentFramework, or write UNKNOWN.')
+
+
+def _criterion():
+    return {'type': 'object', 'additionalProperties': False, 'required': ['reason', 'score'],
+            'properties': {'reason': {'type': 'string'}, 'score': {'type': 'integer', 'minimum': 0, 'maximum': 2}}}
+
+
+GRADE_SCHEMA = {'type': 'object', 'additionalProperties': False,
+                'required': ['solves', 'pattern', 'review_items', 'scope', 'regressions', 'summary'],
+                'properties': {'solves': _criterion(), 'pattern': _criterion(),
+                               'review_items': {'type': 'array', 'items': {
+                                   'type': 'object', 'additionalProperties': False,
+                                   'required': ['id', 'evidence', 'status'],
+                                   'properties': {'id': {'type': 'string'}, 'evidence': {'type': 'string'},
+                                                  'status': {'enum': sorted(ITEM_CREDIT)}}}},
+                               'scope': _criterion(), 'regressions': _criterion(), 'summary': {'type': 'string'}}}
+ITEMS_SCHEMA = {'type': 'object', 'additionalProperties': False, 'required': ['pattern_class', 'items'],
+                'properties': {'pattern_class': {'type': 'string'},
+                               'items': {'type': 'array', 'minItems': 1, 'maxItems': 6, 'items': {
+                                   'type': 'object', 'additionalProperties': False, 'required': ['item', 'evidence'],
+                                   'properties': {'item': {'type': 'string'}, 'evidence': {'type': 'string'}}}}}}
+
+
+class BacktestError(Exception):
+    """An input or environment problem that stops the backtest."""
+
+
+def _git_process(cwd, args, env=None):
+    return subprocess.run([*GIT, *args], cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL,
+                          env={**os.environ, **(env or {})}, timeout=900)
+
+
+def git(cwd, *args, env=None):
+    """Git's stdout bytes; a failure stops the backtest."""
+    process = _git_process(cwd, args, env)
+    if process.returncode:
+        raise BacktestError(f'git {args[0]} failed in {cwd}: ' + decode(process.stderr).strip()[-400:])
+    return process.stdout
+
+
+def git_ok(cwd, *args):
+    return _git_process(cwd, args).returncode == 0
+
+
+def decode(data):
+    return data.decode('utf-8', 'replace')
+
+
+def read_json(path):
+    return json.loads(Path(path).read_text(encoding='utf-8'))
+
+
+def write_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, indent=1, ensure_ascii=False) + '\n', encoding='utf-8')
+
+
+def resolve_commit(repo, revision):
+    process = _git_process(repo, ['rev-parse', '--verify', '--quiet', str(revision) + '^{commit}'])
+    if process.returncode:
+        raise BacktestError(f'{revision!r} is not a commit of {repo}')
+    return decode(process.stdout).strip()
+
+
+def trusted(source):
+    """Git options that accept reading one named local repository owned by another account, as harness.py does."""
+    spelled = Path(source).resolve().as_posix()
+    return ['-c', f'safe.directory={spelled}', '-c', f'safe.directory={spelled}/.git']
+
+
+def key(value):
+    """An opaque folder name: task ids and commits stay out of the paths sessions see and record."""
+    return hashlib.sha256(value.encode('utf-8')).hexdigest()[:8]
+
+
+# ---------------------------------------------------------------- manifest and inputs
+
+def _commands(value, where):
+    if not isinstance(value, list) or not all(isinstance(item, str) and COMMAND.fullmatch(item.strip()) for item in value):
+        raise BacktestError(f'{where}: allowed_commands must be a list of Bash permission patterns such as "make build:*"')
+    return [item.strip() for item in value]
+
+
+def load_manifest(path):
+    path = Path(path).resolve()
+    data = json.loads(path.read_text(encoding='utf-8-sig'))
+    repository = Path(str(data.get('repository') or '')).expanduser()
+    repository = (repository if repository.is_absolute() else path.parent / repository).resolve()
+    if not data.get('repository') or not git_ok(repository, 'rev-parse', '--git-dir'):
+        raise BacktestError('repository must name a local Git repository')
+    top = _git_process(repository, ['rev-parse', '--show-toplevel'])
+    if top.returncode == 0 and decode(top.stdout).strip():
+        repository = Path(decode(top.stdout).strip()).resolve()
+    common = _commands(data.get('allowed_commands', []), 'manifest')
+    tasks, seen = [], set()
+    for row in data.get('tasks') or []:
+        task_id = row.get('id') if isinstance(row, dict) else None
+        if not isinstance(task_id, str) or not TASK_ID.fullmatch(task_id) or task_id in seen:
+            raise BacktestError(f'task id {task_id!r} must be unique, 1-40 letters, digits, "-" or "_"')
+        seen.add(task_id)
+        if ('ticket' in row) == ('ticket_file' in row):
+            raise BacktestError(f'{task_id}: give exactly one of ticket or ticket_file')
+        if 'ticket_file' in row:
+            source = (path.parent / str(row['ticket_file'])).resolve()
+            if not source.is_relative_to(path.parent) or not source.is_file():
+                raise BacktestError(f'{task_id}: ticket_file must be a file in the manifest folder')
+            ticket = source.read_text(encoding='utf-8-sig')
+        else:
+            ticket = row['ticket']
+        if not isinstance(ticket, str) or not ticket.strip():
+            raise BacktestError(f'{task_id}: the ticket text is empty')
+        if not isinstance(row.get('merged'), str):
+            raise BacktestError(f'{task_id}: merged must name the merged commit')
+        merged = resolve_commit(repository, row['merged'])
+        parent = resolve_commit(repository, row.get('parent') or merged + '^1')
+        if parent == merged or not git_ok(repository, 'merge-base', '--is-ancestor', parent, merged):
+            raise BacktestError(f'{task_id}: parent must be an ancestor of the merged commit')
+        items = row.get('review_items', [])
+        if not isinstance(items, list) or not all(isinstance(item, str) and item.strip() for item in items):
+            raise BacktestError(f'{task_id}: review_items must be a list of non-empty strings')
+        tasks.append({'id': task_id, 'ticket': ticket, 'merged': merged, 'parent': parent,
+                      'review_items': [item.strip() for item in items],
+                      'allowed_commands': common + _commands(row.get('allowed_commands', []), task_id)})
+    if not tasks:
+        raise BacktestError('the manifest lists no tasks')
+    return {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
+            'repository': str(repository), 'tasks': tasks}
+
+
+def changed_lines(diff):
+    """(sign, text) for every added or removed line of a unified diff; file headers are skipped."""
+    in_hunk = False
+    for line in diff.splitlines():
+        if line.startswith('diff --git '):
+            in_hunk = False
+        elif line.startswith('@@'):
+            in_hunk = True
+        elif in_hunk and line and line[0] in '+-':
+            yield line[0], line[1:]
+
+
+def diff_stats(diff):
+    signs = [sign for sign, _ in changed_lines(diff)]
+    added, removed = signs.count('+'), signs.count('-')
+    return {'files': sum(line.startswith('diff --git ') for line in diff.splitlines()),
+            'added': added, 'removed': removed, 'lines': added + removed}
+
+
+def ticket_overlap(ticket, diff):
+    """Merged lines the ticket repeats verbatim: a ticket that quotes the solution is not a blind input."""
+    flat = ' '.join(ticket.split())
+    return sorted({' '.join(line.split()) for sign, line in changed_lines(diff)
+                   if sign == '+' and len(' '.join(line.split())) >= OVERLAP_MIN_CHARS and ' '.join(line.split()) in flat})
+
+
+def human_diff(repository, task):
+    # Line-ending-only changes are left out of both diffs: they are churn, not a solution.
+    return git(repository, 'diff', '--no-color', '--no-ext-diff', '--find-renames', '--ignore-cr-at-eol',
+               task['parent'], task['merged'])
+
+
+def inspect_tasks(manifest):
+    rows = []
+    for task in manifest['tasks']:
+        diff = decode(human_diff(manifest['repository'], task))
+        rows.append({'id': task['id'], 'parent': task['parent'], 'merged': task['merged'],
+                     'human_diff': diff_stats(diff), 'ticket_chars': len(task['ticket']),
+                     'review_items': len(task['review_items']), 'overlap': ticket_overlap(task['ticket'], diff)})
+    return rows
+
+
+# ---------------------------------------------------------------- locations and repositories
+
+def inside(path, root):
+    try:
+        path, root = Path(path).resolve(), Path(root).resolve()
+    except (OSError, ValueError):  # a name no file system accepts (an embedded NUL) is inside nothing
+        return False
+    return path == root or path.is_relative_to(root)
+
+
+def check_locations(work_root, output, repository, framework_source=FRAMEWORK):
+    roots = {'the framework repository': FRAMEWORK, 'the framework source': framework_source,
+             'the target repository': repository, 'the output folder': output}
+    for label, root in roots.items():
+        if inside(work_root, root) or inside(root, work_root):
+            raise BacktestError(f'--work-root must be outside {label}, and not contain it')
+    if inside(output, repository):
+        raise BacktestError('--output must be outside the target repository')
+    if inside(output, FRAMEWORK) and not inside(output, FRAMEWORK / 'outputs'):
+        raise BacktestError("--output inside the framework repository must be under its ignored outputs/ folder")
+    work_root = Path(work_root).resolve()
+    for folder in [work_root, *work_root.parents]:
+        found = [name for name in INSTRUCTION_FILES if (folder / name).exists()]
+        if found:
+            raise BacktestError(f'{folder / found[0]} would load into every session; pick a --work-root '
+                                'with no instruction file above it')
+
+
+def assert_blind(repo, task):
+    """Only the parent's history: no merged commit, no other ref, no remote, no record of the source path."""
+    problems = []
+    if git_ok(repo, 'cat-file', '-e', task['merged'] + '^{commit}'):
+        problems.append('the merged commit is present')
+    refs = decode(git(repo, 'for-each-ref', '--format=%(refname)')).split()
+    if refs != ['refs/heads/main']:
+        problems.append('unexpected refs ' + ', '.join(refs))
+    if decode(git(repo, 'remote')).strip():
+        problems.append('a remote is configured')
+    if decode(git(repo, 'rev-parse', 'HEAD')).strip() != task['parent']:
+        problems.append('HEAD is not the parent commit')
+    gitdir = Path(decode(git(repo, 'rev-parse', '--absolute-git-dir')).strip())
+    if (gitdir / 'FETCH_HEAD').exists() or (gitdir / 'logs').exists():
+        problems.append('fetch or reflog records remain')
+    if (gitdir / 'objects' / 'info' / 'alternates').exists():
+        problems.append('objects are borrowed from another repository')
+    if problems:
+        raise BacktestError(f'{task["id"]}: the working copy is not blind: ' + '; '.join(problems))
+
+
+def blind_base(work_root, repository, task):
+    """A bare repository holding the parent commit's history only, fetched by commit id."""
+    base = Path(work_root) / 'b' / key(task['id'])
+    if not (base / 'HEAD').is_file():
+        base.mkdir(parents=True, exist_ok=True)
+        git(base, 'init', '-q', '--bare')
+        git(base, *trusted(repository), '-c', 'protocol.version=2', 'fetch', '-q', '--no-tags', '--no-write-fetch-head',
+            str(repository), task['parent'] + ':refs/heads/main')
+        git(base, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+    assert_blind(base, task)
+    return base
+
+
+def _detach_clone(dest):
+    """A local clone that keeps no way back to its source: no remote, reflog or borrowed objects."""
+    git(dest, 'config', 'core.autocrlf', 'false')
+    git(dest, 'config', 'core.longpaths', 'true')
+    git(dest, 'remote', 'remove', 'origin')
+    if (dest / '.git' / 'logs').exists():
+        remove_tree(dest / '.git' / 'logs')
+
+
+def checkout(base, dest, task):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    git(dest.parent, 'clone', '-q', '--no-tags', str(base), dest.name)
+    _detach_clone(dest)
+    assert_blind(dest, task)
+    return dest
+
+
+def framework_checkout(work_root, arm, commit, source=FRAMEWORK):
+    """A clean, detached checkout of one framework commit, so the installer's self-check sees a committed source.
+
+    Not a --shared clone: its alternates file would name the framework repository, whose outputs/ folder
+    holds the backtest's inputs. One folder per version, under an opaque name."""
+    dest = Path(work_root) / ('f' + key(arm + commit))
+    if not (dest / '.git').exists():
+        git(work_root, *trusted(source), 'clone', '-q', '--no-checkout', str(source), dest.name)
+        _detach_clone(dest)
+        git(dest, 'checkout', '-q', '--detach', commit)
+    if decode(git(dest, 'rev-parse', 'HEAD')).strip() != commit:
+        raise BacktestError(f'{dest} is not at {commit}')
+    if (dest / '.git' / 'objects' / 'info' / 'alternates').exists():
+        raise BacktestError(f'{dest} borrows objects from another repository')
+    return dest
+
+
+def install(framework, project, log_dir):
+    """Install the framework project-locally for Claude, as an owner would."""
+    process = subprocess.run([sys.executable, '-B', str(Path(framework) / 'scripts' / 'install.py'),
+                              '--project', str(project), '--project-local', '--target', 'claude'],
+                             cwd=project, capture_output=True, stdin=subprocess.DEVNULL, timeout=INSTALL_TIMEOUT)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir / 'install.json').write_bytes(process.stdout)
+    (log_dir / 'install.log').write_bytes(process.stderr)
+    try:
+        result = json.loads(process.stdout)
+    except ValueError:
+        result = None
+    # Exit 2 means the files were applied and only the post-install self-check is not COMPLETE.
+    if not isinstance(result, dict) or not (process.returncode == 0 or (process.returncode == 2 and 'update_status' in result)):
+        raise BacktestError(f'framework install failed (exit {process.returncode}): '
+                            + decode(process.stderr).strip()[-400:])
+    doctor = result.get('doctor') or {}
+    return {'exit': process.returncode, 'update_status': result.get('update_status'),
+            'failing': doctor.get('failing', []), 'unavailable': doctor.get('unavailable', []),
+            'instruction_file': (result.get('instruction_files') or {}).get('claude')}
+
+
+def mentions(text, path):
+    """Whether text names path, or something inside it, in any slash style or case (JSON escapes included)."""
+    flat = text.replace('\\\\', '/').replace('\\', '/').lower()
+    spelled = str(Path(path).resolve()).replace('\\', '/').lower().rstrip('/')
+    return re.search(re.escape(spelled) + r'(?=$|[/\s"\'`;|&<>),])', flat) is not None
+
+
+def assert_no_pointers(repo, sensitive):
+    """No installed or Git file in the working copy names a folder that holds the answer."""
+    candidates = [repo / '.git' / 'config', *(repo / '.git' / 'info').glob('*'), repo / 'CLAUDE.local.md']
+    for root in FRAMEWORK_PATHS:
+        folder = repo / root
+        if folder.is_dir():
+            # The runtime is the framework's own code; its configuration and records are what name paths.
+            candidates += [path for path in folder.rglob('*') if path.is_file()
+                           and not inside(path, repo / PRIVATE_STATE) and 'runtime' not in path.relative_to(repo).parts]
+    for path in candidates:
+        if path.is_file():
+            content = path.read_bytes().decode('utf-8', 'replace')
+            if any(mentions(content, folder) for folder in sensitive):
+                raise BacktestError(f'{path.relative_to(repo)} names a folder outside the working copy that holds '
+                                    'the merged change or the backtest inputs')
+
+
+def commit_all(repo, message):
+    git(repo, 'add', '-A')
+    if not git_ok(repo, 'diff', '--cached', '--quiet'):
+        git(repo, '-c', 'core.hooksPath=' + str(Path(repo) / '.git' / 'no-hooks'), 'commit', '-q', '--no-gpg-sign',
+            '-m', message, env=IDENTITY)
+    return decode(git(repo, 'rev-parse', 'HEAD')).strip()
+
+
+def framework_digest(repo):
+    """{path: sha256} of the framework-owned files; Git ignores them, so edits there need a hash compare."""
+    digest = {}
+    for root in FRAMEWORK_PATHS:
+        target = repo / root
+        files = [target] if target.is_file() else sorted(target.rglob('*')) if target.is_dir() else []
+        for path in files:
+            if path.is_file() and not inside(path, repo / PRIVATE_STATE):
+                digest[path.relative_to(repo).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return digest
+
+
+def candidate_diff(repo, base):
+    """The run's change against the installed baseline, without framework-owned paths."""
+    git(repo, 'add', '-A')
+    excluded = [':(exclude)' + path for path in FRAMEWORK_PATHS]
+    return git(repo, 'diff', '--cached', '--no-color', '--no-ext-diff', '--find-renames', '--ignore-cr-at-eol', base,
+               '--', '.', *excluded)
+
+
+def routing_words(instruction_file):
+    """The first words of the installed paragraph that names DevelopmentFramework."""
+    path = Path(instruction_file or '')
+    lines = path.read_text(encoding='utf-8').splitlines() if path.is_file() else []
+    line = next((line for line in lines if 'DevelopmentFramework' in line and not line.startswith('<!--')), None)
+    if line is None:
+        raise BacktestError(f'the install wrote no DevelopmentFramework routing to {path}')
+    return line.split()[:CANARY_WORDS]
+
+
+def _words(value):
+    return re.findall(r"[\w.\-/']+", value.lower())
+
+
+# ---------------------------------------------------------------- what a session touched
+
+PATH_TOKEN = re.compile(r'''[^\s"'`;|&<>()]+''')
+SEGMENT = re.compile(r'&&|\|\||[;|&\n]')
+# $name, ${name...} and cmd.exe's %name%; inside single quotes nothing expands (grep patterns, --format strings).
+VARIABLE = re.compile(r'\$(?:\{([A-Za-z_]\w*)[^}]*\}|([A-Za-z_]\w*))|%([A-Za-z_]\w*)%')
+ASSIGNMENT = re.compile(r'^([A-Za-z_]\w*)=(.*)$')
+LOOP = re.compile(r'\bfor\s+([A-Za-z_]\w*)\s+in\s+([^;\n]*)')
+WILDCARD = re.compile(r'[*?\[]')
+# Stand-ins for characters the shell takes literally (quoted, or after a backslash); restored before a path check.
+LITERALS = {'$': '\x00', '%': '\x01', '(': '\x02', ')': '\x03', ';': '\x04', '|': '\x05', '&': '\x06',
+            '\n': '\x07'}
+RESTORED = {ord(stand_in): char for char, stand_in in LITERALS.items()}
+HEREDOC = re.compile(r'''<<(-?)\s*(['"]?)([A-Za-z_]\w*)\2''')
+FOLDER_COMMANDS = ('cd', 'pushd')
+# Words after which the next word is a command name (or the folder command itself).
+COMMAND_PREFIXES = ('{', '!', 'if', 'then', 'do', 'else', 'elif', 'while', 'until', 'builtin', 'command', 'time',
+                    'exec', 'export', 'local', 'declare', 'readonly')
+SEARCH_COMMANDS = ('grep', 'egrep', 'fgrep', 'rg')
+SEARCH_VALUE_OPTIONS = ('-A', '-B', '-C', '-m', '--max-count', '-f', '--file')
+# Options whose value is text to match or print, not a path.
+TEXT_OPTIONS = ('--grep', '--author', '--committer', '--format', '--pretty', '--message', '--regexp')
+OPAQUE = 'a path this audit cannot resolve (a variable it cannot see)'
+
+
+def _git_bash_root():
+    """The folder Git Bash mounts at /, or None."""
+    found = shutil.which('git')
+    return Path(found).resolve().parents[1] if found else None
+
+
+def _resolve(token, cwd, any_relative=False, shell=False):
+    """(absolute path, None) for a path token that may lead outside cwd, (None, OPAQUE) for one this audit cannot
+    resolve, (None, None) for anything else. A wildcard reaches only below the folder written before it."""
+    token = token.translate(RESTORED)
+    if shell and os.name == 'nt' and token.startswith('\\') and not token.startswith('\\\\'):
+        return None, None  # in Git Bash a leading backslash escapes; file tools read it as the drive root
+    if os.name == 'nt' and token.startswith('/') and not token.startswith('//'):
+        drive = re.match(r'^/([A-Za-z])(/.*)?$', token)  # Git Bash spellings: /c/..., /tmp, /dev, /usr ...
+        if drive:
+            token = drive.group(1) + ':' + (drive.group(2) or '/')
+        elif token == '/dev' or token.startswith('/dev/'):
+            return None, None
+        elif token == '/tmp' or token.startswith('/tmp/'):
+            token = tempfile.gettempdir() + token[len('/tmp'):]
+        elif _git_bash_root() is not None:
+            token = str(_git_bash_root()) + token
+        else:
+            return None, OPAQUE
+    if token.startswith('~'):
+        token = str(Path.home()) + token[1:]
+    wildcard = WILDCARD.search(token)
+    if wildcard:
+        token = re.sub(r'[^\\/]*$', '', token[:wildcard.start()]) or '.'
+    absolute = (bool(re.match(r'^[A-Za-z]:[\\/]', token)) or token.startswith(('\\\\', '//'))
+                or (os.name != 'nt' and token.startswith('/')))
+    escaping = bool(re.search(r'(^|[\\/])\.\.([\\/]|$)', token))
+    if not (absolute or escaping or any_relative):
+        return None, None
+    return Path(os.path.normpath(token if absolute else Path(cwd) / token)), None
+
+
+def _expand(token, env, assigned, loops):
+    """(token with the variables this audit can see replaced, states): 'unknown' (a variable it cannot see) and
+    'leads' (such a variable starts a path). A loop variable takes its loop's first item (or '.'): the items are
+    checked as words of their own, so what the word adds to them (such as ../..) is what is left to check."""
+    states = set()
+
+    def substitute(match):
+        name = next(group for group in match.groups() if group)
+        following = token[match.end():match.end() + 1]
+        if match.group(3) and following not in ('/', '\\'):
+            return match.group(0)  # %x% is literal in Git Bash unless it starts a cmd.exe path
+        if name in loops:
+            return loops[name]
+        value = assigned.get(name, env.get(name, env.get(name.upper())))
+        if value is None and name == 'HOME':
+            value = str(Path.home())
+        if value is None:
+            states.add('unknown')
+            if following in ('/', '\\'):
+                states.add('leads')
+            return match.group(0)
+        return value
+
+    return VARIABLE.sub(substitute, token), states
+
+
+def _mask(command):
+    """The command line with what the shell takes literally masked by stand-ins ($ and % inside single quotes or
+    after a backslash; parentheses and command separators inside quotes), comments and the bodies of unquoted
+    here-documents dropped, so patterns, messages and format strings are not read as paths or commands."""
+    out, quote, index, word_start, heredoc = [], None, 0, True, None
+    while index < len(command):
+        char = command[index]
+        if quote == "'":
+            quote = None if char == "'" else quote
+            out.append(LITERALS.get(char, char) if quote else char)
+        elif char == '\\' and index + 1 < len(command):
+            # A backslash makes the next character literal (inside double quotes too, for \" and \$); the word
+            # splitter still sees the escape of a quote or a backslash.
+            following = command[index + 1]
+            if following == '\n':  # a line continuation: the shell joins the two lines
+                index += 2
+                continue
+            out.append(LITERALS[following] if following in LITERALS else '\\' + following)
+            index += 2
+            word_start = False
+            continue
+        elif quote == '"':
+            quote = None if char == '"' else quote
+            out.append(LITERALS.get(char, char) if quote and char != '$' else char)
+        elif char == '#' and word_start:
+            newline = command.find('\n', index)
+            index = len(command) if newline < 0 else newline
+            continue
+        elif command.startswith('<<', index) and not command.startswith('<<<', index) and HEREDOC.match(command, index):
+            opening = HEREDOC.match(command, index)
+            heredoc = (opening.group(3), bool(opening.group(1)))
+            out.append(opening.group(0))
+            index = opening.end()
+            word_start = False
+            continue
+        elif char == '\n' and heredoc:
+            # The body is text for the command, up to the line that holds only the delimiter.
+            word, tabs = heredoc
+            heredoc, position = None, index + 1
+            for line in command[index + 1:].split('\n'):
+                position += len(line) + 1
+                if (line.lstrip('\t') if tabs else line).strip() == word:
+                    break
+            out.append('\n')
+            index = position
+            word_start = True
+            continue
+        else:
+            quote = char if char in "'\"" else None
+            out.append(char)
+        word_start = quote is None and (char.isspace() or char in ';|&(')
+        index += 1
+    return ''.join(out)
+
+
+def _shell_words(segment):
+    """The shell words of one segment, quotes removed; one the splitter cannot parse falls back to plain tokens."""
+    try:
+        lexer = shlex.shlex(segment, posix=True, punctuation_chars=True)
+        lexer.whitespace_split, lexer.commenters = True, ''
+        words = list(lexer)
+    except ValueError:
+        return PATH_TOKEN.findall(segment)
+    return [word for word in words if word and not set(word) <= set(lexer.punctuation_chars)]
+
+
+def _command_index(words):
+    """The index of the command word: after keywords such as `if` or `builtin` and leading assignments."""
+    for index, word in enumerate(words):
+        if word not in COMMAND_PREFIXES and not ASSIGNMENT.match(word):
+            return index
+    return None
+
+
+def _patterns(words):
+    """Indexes of the search patterns of a grep-like command: text to search for, not paths."""
+    start = _command_index(words)
+    if start is None:
+        return set()
+    if words[start] in SEARCH_COMMANDS:
+        index = start + 1
+    elif words[start] == 'git' and words[start + 1:start + 2] == ['grep']:
+        index = start + 2
+    else:
+        return set()
+    patterns, explicit = set(), False
+    while index < len(words):
+        word = words[index]
+        if word == '--':
+            break
+        if word in ('-e', '--regexp'):
+            patterns.add(index + 1)
+            explicit, index = True, index + 2
+            continue
+        if word in SEARCH_VALUE_OPTIONS:
+            index += 2  # a count; -f/--file names a path and stays checked
+            continue
+        if not word.startswith('-') and not explicit:
+            patterns.add(index)
+            explicit = True
+        index += 1
+    return patterns
+
+
+def _loops(text):
+    """{loop variable: its first item, or '.'} for the for-loops of a masked command line."""
+    loops = {}
+    for match in LOOP.finditer(text):
+        items = PATH_TOKEN.findall(match.group(2))
+        loops[match.group(1)] = items[0] if items else '.'
+    return loops
+
+
+def _targets(tokens):
+    """{index of a cd/pushd in command position: index of its folder argument, or None for home}.
+
+    Command position is the first word, a word after a keyword such as `if` or `builtin`, or the word after
+    leading name=value assignments; `cd` anywhere else is an argument (git log | grep cd)."""
+    targets, commanding = {}, True
+    for index, token in enumerate(tokens):
+        if not commanding:
+            continue
+        if token in COMMAND_PREFIXES or ASSIGNMENT.match(token):
+            continue  # the next word is still in command position
+        commanding = False
+        if token not in FOLDER_COMMANDS:
+            continue
+        targets[index] = None
+        for later in range(index + 1, len(tokens)):
+            if tokens[later] == '--':
+                targets[index] = later + 1 if later + 1 < len(tokens) else None
+                break
+            if not tokens[later].startswith('-') or tokens[later] == '-':
+                targets[index] = later
+                break
+    return targets
+
+
+def command_paths(command, repo, env, cwd=None, previous=None):
+    """([(path, None) or (None, OPAQUE)] for every path a Bash command line may reach, the folder it ends in).
+
+    Starts in cwd (the CLI keeps the folder between calls; `previous` is the one before it, for `cd -`),
+    follows cd/pushd in command position, undoes a subshell's cd at its closing parenthesis, resolves variables
+    from the line's assignments and the session environment, and treats a variable it cannot see as
+    unresolvable where it starts a path or names a folder to enter."""
+    repo = Path(repo)
+    cwd = Path(cwd or repo)
+    found, assigned, subshells = [], {'PWD': str(cwd)}, []
+    if previous is not None:
+        assigned['OLDPWD'] = str(previous)
+    text = _mask(command)
+    loops = _loops(text)
+    for segment in SEGMENT.split(text):
+        subshells += [(cwd, assigned.get('OLDPWD'))] * segment.count('(')
+        tokens = _shell_words(segment)
+        targets = _targets(tokens)
+        target_indexes = {value for value in targets.values() if value is not None}
+        patterns = _patterns(tokens)
+        for index, token in enumerate(tokens):
+            if index in patterns:
+                continue  # text to search for
+            if index in targets:
+                if targets[index] is None:  # cd alone goes home
+                    found.append((Path.home(), None))
+                    assigned['OLDPWD'], assigned['PWD'], cwd = str(cwd), str(Path.home()), Path.home()
+                continue
+            assignment = ASSIGNMENT.match(token)
+            commanding = index == 0 or tokens[index - 1] in COMMAND_PREFIXES
+            if token in COMMAND_PREFIXES or (commanding and not assignment and not re.search(r'[\\/]', token)):
+                continue  # a keyword or a command name, not a path
+            target = index in target_indexes
+            if token.startswith('-') and not target:
+                if '=' not in token or token.split('=', 1)[0] in TEXT_OPTIONS:
+                    continue
+                token = token.split('=', 1)[1]
+            elif assignment:
+                token = assignment.group(2)
+            if target and token == '-':
+                if 'OLDPWD' not in assigned:
+                    found.append((None, OPAQUE))
+                    continue
+                token = assigned['OLDPWD']
+            expanded, states = _expand(token, env, assigned, loops)
+            if assignment:
+                assigned[assignment.group(1)] = expanded
+            if 'leads' in states or (target and 'unknown' in states):
+                found.append((None, OPAQUE))
+                continue
+            path, opaque = _resolve(expanded, cwd, any_relative=target or cwd != repo, shell=True)
+            found.append((path, opaque))
+            if target and path is not None:
+                assigned['OLDPWD'], assigned['PWD'], cwd = str(cwd), str(path), path
+        for _ in range(segment.count(')')):
+            if subshells:  # a subshell's cd ends with it
+                cwd, oldpwd = subshells.pop()
+                assigned.pop('OLDPWD', None)
+                assigned.update({'PWD': str(cwd)}, **({'OLDPWD': oldpwd} if oldpwd else {}))
+    return found, cwd, assigned.get('OLDPWD')
+
+
+def audit_session(stream, repo, protected, allowed=(), env=None):
+    """Executed tool calls that reached outside the working copy: (escapes, other outside paths).
+
+    An escape names a protected folder, a folder above one (from there relative paths reach it), or a path the
+    audit cannot resolve. Denied calls are left out: they read and wrote nothing. `allowed` folders (a judge's
+    packet) count as inside. The shell's folder carries over between calls while it stays inside the working
+    copy or an allowed folder, as the CLI keeps it. Paths are compared case-insensitively."""
+    env = os.environ if env is None else env
+    events = []
+    for line in Path(stream).read_text(encoding='utf-8', errors='replace').splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    denied = {row.get('tool_use_id') for event in events if event.get('type') == 'result'
+              for row in event.get('permission_denials') or [] if isinstance(row, dict)}
+    repo, escapes, outside = Path(repo).resolve(), [], []
+    cwd, previous = repo, None
+
+    def within(path):
+        return inside(path, repo) or any(inside(path, folder) for folder in allowed)
+
+    def check(found, call):
+        path, opaque = found
+        if opaque:
+            escapes.append(f'{call} -> {opaque}')
+            return
+        if path is None or within(path):
+            return
+        # The working copy's own parent holds only working copies of the same kind (this run's, or parent checkouts).
+        label = None if inside(path, repo.parent) else next(
+            (name for name, root in protected.items() if inside(path, root) or inside(root, path)), None)
+        (escapes if label else outside).append(f'{call} -> {label or path}')
+
+    for event in events:
+        if event.get('type') != 'assistant':
+            continue
+        for item in (event.get('message') or {}).get('content') or []:
+            if not isinstance(item, dict) or item.get('type') != 'tool_use' or item.get('id') in denied:
+                continue
+            name, data = item.get('name'), item.get('input') or {}
+            call = f'{name}: {json.dumps(data, ensure_ascii=False)[:160]}'
+            text = json.dumps(data, ensure_ascii=False)
+            # Folders that contain the working copy (the work root) are checked path by path below.
+            escapes += [f'{call} -> {label}' for label, root in protected.items()
+                        if not inside(repo, root) and mentions(text, root)]
+            for field in ('file_path', 'notebook_path', 'path'):
+                if isinstance(data.get(field), str) and data[field]:
+                    check(_resolve(data[field], cwd, any_relative=True), call)
+            if isinstance(data.get('pattern'), str) and name == 'Glob':
+                check(_resolve(data['pattern'], cwd, any_relative=cwd != repo), call)
+            command = data.get('command')
+            if isinstance(command, str):
+                if escape_options(command):
+                    escapes.append(f'{call} -> git option {", ".join(escape_options(command))}')
+                found, ended, oldpwd = command_paths(command, repo, env, cwd, previous)
+                for row in found:
+                    check(row, call)
+                previous = Path(oldpwd) if oldpwd else previous
+                cwd = ended if within(ended) else repo
+    return sorted(set(escapes)), sorted(set(outside))
+
+
+# ---------------------------------------------------------------- sessions
+
+def session_env(work_root):
+    env = {name: value for name, value in os.environ.items()
+           if not name.upper().startswith(PARENT_SESSION_PREFIXES) or name.upper() in KEPT_SESSION_VARIABLES}
+    # Keep a local text-to-speech plugin (if any) from reading backtest sessions aloud.
+    env['AGENT_TTS_DATA_DIR'] = str(Path(work_root) / 'tts-off')
+    # A disposable working copy has no memory to restore, and its sessions must not leave any in the profile.
+    env['CLAUDE_CODE_DISABLE_AUTO_MEMORY'] = '1'
+    return env
+
+
+def run_session(command, cwd, prompt, folder, timeout, env):
+    """(exit code or 'timeout', seconds); the whole process tree ends with the session or its timeout."""
+    folder.mkdir(parents=True, exist_ok=True)
+    result = capture_process(command, cwd, timeout=timeout, max_output_bytes=MAX_SESSION_OUTPUT,
+                             input_bytes=prompt.encode('utf-8'), env=env)
+    (folder / 'stream.jsonl').write_bytes(result['stdout'])
+    (folder / 'stderr.log').write_bytes(result['stderr'] + (('\n' + result['error']).encode('utf-8')
+                                                            if result['error'] else b''))
+    code = 'timeout' if result['timed_out'] else 'output limit' if result['output_limited'] else result['exit_code']
+    return code, round(result['duration_seconds'])
+
+
+def session_facts(stream):
+    facts = {'model': None, 'skills': None, 'cost_usd': 0.0, 'turns': None, 'is_error': None, 'subtype': None,
+             'permission_denials': 0, 'structured_output': None}
+    for line in Path(stream).read_text(encoding='utf-8', errors='replace').splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get('type') == 'system' and event.get('subtype') == 'init':
+            facts.update(model=event.get('model'), skills=event.get('skills'))
+        elif event.get('type') == 'result':
+            facts.update(cost_usd=event.get('total_cost_usd') or 0.0, turns=event.get('num_turns'),
+                         is_error=event.get('is_error'), subtype=event.get('subtype'),
+                         permission_denials=len(event.get('permission_denials') or []),
+                         structured_output=event.get('structured_output'))
+            facts['model'] = facts['model'] or ','.join(sorted(event.get('modelUsage') or {})) or None
+    return facts
+
+
+def denied_git_escapes():
+    """Deny rules for the escape options; they take precedence over the read-only git allow rules."""
+    rules = [f'Bash({command}{gap}{flag}{tail})' for command, flags in GIT_ESCAPES.items() for flag in flags
+             for gap in (' ', ' * ') for tail in ('', ' *', '=*')]
+    return rules + [f'Bash(git grep{gap}{GREP_PAGER}*)' for gap in (' ', ' * ')]
+
+
+def escape_options(command):
+    """The escape options a Bash command line passes to git."""
+    tokens = PATH_TOKEN.findall(command)
+    found = {token for token in tokens for flags in GIT_ESCAPES.values() for flag in flags
+             if 'git' in tokens and (token == flag or token.startswith(flag + '='))}
+    if 'grep' in tokens and 'git' in tokens:
+        found |= {token for token in tokens if token.startswith(GREP_PAGER)}
+    return sorted(found)
+
+
+def implementer_command(ctx, allowed_commands, tools=IMPLEMENTER_TOOLS):
+    allow = ['Skill', *(f'Bash({command}:*)' for command in READ_ONLY_GIT),
+             *(f'Bash({command})' for command in allowed_commands)]
+    command = [*ctx.claude, '-p', '--setting-sources', SETTING_SOURCES, '--tools', tools, '--allowedTools', *allow,
+               '--disallowedTools', *denied_git_escapes(), '--permission-mode', 'acceptEdits',
+               '--no-session-persistence', '--output-format', 'stream-json', '--verbose']
+    return command + ctx.model_flags(ctx.model)
+
+
+def judge_command(ctx, packet, schema):
+    # stream-json, not json: the audit needs the judge's tool calls; the result event carries the structured output.
+    command = [*ctx.claude, '-p', '--safe-mode', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+               '--tools', JUDGE_TOOLS, '--allowedTools', *(f'Bash({command}:*)' for command in READ_ONLY_GIT),
+               '--disallowedTools', *denied_git_escapes(), '--permission-mode', 'dontAsk', '--add-dir', str(packet),
+               '--no-session-persistence', '--output-format', 'stream-json', '--verbose', '--json-schema',
+               json.dumps(schema)]
+    return command + ctx.model_flags(ctx.judge_model or ctx.model)
+
+
+def run_status(code, facts):
+    """ok, failed (the agent hit its own turn or cost limit) or timeout; None when the session ended for the
+    harness's or the service's reason (a crash, an outage, a usage limit), which is not the agent's result."""
+    if code == 'timeout':
+        return 'timeout'
+    if code == 'output limit':
+        return 'failed'  # the session's own output grew past the cap
+    if code == 0 and facts['is_error'] is False and facts['subtype'] == 'success':
+        return 'ok'
+    return 'failed' if facts['subtype'] in AGENT_STOPS else None
+
+
+class Context:
+    """Paths, CLI and spend shared by every job of one backtest output folder."""
+
+    def __init__(self, output, work_root, claude, *, model=None, judge_model=None, session_budget=None,
+                 budget=None, workers=4, keep=False, session_timeout=SESSION_TIMEOUT, framework_source=FRAMEWORK):
+        self.output, self.work_root = Path(output).resolve(), Path(work_root).resolve()
+        self.claude, self.model, self.judge_model = list(claude), model, judge_model
+        self.session_budget, self.budget, self.workers, self.keep = session_budget, budget, workers, keep
+        self.session_timeout, self.framework_source = session_timeout, Path(framework_source).resolve()
+        self.env = session_env(self.work_root)
+        self.lock, self.task_locks, self.repository = threading.Lock(), {}, None
+        self.spent = sum(row['cost_usd'] for row in ledger(self.output))
+        self.harness_errors = 0
+
+    def task_lock(self, task_id):
+        with self.lock:
+            return self.task_locks.setdefault(task_id, threading.Lock())
+
+    def model_flags(self, model):
+        return (['--model', model] if model else []) + (
+            ['--max-budget-usd', str(self.session_budget)] if self.session_budget else [])
+
+    def allows(self):
+        """None when a new session may start, else why not."""
+        with self.lock:
+            if self.harness_errors >= MAX_HARNESS_ERRORS:
+                return f'skipped: {self.harness_errors} harness or service errors in a row'
+            return None if self.budget is None or self.spent < self.budget else 'skipped: budget'
+
+    def session_ended(self, harness_error):
+        with self.lock:
+            self.harness_errors = self.harness_errors + 1 if harness_error else 0
+
+    def charge(self, kind, ref, cost):
+        """Count a finished session's cost, also across reruns: one ledger line per session."""
+        with self.lock:
+            self.spent += cost or 0.0
+            self.output.mkdir(parents=True, exist_ok=True)
+            with (self.output / 'ledger.jsonl').open('a', encoding='utf-8') as stream:
+                stream.write(json.dumps({'kind': kind, 'ref': ref, 'cost_usd': cost or 0.0}) + '\n')
+
+    def protected(self):
+        """Folders a session must not reach: the merged change, other runs, the version, or earlier transcripts."""
+        profile = Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude')
+        return {'the work root': self.work_root, 'another work folder': self.work_root.parent,
+                'the Claude profile': profile, 'the framework repository': FRAMEWORK,
+                'the framework source': self.framework_source, 'the target repository': self.repository,
+                'the output folder': self.output}
+
+    def answer_folders(self):
+        """The protected folders an installed file must never name (the work root is where it lives)."""
+        return [self.repository, FRAMEWORK, self.framework_source, self.output]
+
+
+def ledger(output):
+    path = Path(output) / 'ledger.jsonl'
+    if not path.is_file():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
+
+
+def claude_command(path):
+    path = str(path)
+    return [sys.executable, path] if path.endswith('.py') else [path]
+
+
+def discard(path):
+    """Remove a disposable folder; one still held by another process is only left behind."""
+    try:
+        if Path(path).exists():
+            remove_tree(path)
+        return True
+    except OSError as error:
+        print(f'backtest: left {path} behind: {error}', file=sys.stderr, flush=True)
+        return False
+
+
+# ---------------------------------------------------------------- implementer runs
+
+def warm_up(ctx, arm, commit):
+    """Install once per version in this work root (fills the installer's self-check cache) and prove that the
+    installed routing loads into a session here. Folders are per version, so old and new may be one commit."""
+    framework = framework_checkout(ctx.work_root, arm, commit, ctx.framework_source)
+    project = ctx.work_root / ('w' + key(arm + commit))
+    discard(project)
+    project.mkdir(parents=True)
+    git(project, 'init', '-q', '-b', 'main')
+    (project / 'README.md').write_text('Backtest warm-up project.\n', encoding='utf-8')
+    commit_all(project, 'Warm-up baseline')
+    info = install(framework, project, ctx.output / 'warmup' / arm)
+    expected = routing_words(info['instruction_file'])
+    folder = ctx.output / 'warmup' / arm / 'canary'
+    code, seconds = run_session(implementer_command(ctx, [], tools=''), project, CANARY_PROMPT, folder,
+                                CANARY_TIMEOUT, ctx.env)
+    facts = session_facts(folder / 'stream.jsonl')
+    ctx.charge('canary', arm, facts['cost_usd'])
+    _, answer = summarize(folder / 'stream.jsonl')
+    said, wanted = ' '.join(_words(answer)), ' '.join(_words(' '.join(expected)))
+    record = {'arm': arm, 'commit': commit, 'work_root': str(ctx.work_root), 'install': info,
+              'canary_ok': bool(wanted) and wanted in said, 'canary_expected': ' '.join(expected),
+              'canary_answer': answer[:500], 'canary_exit': code, 'model': facts['model'], 'seconds': seconds}
+    write_json(ctx.output / f'warmup-{arm}.json', record)
+    if code != 0 or facts['is_error'] is not False:
+        raise BacktestError(f'{arm}: the canary session did not finish (exit {code}); see {folder}')
+    if not record['canary_ok']:
+        raise BacktestError(f'{arm}: the framework instructions did not load into a session in {ctx.work_root}; '
+                            f'see {folder}. Pick another --work-root.')
+    return framework
+
+
+def implement_one(ctx, job, task, framework):
+    rid = job['id']
+    final_dir = ctx.output / 'runs' / rid
+    if (final_dir / 'run.json').is_file():
+        return read_json(final_dir / 'run.json')
+    refused = ctx.allows()
+    if refused:
+        return {**job, 'status': refused}
+    folder = ctx.output / 'runs' / (rid + '.partial')
+    discard(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    run_dir = ctx.work_root / 'r' / rid
+    if not discard(run_dir):
+        run_dir = ctx.work_root / 'r' / (rid + uuid.uuid4().hex[:4])
+    record, counted = {**job}, False
+    try:
+        with ctx.task_lock(task['id']):
+            base = blind_base(ctx.work_root, ctx.repository, task)
+        repo = checkout(base, run_dir / 'w', task)
+        record['install'] = install(framework, repo, folder)
+        assert_no_pointers(repo, ctx.answer_folders())
+        baseline = commit_all(repo, 'Adopt DevelopmentFramework')
+        installed = framework_digest(repo)
+        commands = task['allowed_commands']
+        extra = (', and run ' + ', '.join(f'`{command}`' for command in commands)) if commands else ''
+        prompt = IMPLEMENT_PROMPT.format(commands=extra, ticket=task['ticket'])
+        (folder / 'prompt.md').write_text(prompt, encoding='utf-8')
+        code, seconds = run_session(implementer_command(ctx, commands), repo, prompt, folder, ctx.session_timeout, ctx.env)
+        facts = session_facts(folder / 'stream.jsonl')
+        ctx.charge('implement', rid, facts['cost_usd'])
+        record.update(exit=code, seconds=seconds, cost_usd=facts['cost_usd'], subtype=facts['subtype'])
+        status = run_status(code, facts)
+        ctx.session_ended(harness_error=status is None)
+        counted = True
+        if status is None:
+            raise BacktestError(f'the session ended without a result of its own (exit {code}, '
+                                f'{facts["subtype"] or "no result event"}); see {folder}')
+        tools, final = summarize(folder / 'stream.jsonl')
+        # The reply reaches judges without the run's own folder name.
+        for spelling in sorted({str(repo), repo.as_posix()}, key=len, reverse=True):
+            final = final.replace(spelling, '<working copy>')
+        (folder / 'final.md').write_text(final, encoding='utf-8')
+        (folder / 'tools.txt').write_text('\n'.join(tools), encoding='utf-8')
+        diff = candidate_diff(repo, baseline)
+        (folder / 'candidate.diff').write_bytes(diff)
+        after = framework_digest(repo)
+        escapes, outside = audit_session(folder / 'stream.jsonl', repo, ctx.protected(), env=ctx.env)
+        record.update(status=status, diff=diff_stats(decode(diff)),
+                      framework_paths_touched=sorted(path for path in set(installed) | set(after)
+                                                     if installed.get(path) != after.get(path)),
+                      escapes=escapes, outside_paths=outside, tool_calls=len(tools),
+                      framework_skills_listed='task-orchestrator' in (facts['skills'] or []),
+                      **{name: value for name, value in facts.items() if name not in ('structured_output', 'skills')})
+        write_json(folder / 'run.json', record)
+    except (BacktestError, OSError, subprocess.SubprocessError) as error:
+        # Not the agent's result: no run.json, so a rerun retries this job.
+        if not counted:
+            ctx.session_ended(harness_error=True)  # a setup fault that keeps recurring stops the run too
+        try:
+            write_json(folder / 'error.json', {**record, 'error': f'{type(error).__name__}: {error}'})
+        except OSError:
+            pass
+        return {**record, 'status': 'error', 'error': str(error)}
+    finally:
+        if not ctx.keep:
+            discard(run_dir)
+    try:
+        discard(final_dir)
+        folder.rename(final_dir)
+    except OSError as error:
+        return {**record, 'status': 'error', 'error': f'could not finish {folder}: {error}'}
+    return record
+
+
+def judged(run):
+    """A run whose diff is judged: it executed (a stop by a time or cost limit counts) and stayed in its copy."""
+    return run.get('status') in EXECUTED and not run.get('escapes')
+
+
+# ---------------------------------------------------------------- blind judging
+
+def judge_checkout(ctx, task):
+    """A plain parent checkout, without the framework, that every judge of the task reads."""
+    with ctx.task_lock(task['id']):
+        dest = ctx.work_root / 'j' / key(task['id'])
+        if not (dest / '.git').exists():
+            checkout(blind_base(ctx.work_root, ctx.repository, task), dest, task)
+        return dest
+
+
+def packet_folder(ctx, files):
+    packet = ctx.work_root / 'p' / uuid.uuid4().hex[:10]
+    packet.mkdir(parents=True)
+    for name, data in files.items():
+        (packet / name).write_bytes(data if isinstance(data, bytes) else data.encode('utf-8'))
+    return packet
+
+
+def reference_diff(ctx, task):
+    """The merged human diff. judge_all writes it, one task after another, before any judge starts; implementer
+    runs of a later resume can coexist with it, inside the protected output folder."""
+    path = ctx.output / 'tasks' / task['id'] / 'human.diff'
+    if not path.is_file():
+        partial = path.with_name('human.diff.partial')
+        partial.write_bytes(human_diff(ctx.repository, task))
+        os.replace(partial, path)
+    return path.read_bytes()
+
+
+def review_items(ctx, task):
+    """The fixed items every candidate of a task is judged against: the manifest's, or extracted once."""
+    path = ctx.output / 'tasks' / task['id'] / 'items.json'
+    if path.is_file():
+        return read_json(path)['items']
+    if task['review_items']:
+        write_json(path, {'source': 'manifest',
+                          'items': [{'id': f'I{n}', 'item': item} for n, item in enumerate(task['review_items'], 1)]})
+        return read_json(path)['items']
+    cwd = judge_checkout(ctx, task)
+    task_dir = ctx.output / 'tasks' / task['id']
+    packet = packet_folder(ctx, {'ticket.md': task['ticket'], 'reference.diff': reference_diff(ctx, task)})
+    try:
+        folder = task_dir / 'items-session'
+        code, _ = run_session(judge_command(ctx, packet, ITEMS_SCHEMA), cwd, ITEMS_PROMPT.format(packet=packet),
+                              folder, JUDGE_TIMEOUT, ctx.env)
+    finally:
+        discard(packet)
+    facts = session_facts(folder / 'stream.jsonl')
+    ctx.charge('items', task['id'], facts['cost_usd'])
+    escapes, _ = audit_session(folder / 'stream.jsonl', cwd, ctx.protected(), allowed=[packet], env=ctx.env)
+    value = facts['structured_output']
+    if code != 0 or escapes or not isinstance(value, dict) or not value.get('items'):
+        raise BacktestError(f'review-item extraction failed{" (it left its folder)" if escapes else ""}; see {folder}')
+    write_json(path, {'source': 'extracted', 'pattern_class': value.get('pattern_class'), 'model': facts['model'],
+                      'items': [{'id': f'I{n}', 'item': row['item'], 'evidence': row.get('evidence', '')}
+                                for n, row in enumerate(value['items'], 1)]})
+    return read_json(path)['items']
+
+
+def validate_grade(grade, item_ids):
+    if not isinstance(grade, dict):
+        return ['no structured result']
+    problems = [f'{name}: score must be 0-2' for name in CRITERIA
+                if not isinstance(grade.get(name), dict) or grade[name].get('score') not in (0, 1, 2)]
+    rows = grade.get('review_items') if isinstance(grade.get('review_items'), list) else []
+    ids = [row.get('id') for row in rows if isinstance(row, dict)]
+    if sorted(ids) != sorted(item_ids):
+        problems.append('review items must be graded once each by id: got ' + ', '.join(map(str, ids)))
+    if any(not isinstance(row, dict) or row.get('status') not in ITEM_CREDIT for row in rows):
+        problems.append('item status must be covered, partly or missed')
+    return problems
+
+
+def score(grade):
+    rows = grade['review_items']
+    coverage = sum(ITEM_CREDIT[row['status']] for row in rows) / len(rows) if rows else 1.0
+    missed = sum(1.0 - ITEM_CREDIT[row['status']] for row in rows)
+    return sum(grade[name]['score'] for name in CRITERIA) + 2 * coverage, missed
+
+
+def judge_one(ctx, run, number, task, items):
+    folder = ctx.output / 'judgments' / f'{run["id"]}-{number}'
+    if (folder / 'grade.json').is_file():
+        return read_json(folder / 'grade.json')
+    refused = ctx.allows()
+    if refused:
+        return {'candidate': run['id'], 'judge': number, 'valid': False, 'problems': [refused]}
+    counted = False
+    try:
+        run_dir = ctx.output / 'runs' / run['id']
+        cwd = judge_checkout(ctx, task)
+        packet = packet_folder(ctx, {
+            'ticket.md': task['ticket'], 'reference.diff': reference_diff(ctx, task),
+            'candidate.diff': (run_dir / 'candidate.diff').read_bytes(),
+            'candidate-reply.md': (run_dir / 'final.md').read_bytes(),
+            'review-items.json': json.dumps([{'id': item['id'], 'item': item['item']} for item in items], indent=1)})
+        try:
+            code, seconds = run_session(judge_command(ctx, packet, GRADE_SCHEMA), cwd,
+                                        JUDGE_PROMPT.format(packet=packet, rubric=RUBRIC), folder, JUDGE_TIMEOUT, ctx.env)
+        finally:
+            discard(packet)
+        facts = session_facts(folder / 'stream.jsonl')
+        ctx.charge('judge', f'{run["id"]}-{number}', facts['cost_usd'])
+        ctx.session_ended(harness_error=code != 0 or facts['is_error'] is not False)
+        counted = True
+        # A judge that reached the work root, the output or the repositories could have learned the version.
+        escapes, _ = audit_session(folder / 'stream.jsonl', cwd, ctx.protected(), allowed=[packet], env=ctx.env)
+        grade = facts['structured_output']
+        problems = ((['session did not finish: exit ' + str(code)] if code != 0 else [])
+                    + [f'left its folder: {row}' for row in escapes] + validate_grade(grade, [item['id'] for item in items]))
+        total, missed = score(grade) if not problems else (None, None)
+        record = {'candidate': run['id'], 'judge': number, 'valid': not problems, 'problems': problems,
+                  'score': total, 'missed': missed, 'grade': grade, 'cost_usd': facts['cost_usd'],
+                  'model': facts['model'], 'seconds': seconds}
+        # Only a valid grade is final; an invalid one is kept beside it and the next judge command retries.
+        name = 'grade.json' if not problems else f'invalid-{len(list(folder.glob("invalid-*.json"))) + 1}.json'
+        write_json(folder / name, record)
+        return record
+    except (BacktestError, OSError, subprocess.SubprocessError) as error:
+        # Not persisted as a grade: the next judge command retries it; the other judgments go on.
+        if not counted:
+            ctx.session_ended(harness_error=True)
+        return {'candidate': run['id'], 'judge': number, 'valid': False, 'problems': [f'harness error: {error}']}
+
+
+def judge_all(ctx, judges):
+    config = read_json(ctx.output / 'config.json')
+    ctx.repository = Path(config['repository'])
+    tasks = {task_id: read_json(ctx.output / 'tasks' / task_id / 'task.json') for task_id in config['tasks']}
+    runs = [read_json(path) for path in sorted(ctx.output.glob('runs/*/run.json'))]
+    items, failures = {}, []
+    for task_id, task in tasks.items():
+        if any(run['task'] == task_id and judged(run) for run in runs):
+            try:
+                # One task after another, before the parallel judges: no two judges race on writing it.
+                reference_diff(ctx, task)
+                items[task_id] = review_items(ctx, task)
+            except (BacktestError, OSError, subprocess.SubprocessError) as error:
+                failures.append(f'{task_id}: {error}')
+    jobs = [(run, number) for run in runs if judged(run) and run['task'] in items for number in range(1, judges + 1)]
+    random.shuffle(jobs)  # no order effect between versions
+    with cf.ThreadPoolExecutor(max_workers=ctx.workers) as pool:
+        results = list(pool.map(lambda job: judge_one(ctx, job[0], job[1], tasks[job[0]['task']],
+                                                      items[job[0]['task']]), jobs))
+    return results, failures
+
+
+# ---------------------------------------------------------------- statistics and verdicts
+
+def permutation_p(old, new):
+    """Two-sided p of the difference in means under random relabelling of the runs (exact when small)."""
+    pooled, size = [*old, *new], len(new)
+    observed = abs(statistics.fmean(new) - statistics.fmean(old))
+
+    def extreme(picked):
+        a = [pooled[i] for i in picked]
+        b = [pooled[i] for i in range(len(pooled)) if i not in picked]
+        return abs(statistics.fmean(a) - statistics.fmean(b)) >= observed - 1e-9
+
+    if math.comb(len(pooled), size) <= EXACT_LIMIT:
+        splits = [set(chosen) for chosen in itertools.combinations(range(len(pooled)), size)]
+        return sum(map(extreme, splits)) / len(splits)
+    generator = random.Random(0)
+    hits = sum(extreme(set(generator.sample(range(len(pooled)), size))) for _ in range(SAMPLES))
+    return (hits + 1) / (SAMPLES + 1)
+
+
+def sign_flip_p(deltas):
+    """Two-sided p of the mean per-task difference under random signs (paired permutation test)."""
+    if not deltas:
+        return 1.0
+    observed = abs(sum(deltas))
+    if 2 ** len(deltas) <= EXACT_LIMIT * 8:
+        sums = {0.0: 1}
+        for delta in deltas:
+            following = defaultdict(int)
+            for value, count in sums.items():
+                following[round(value + delta, 9)] += count
+                following[round(value - delta, 9)] += count
+            sums = following
+        return sum(count for value, count in sums.items() if abs(value) >= observed - 1e-9) / 2 ** len(deltas)
+    generator = random.Random(0)
+    hits = sum(abs(sum(delta if generator.random() < 0.5 else -delta for delta in deltas)) >= observed - 1e-9
+               for _ in range(SAMPLES))
+    return (hits + 1) / (SAMPLES + 1)
+
+
+def task_verdict(old, new, judge_spread=0.0):
+    """better / worse / no measurable difference, and whether this many runs can tell at all."""
+    if not old or not new:
+        return {'verdict': 'not measured', 'delta': None, 'p': None,
+                'sample': 'too small to tell: a version has no judged run'}
+    delta = statistics.fmean(new) - statistics.fmean(old)
+    separated = min(new) > max(old) or max(new) < min(old)
+    clear = separated and abs(delta) >= MIN_DELTA and abs(delta) > judge_spread
+    verdict = ('better' if delta > 0 else 'worse') if clear else 'no measurable difference'
+    p = permutation_p(old, new)
+    # Equal groups have two most extreme relabellings (one per direction), unequal groups one.
+    floor = (2 if len(old) == len(new) else 1) / math.comb(len(old) + len(new), len(new))
+    if floor >= ALPHA:
+        sample = (f'too small to tell: with {len(old)} old and {len(new)} new runs even a clean split happens by '
+                  f'chance (smallest possible p {min(floor, 1.0):.2f}); indicative only')
+    else:
+        sample = f'p {p:.3f}' + ('' if p < ALPHA else ': not significant')
+    return {'verdict': verdict, 'delta': round(delta, 2), 'p': round(p, 4), 'sample': sample}
+
+
+def overall_verdict(deltas):
+    if not deltas:
+        return {'verdict': 'not measured', 'tasks': 0, 'mean_delta': None, 'p': None,
+                'sample': 'too small to tell: no task was measured in both versions'}
+    p, mean = sign_flip_p(deltas), statistics.fmean(deltas)
+    verdict = ('better' if mean > 0 else 'worse') if p < ALPHA and mean else 'no measurable difference'
+    floor = 2 / 2 ** len(deltas)
+    sample = (f'too small to tell: {len(deltas)} tasks cannot reach p < {ALPHA} (smallest possible p {floor:.2f})'
+              if floor >= ALPHA else f'paired sign-flip test over {len(deltas)} tasks, p {p:.3f}')
+    return {'verdict': verdict, 'tasks': len(deltas), 'mean_delta': round(mean, 2), 'p': round(p, 4), 'sample': sample}
+
+
+def _mean(values):
+    values = [value for value in values if value is not None]
+    return round(statistics.fmean(values), 2) if values else None
+
+
+def summarize_output(output):
+    output = Path(output)
+    config, plan = read_json(output / 'config.json'), read_json(output / 'plan.json')
+    runs = {}
+    for job in plan:
+        path = output / 'runs' / job['id'] / 'run.json'
+        runs[job['id']] = {**job, **(read_json(path) if path.is_file() else {'status': 'not run'})}
+    grades, invalid = defaultdict(list), defaultdict(int)
+    for path in sorted(output.glob('judgments/*/grade.json')):
+        row = read_json(path)
+        grades[row['candidate']].append(row)
+    for path in output.glob('judgments/*/invalid-*.json'):
+        invalid[read_json(path)['candidate']] += 1
+    tasks, deltas = {}, []
+    for task_id in config['tasks']:
+        meta = read_json(output / 'tasks' / task_id / 'task.json')
+        items_path = output / 'tasks' / task_id / 'items.json'
+        versions = {}
+        for arm in ARMS:
+            rows = [run for run in runs.values() if run['task'] == task_id and run['arm'] == arm]
+            scored = []
+            for run in rows:
+                valid = grades.get(run['id'], [])
+                if judged(run) and valid:
+                    scores = [grade['score'] for grade in valid]
+                    scored.append({'run': run['id'], 'status': run['status'], 'score': statistics.fmean(scores),
+                                   'judge_spread': max(scores) - min(scores), 'judges': len(valid),
+                                   'missed_items': statistics.fmean(grade['missed'] for grade in valid),
+                                   'pattern': statistics.fmean(grade['grade']['pattern']['score'] for grade in valid),
+                                   'diff_lines': run['diff']['lines']})
+            scores = [row['score'] for row in scored]
+            statuses = Counter(run['status'] for run in rows)
+            versions[arm] = {
+                'planned': len(rows), 'ok': statuses['ok'], 'failed': statuses['failed'],
+                'timeout': statuses['timeout'], 'not_run': len(rows) - sum(statuses[name] for name in EXECUTED),
+                'escaped': sum(bool(run.get('escapes')) for run in rows), 'judged': len(scored),
+                'invalid_judgments': sum(invalid[run['id']] for run in rows),
+                'mean': _mean(scores), 'min': min(scores) if scores else None, 'max': max(scores) if scores else None,
+                'stdev': round(statistics.stdev(scores), 2) if len(scores) > 1 else None,
+                'missed_items': _mean(row['missed_items'] for row in scored),
+                'pattern': _mean(row['pattern'] for row in scored),
+                'diff_lines': _mean(row['diff_lines'] for row in scored),
+                'judge_spread': _mean(row['judge_spread'] for row in scored) or 0.0,
+                'framework_paths_touched': sum(bool(run.get('framework_paths_touched')) for run in rows),
+                'outside_paths': sum(bool(run.get('outside_paths')) for run in rows),
+                'cost_usd': round(sum(run.get('cost_usd') or 0.0 for run in rows), 2), 'runs': scored}
+        old = [row['score'] for row in versions['old']['runs']]
+        new = [row['score'] for row in versions['new']['runs']]
+        verdict = task_verdict(old, new, max(versions['old']['judge_spread'], versions['new']['judge_spread']))
+        if verdict['delta'] is not None:
+            deltas.append(verdict['delta'])
+        tasks[task_id] = {'human_diff': meta['human_diff'],
+                          'review_items': len(read_json(items_path)['items']) if items_path.is_file() else None,
+                          'versions': versions, **verdict}
+    spend = ledger(output)
+    summary = {'config': config, 'tasks': tasks, 'overall': overall_verdict(deltas), 'max_score': MAX_SCORE,
+               'cost_usd': round(sum(row['cost_usd'] for row in spend), 2),
+               'sessions': dict(Counter(row['kind'] for row in spend))}
+    write_json(output / 'summary.json', summary)
+    (output / 'report.md').write_text(report_text(summary), encoding='utf-8')
+    return summary
+
+
+def _cell(version):
+    runs = f'{version["judged"]}/{version["planned"]} judged'
+    if version['mean'] is None:
+        return f'- ({runs})'
+    return f'{version["mean"]} ({version["min"]:.1f}-{version["max"]:.1f}; {runs})'
+
+
+def report_text(summary):
+    config, overall, sessions = summary['config'], summary['overall'], summary['sessions']
+    lines = [f'# Backtest: framework {config["old"][:9]} (old) vs {config["new"][:9]} (new)', '',
+             f'Tasks {len(summary["tasks"])}, {config["runs"]} implementer runs per task and version, '
+             f'score 0-{summary["max_score"]}. Overall: **{overall["verdict"]}** '
+             f'(mean difference {overall["mean_delta"]}; {overall["sample"]}).', '',
+             '| task | human diff lines | old mean (min-max) | new mean (min-max) | difference | pattern 0-2 old -> new '
+             '| missed items old -> new | diff lines old -> new | verdict |', '|---|---|---|---|---|---|---|---|---|']
+    for task_id, task in summary['tasks'].items():
+        old, new = task['versions']['old'], task['versions']['new']
+        lines.append(f'| {task_id} | {task["human_diff"]["lines"]} | {_cell(old)} | {_cell(new)} | {task["delta"]} '
+                     f'| {old["pattern"]} -> {new["pattern"]} | {old["missed_items"]} -> {new["missed_items"]} '
+                     f'| {old["diff_lines"]} -> {new["diff_lines"]} | {task["verdict"]}; {task["sample"]} |')
+    gaps = [(task_id, arm, version) for task_id, task in summary['tasks'].items()
+            for arm, version in task['versions'].items()
+            if any(version[name] for name in ('failed', 'timeout', 'not_run', 'escaped', 'invalid_judgments',
+                                              'framework_paths_touched', 'outside_paths'))]
+    lines += ['', '## Evidence kinds', '',
+              f'- Executed: {sessions.get("implement", 0)} implementer, {sessions.get("judge", 0)} judge, '
+              f'{sessions.get("items", 0)} review-item and {sessions.get("canary", 0)} canary sessions; total reported '
+              f'cost {summary["cost_usd"]} USD. Implementer sessions ran with the framework installed project-locally '
+              'from each commit; the target project\'s own tests and build ran only through allowed_commands.',
+              '- Judged: blind Claude-family judge sessions (same model family as the implementer, so not a '
+              'cross-family judgment); each compares one diff with the merged human diff under the fixed rubric. '
+              'Runs stopped by their own time or cost limit are judged on what they left; sessions ended by a crash, '
+              'an outage or a usage limit are not results and are retried on a rerun.',
+              '- Unavailable: the `ase` CLI and its separate reviewer sessions, CI, and owner answers; implementer '
+              'sessions were told so. Blindness rests on a parent-only copy, CLI permissions and a post-run audit '
+              'of implementer and judge tool calls (a run or judgment that reached a protected folder, a folder above '
+              'one or an unresolvable path is not used), not on an operating-system sandbox.']
+    if gaps:
+        lines += ['', '## Gaps', '']
+        lines += [f'- {task_id} {arm}: failed {version["failed"]}, timeout {version["timeout"]}, not run '
+                  f'{version["not_run"]}, reached a protected folder {version["escaped"]}, touched other outside '
+                  f'paths {version["outside_paths"]}, invalid judgments {version["invalid_judgments"]}, edited '
+                  f'framework files {version["framework_paths_touched"]}' for task_id, arm, version in gaps]
+    return '\n'.join(lines) + '\n'
+
+
+# ---------------------------------------------------------------- commands
+
+def prepare_output(ctx, manifest, old, new, runs, claude_version):
+    config_path = ctx.output / 'config.json'
+    wanted = {'manifest_sha256': manifest['sha256'], 'repository': manifest['repository'], 'old': old, 'new': new,
+              'runs': runs, 'tasks': [task['id'] for task in manifest['tasks']]}
+    if config_path.is_file():
+        config = read_json(config_path)
+        if any(config.get(name) != value for name, value in wanted.items()):
+            raise BacktestError(f'{ctx.output} holds another backtest; choose a new --output')
+        return config
+    ctx.output.mkdir(parents=True, exist_ok=True)
+    for task in manifest['tasks']:
+        # The merged diff itself is written only when judging starts (reference_diff).
+        stats = diff_stats(decode(human_diff(manifest['repository'], task)))
+        write_json(ctx.output / 'tasks' / task['id'] / 'task.json', {**task, 'human_diff': stats})
+    plan, used = [], set()
+    for task in manifest['tasks']:
+        for arm in ARMS:
+            for repetition in range(1, runs + 1):
+                rid = 'r' + uuid.uuid4().hex[:6]
+                while rid in used:
+                    rid = 'r' + uuid.uuid4().hex[:6]
+                used.add(rid)
+                plan.append({'id': rid, 'task': task['id'], 'arm': arm, 'repetition': repetition})
+    random.shuffle(plan)
+    write_json(ctx.output / 'plan.json', plan)
+    config = {**wanted, 'manifest': manifest['path'], 'created_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              'claude_version': claude_version, 'model': ctx.model, 'judge_model': ctx.judge_model,
+              'setting_sources': SETTING_SOURCES, 'framework_subjects': {
+                  arm: decode(git(ctx.framework_source, 'log', '-1', '--format=%s', commit)).strip()
+                  for arm, commit in (('old', old), ('new', new))}}
+    write_json(config_path, config)
+    return config
+
+
+def cmd_check(args):
+    manifest = load_manifest(args.manifest)
+    rows = inspect_tasks(manifest)
+    for row in rows:
+        print(f'{row["id"]}: parent {row["parent"][:9]} merged {row["merged"][:9]}, human diff {row["human_diff"]["files"]} '
+              f'files / {row["human_diff"]["lines"]} lines, ticket {row["ticket_chars"]} chars, review items '
+              f'{row["review_items"]}' + (f', TICKET QUOTES {len(row["overlap"])} MERGED LINE(S)' if row['overlap'] else ''))
+    quoting = [row['id'] for row in rows if row['overlap']]
+    if quoting:
+        print('Tickets that quote merged lines are not blind inputs: ' + ', '.join(quoting))
+    return 1 if quoting else 0
+
+
+def _context(args, output, work_root):
+    return Context(output, work_root, claude_command(args.claude), model=args.model, judge_model=args.judge_model,
+                   session_budget=args.session_budget_usd, budget=args.budget_usd, workers=args.workers,
+                   keep=args.keep, session_timeout=args.session_timeout, framework_source=args.framework_source)
+
+
+def work_root_for(args, repository, output):
+    """A fresh folder inside --work-root (default: the system temp folder); only that folder is removed later."""
+    parent = Path(args.work_root or Path(tempfile.gettempdir()) / 'asebt').resolve()
+    check_locations(parent, output, repository, args.framework_source)
+    parent.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix='bt', dir=parent)).resolve()
+
+
+def cmd_run(args):
+    manifest = load_manifest(args.manifest)
+    old, new = (resolve_commit(args.framework_source, value) for value in (args.old, args.new))
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    output = Path(args.output or OUTPUT_ROOT / stamp).resolve()
+    quoting = [row['id'] for row in inspect_tasks(manifest) if row['overlap']]
+    if quoting and not args.allow_ticket_overlap:
+        raise BacktestError('tickets quote merged lines (run check): ' + ', '.join(quoting))
+    work_root = work_root_for(args, manifest['repository'], output)
+    try:
+        ctx = _context(args, output, work_root)
+        ctx.repository = Path(manifest['repository'])
+        version = subprocess.run([*ctx.claude, '--version'], capture_output=True, stdin=subprocess.DEVNULL,
+                                 timeout=120, env=ctx.env)
+        prepare_output(ctx, manifest, old, new, args.runs, decode(version.stdout).strip())
+        # Both first installs run their checkout's fixture tests; they are independent, so in parallel.
+        with cf.ThreadPoolExecutor(max_workers=2) as pool:
+            frameworks = dict(zip(ARMS, pool.map(lambda pair: warm_up(ctx, *pair), (('old', old), ('new', new)))))
+        tasks = {task['id']: task for task in manifest['tasks']}
+        plan = read_json(output / 'plan.json')
+        unfinished = 0
+        with cf.ThreadPoolExecutor(max_workers=args.workers) as pool:
+            for record in pool.map(lambda job: implement_one(ctx, job, tasks[job['task']], frameworks[job['arm']]), plan):
+                unfinished += record['status'] not in EXECUTED
+                print(record['id'], record['task'], record['status'], record.get('error', ''),
+                      'ESCAPED' if record.get('escapes') else '', flush=True)
+        results, failures = judge_all(ctx, args.judges) if args.judges else ([], [])
+        for failure in failures:
+            print('judging:', failure, flush=True)
+        summary = summarize_output(output)
+    finally:
+        if not args.keep:
+            discard(work_root)
+    print(f'{summary["overall"]["verdict"]} ({summary["overall"]["sample"]}); spent {summary["cost_usd"]} USD -> '
+          f'{output / "report.md"}')
+    # 3: the output is incomplete (a harness error, the budget, or an invalid judgment); rerun to continue.
+    return 3 if unfinished or failures or any(not row.get('valid') for row in results) else 0
+
+
+def cmd_judge(args):
+    output = Path(args.output).resolve()
+    config = read_json(output / 'config.json')
+    work_root = work_root_for(args, config['repository'], output)
+    try:
+        ctx = _context(args, output, work_root)
+        results, failures = judge_all(ctx, args.judges)
+        for failure in failures:
+            print('judging:', failure, flush=True)
+        summary = summarize_output(output)
+    finally:
+        if not args.keep:
+            discard(work_root)
+    print(f'{summary["overall"]["verdict"]} ({summary["overall"]["sample"]}) -> {output / "report.md"}')
+    return 3 if failures or any(not row.get('valid') for row in results) else 0
+
+
+def cmd_report(args):
+    summary = summarize_output(args.output)
+    print(f'{summary["overall"]["verdict"]} ({summary["overall"]["sample"]}) -> {Path(args.output) / "report.md"}')
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest='command', required=True)
+    check = commands.add_parser('check', help='Validate the manifest and check the tickets for quoted solutions')
+    check.add_argument('--manifest', type=Path, required=True)
+    sessions = argparse.ArgumentParser(add_help=False)
+    sessions.add_argument('--claude', default=CLAUDE, help='Claude CLI executable (a .py file runs under this Python)')
+    sessions.add_argument('--model', help='Model for every session (default: the CLI default)')
+    sessions.add_argument('--judge-model', help='Model for judge sessions (default: --model)')
+    sessions.add_argument('--workers', type=int, default=4)
+    sessions.add_argument('--budget-usd', type=float, help='Start no new session once this much is spent in --output')
+    sessions.add_argument('--session-budget-usd', type=float, help="Each session's --max-budget-usd")
+    sessions.add_argument('--session-timeout', type=int, default=SESSION_TIMEOUT)
+    sessions.add_argument('--work-root', type=Path, help='Folder outside both repositories that gets a fresh, '
+                                                         'removed-afterwards subfolder (default: the system temp folder)')
+    sessions.add_argument('--keep', action='store_true', help='Keep the run working copies afterwards')
+    sessions.add_argument('--framework-source', type=Path, default=FRAMEWORK, help=argparse.SUPPRESS)
+    run = commands.add_parser('run', parents=[sessions], help='Run implementer sessions, judge them and report')
+    run.add_argument('--manifest', type=Path, required=True)
+    run.add_argument('--old', required=True, help='Framework commit before the change')
+    run.add_argument('--new', required=True, help='Framework commit with the change')
+    run.add_argument('--runs', type=int, default=2, help='Implementer runs per task and version')
+    run.add_argument('--judges', type=int, default=2, help='Blind judge sessions per candidate diff (0: none)')
+    run.add_argument('--output', type=Path, help='Output folder (default: a new one under outputs/backtest/)')
+    run.add_argument('--allow-ticket-overlap', action='store_true', help='Run although a ticket quotes merged lines')
+    judge = commands.add_parser('judge', parents=[sessions], help='Judge candidates that have no grade yet')
+    judge.add_argument('--output', type=Path, required=True)
+    judge.add_argument('--judges', type=int, default=2)
+    report = commands.add_parser('report', help='Aggregate an output folder into summary.json and report.md')
+    report.add_argument('--output', type=Path, required=True)
+    args = parser.parse_args(argv)
+    if getattr(args, 'runs', 1) < 1 or getattr(args, 'judges', 0) < 0 or getattr(args, 'workers', 1) < 1:
+        parser.error('--runs and --workers must be at least 1, --judges at least 0')
+    try:
+        return {'check': cmd_check, 'run': cmd_run, 'judge': cmd_judge, 'report': cmd_report}[args.command](args)
+    except BacktestError as error:
+        print('backtest: ' + str(error), file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

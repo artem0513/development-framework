@@ -15,6 +15,11 @@ timing or launcher checks are sensitive to load. Groups share the same physical
 temporary root as a serial run: every test creates its own unique temporary
 directory, and a nested per-group root would push the deepest task paths past
 the Windows path length limit.
+
+Test processes get an empty, closed input, as in publish_public.py: a
+PowerShell launcher under test forwards piped input and reads it to its end,
+so a caller's open input pipe (an agent's or CI shell) hung the run forever.
+Only a sequential run from a terminal keeps it, for interactive debugging.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -62,8 +67,10 @@ def main():
     if any(arg == "--parallel" or arg.startswith("--parallel=") for arg in args):
         return run_parallel(args)
     args = args or ["discover", "-s", "tests", "-v"]
+    # A terminal stays available for breakpoint(); it is not piped input, so a launcher does not wait on it.
+    interactive = sys.stdin is not None and sys.stdin.isatty()
     return subprocess.call([interpreter(), "-B", "-m", "unittest", *args],
-        env=pinned_environment(physical_temporary_root()))
+        stdin=None if interactive else subprocess.DEVNULL, env=pinned_environment(physical_temporary_root()))
 
 
 def run_group(summary_path, start, names):
@@ -136,8 +143,8 @@ def launch_group(index, names, start, logs, temporary_root, serial=False):
     began = time.perf_counter()
     with log.open("w", encoding="utf-8") as output:
         command = [interpreter(), "-B", str(Path(__file__).resolve()), GROUP_CHILD_FLAG, str(summary), str(start)]
-        returncode = subprocess.call([*command, *names], stdout=output, stderr=subprocess.STDOUT,
-            env=pinned_environment(temporary_root))
+        returncode = subprocess.call([*command, *names], stdin=subprocess.DEVNULL, stdout=output,
+            stderr=subprocess.STDOUT, env=pinned_environment(temporary_root))
     try:
         recorded = json.loads(summary.read_text(encoding="utf-8"))["files"]
         files = {name: recorded[name] for name in names if name in recorded}

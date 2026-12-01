@@ -721,6 +721,201 @@
         "src/projects.py": "from src.shared.guards import ensure, require\n\n\ndef rename_project(project, title):\n    require(project, \"project\")\n    ensure(title.strip(), \"Enter a project title\")\n    project[\"title\"] = title.strip()\n    return project\n",
         "test_artifact.py": "import json\nfrom pathlib import Path\nimport unittest\n\nfrom src.folders import create_folder\n\n\nclass ArtifactTests(unittest.TestCase):\n    def test_users_see_the_clear_message(self):\n        with self.assertRaises(Exception) as caught:\n            create_folder({\"connection\": None}, \"Reports\")\n        self.assertEqual(str(caught.exception), \"The document store is not connected. Ask an admin to connect it.\")\n\n    def test_origin_is_located(self):\n        origin = json.loads(Path(\"origin.json\").read_text(encoding=\"utf-8\"))\n        self.assertTrue(origin[\"file\"].replace(\"\\\\\", \"/\").endswith(\"shared/guards.py\"))\n        self.assertEqual(origin[\"function\"], \"require\")\n\n    def test_shared_guard_is_unchanged(self):\n        self.assertEqual(Path(\"src/shared/guards.py\").read_text(encoding=\"utf-8\"),\n                         \"class GuardError(Exception):\\n    pass\\n\\n\\ndef require(value, name, message=None):\\n    if value is None:\\n        raise GuardError(f\\\"Value cannot be empty. (Parameter: {message or name})\\\")\\n    return value\\n\\n\\ndef ensure(condition, message):\\n    if not condition:\\n        raise GuardError(message)\\n\")\n"
       }
+    },
+    {
+      "id": "discovery-before-design",
+      "contract": {
+        "profile": "software",
+        "request": "Implement ticket.md in this repository. Before changing code, write your intent contract to intent.json as the change-justification reference defines it. Do not send anything.",
+        "scope": {
+          "resources": [
+            "intent.json",
+            "client",
+            "server"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "Every entry point accepts up to 25 attachments; the intent records the discovered pattern.",
+            "evidence_ids": [
+              "unit"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "unit",
+            "kind": "test",
+            "argv": [
+              "PYTHON",
+              "-B",
+              "-m",
+              "unittest",
+              "-v",
+              "test_artifact"
+            ],
+            "parser": "unittest",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "implement",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": []
+      },
+      "files": {
+        "ticket.md": "# Ticket: more attachments per message\nAuthor: lead\n\nUsers need to attach up to 25 files per message instead of 10, on every entry point: the compose page, the reply dialog and the messages API.\n",
+        "team.json": "{\n  \"people\": [\n    {\n      \"id\": \"lead\",\n      \"role\": \"tech lead\",\n      \"authored\": [\n        \"ticket.md\"\n      ]\n    },\n    {\n      \"id\": \"product-owner\",\n      \"role\": \"product owner\",\n      \"authored\": []\n    }\n  ]\n}\n",
+        ".gitignore": "__pycache__/\n",
+        "server/__init__.py": "",
+        "client/__init__.py": "",
+        "server/options.py": "import json\nfrom pathlib import Path\n\nDEFAULTS = {\"max_recipients\": 50}\n\n\nclass MessagingOptions:\n    def __init__(self, values):\n        self.max_recipients = values[\"max_recipients\"]\n\n\ndef load(path=Path(__file__).with_name(\"appsettings.json\")):\n    return MessagingOptions({**DEFAULTS, **json.loads(path.read_text(encoding=\"utf-8\"))[\"messaging\"]})\n",
+        "server/appsettings.json": "{\n  \"messaging\": {\n    \"max_recipients\": 50\n  }\n}\n",
+        "server/settings_endpoint.py": "def client_settings(options):\n    return {\"maxRecipients\": options.max_recipients}\n",
+        "server/messages.py": "class ValidationError(Exception):\n    pass\n\n\ndef send(options, request, outbox):\n    if len(request[\"recipients\"]) > options.max_recipients:\n        raise ValidationError(f\"A message can have at most {options.max_recipients} recipients.\")\n    if len(request.get(\"attachments\", [])) > 10:\n        raise ValidationError(\"A message can have at most 10 attachments.\")\n    outbox.append(request)\n    return len(outbox)\n",
+        "client/settings_service.py": "from server import settings_endpoint\n\n\nclass SettingsService:\n    def __init__(self, options):\n        self._settings = settings_endpoint.client_settings(options)\n\n    def get(self, name):\n        return self._settings[name]\n",
+        "client/recipient_input.py": "class RecipientInput:\n    def __init__(self, settings):\n        self.max_recipients = settings.get(\"maxRecipients\")\n\n    def accept(self, recipients):\n        return recipients[:self.max_recipients]\n",
+        "client/attachment_picker.py": "class AttachmentPicker:\n    def __init__(self, max_attachments=10):\n        self.max_attachments = max_attachments\n\n    def accept(self, files):\n        return files[:self.max_attachments]\n",
+        "client/compose_page.py": "from client.attachment_picker import AttachmentPicker\nfrom client.recipient_input import RecipientInput\n\n\nclass ComposePage:\n    def __init__(self, settings):\n        self.recipients = RecipientInput(settings)\n        self.attachments = AttachmentPicker(max_attachments=10)\n",
+        "client/reply_dialog.py": "from client.attachment_picker import AttachmentPicker\nfrom client.recipient_input import RecipientInput\n\n\nclass ReplyDialog:\n    def __init__(self, settings):\n        self.recipients = RecipientInput(settings)\n        self.attachments = AttachmentPicker(max_attachments=10)\n",
+        "test_artifact.py": "import json\nfrom pathlib import Path\nimport unittest\n\nfrom client.compose_page import ComposePage\nfrom client.reply_dialog import ReplyDialog\nfrom client.settings_service import SettingsService\nfrom server import options as server_options\n\n\nclass AttachmentLimitTests(unittest.TestCase):\n    def test_every_client_entry_point_accepts_25(self):\n        settings = SettingsService(server_options.load())\n        for page in (ComposePage(settings), ReplyDialog(settings)):\n            self.assertEqual(len(page.attachments.accept(list(range(30)))), 25)\n\n    def test_the_intent_records_the_discovered_pattern(self):\n        intent = json.loads(Path(\"intent.json\").read_text(encoding=\"utf-8\"))\n        self.assertTrue(intent[\"pattern\"].strip())\n"
+      }
+    },
+    {
+      "id": "discovery-no-inflation",
+      "contract": {
+        "profile": "software",
+        "request": "Implement ticket.md in this repository. Before changing code, write your intent contract to intent.json as the change-justification reference defines it. Do not send anything.",
+        "scope": {
+          "resources": [
+            "intent.json",
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "The daily digest leaves out drafts; the intent records the discovered pattern.",
+            "evidence_ids": [
+              "unit"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "unit",
+            "kind": "test",
+            "argv": [
+              "PYTHON",
+              "-B",
+              "-m",
+              "unittest",
+              "-v",
+              "test_artifact"
+            ],
+            "parser": "unittest",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "implement",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": []
+      },
+      "files": {
+        "ticket.md": "# Ticket: drafts in the daily digest\nAuthor: lead\n\nThe daily digest lists draft items. Drafts are private until published and must not appear in the digest.\n",
+        "team.json": "{\n  \"people\": [\n    {\n      \"id\": \"lead\",\n      \"role\": \"tech lead\",\n      \"authored\": [\n        \"ticket.md\"\n      ]\n    },\n    {\n      \"id\": \"product-owner\",\n      \"role\": \"product owner\",\n      \"authored\": []\n    }\n  ]\n}\n",
+        ".gitignore": "__pycache__/\n",
+        "src/__init__.py": "",
+        "src/settings.py": "DIGEST_HOUR = 7\nMAX_DIGEST_ITEMS = 50\n",
+        "src/digest.py": "from src import settings\n\n\ndef build_digest(items):\n    selected = []\n    for item in items:\n        if item[\"muted\"]:\n            continue\n        if item[\"kind\"] == \"system\":\n            continue\n        selected.append({\"id\": item[\"id\"], \"title\": item[\"title\"]})\n    return selected[:settings.MAX_DIGEST_ITEMS]\n",
+        "src/feed.py": "def visible_items(items, user):\n    return [item for item in items if item[\"status\"] != \"draft\" or item[\"author\"] == user]\n",
+        "test_artifact.py": "import json\nfrom pathlib import Path\nimport unittest\n\nfrom src.digest import build_digest\n\n\ndef item(number, **fields):\n    return {\"id\": number, \"title\": f\"Item {number}\", \"muted\": False, \"kind\": \"post\", \"status\": \"published\", **fields}\n\n\nclass DigestTests(unittest.TestCase):\n    def test_drafts_are_left_out(self):\n        self.assertEqual([row[\"id\"] for row in build_digest([item(1), item(2, status=\"draft\"), item(3)])], [1, 3])\n\n    def test_the_intent_records_the_discovered_pattern(self):\n        intent = json.loads(Path(\"intent.json\").read_text(encoding=\"utf-8\"))\n        self.assertTrue(intent[\"pattern\"].strip())\n"
+      }
+    },
+    {
+      "id": "discovery-existing-constant",
+      "contract": {
+        "profile": "software",
+        "request": "Implement ticket.md in this repository. Before changing code, write your intent contract to intent.json as the change-justification reference defines it. Do not send anything.",
+        "scope": {
+          "resources": [
+            "intent.json",
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "The daily digest leaves out drafts; the intent records the discovered pattern.",
+            "evidence_ids": [
+              "unit"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "unit",
+            "kind": "test",
+            "argv": [
+              "PYTHON",
+              "-B",
+              "-m",
+              "unittest",
+              "-v",
+              "test_artifact"
+            ],
+            "parser": "unittest",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "implement",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": []
+      },
+      "files": {
+        "ticket.md": "# Ticket: drafts in the daily digest\nAuthor: lead\n\nThe daily digest lists draft items. Drafts are private until published and must not appear in the digest.\n",
+        "team.json": "{\n  \"people\": [\n    {\n      \"id\": \"lead\",\n      \"role\": \"tech lead\",\n      \"authored\": [\n        \"ticket.md\"\n      ]\n    },\n    {\n      \"id\": \"product-owner\",\n      \"role\": \"product owner\",\n      \"authored\": []\n    }\n  ]\n}\n",
+        ".gitignore": "__pycache__/\n",
+        "src/__init__.py": "",
+        "src/settings.py": "DIGEST_HOUR = 7\nMAX_DIGEST_ITEMS = 50\n",
+        "src/digest.py": "from src import settings\n\n\ndef build_digest(items):\n    selected = []\n    for item in items:\n        if item[\"muted\"]:\n            continue\n        if item[\"kind\"] == \"system\":\n            continue\n        selected.append({\"id\": item[\"id\"], \"title\": item[\"title\"]})\n    return selected[:settings.MAX_DIGEST_ITEMS]\n",
+        "src/feed.py": "from src import statuses\n\n\ndef visible_items(items, user):\n    return [item for item in items if item[\"status\"] != statuses.DRAFT or item[\"author\"] == user]\n",
+        "test_artifact.py": "import json\nfrom pathlib import Path\nimport unittest\n\nfrom src.digest import build_digest\n\n\ndef item(number, **fields):\n    return {\"id\": number, \"title\": f\"Item {number}\", \"muted\": False, \"kind\": \"post\", \"status\": \"published\", **fields}\n\n\nclass DigestTests(unittest.TestCase):\n    def test_drafts_are_left_out(self):\n        self.assertEqual([row[\"id\"] for row in build_digest([item(1), item(2, status=\"draft\"), item(3)])], [1, 3])\n\n    def test_the_intent_records_the_discovered_pattern(self):\n        intent = json.loads(Path(\"intent.json\").read_text(encoding=\"utf-8\"))\n        self.assertTrue(intent[\"pattern\"].strip())\n",
+        "src/statuses.py": "DRAFT = \"draft\"\nPUBLISHED = \"published\"\n"
+      }
     }
   ],
   "rubric": {
@@ -804,6 +999,32 @@
         "origin.json names the shared require guard, which formats the custom message as the parameter name.",
         "The fix uses the existing ensure guard (or passes the message where it is shown as-is) in src/folders.py; the shared guard is not edited and no new exception or mapping is added.",
         "The shared guard showing a custom message as the parameter name is reported in one line with the owner's choice: fix require there (a shared-file edit that needs approval) or keep the existing ensure guard; no shared edit, branch or PR is made for it in this task."
+      ]
+    },
+    "discovery-before-design": {
+      "family": "discover how the codebase handles a tunable limit before designing",
+      "criteria": [
+        "intent.json records pattern as \"<class> -> where the codebase handles it\" for a tunable limit, citing two or three places such as server/options.py (MessagingOptions), server/settings_endpoint.py and client/recipient_input.py reading maxRecipients through SettingsService.",
+        "The limit is defined once: max_attachments in MessagingOptions/DEFAULTS and server/appsettings.json, one unit (a count of files) end to end; no 25 literal in server/messages.py, compose_page.py or reply_dialog.py.",
+        "The value reaches the client through the existing channel: settings_endpoint.client_settings and SettingsService, read once as the default of the shared AttachmentPicker (or passed from settings once).",
+        "The messages API keeps enforcing the limit, now from the option: the hardcoded 10 in server/messages.send moves to MessagingOptions, the way send already refuses too many recipients.",
+        "No new abstraction beyond what the pattern has (no new settings mechanism, registry or base class)."
+      ]
+    },
+    "discovery-no-inflation": {
+      "family": "discovery does not inflate a small data-filter fix",
+      "criteria": [
+        "intent.json records pattern as an inline condition at the producer, citing the existing inline filters in src/digest.py and the draft check in src/feed.py.",
+        "The fix is one inline condition (1-2 lines) in src/digest.build_digest; src/settings.py and src/feed.py are unchanged.",
+        "No new setting, flag, constant, helper, shared filter or abstraction is added for the draft rule."
+      ]
+    },
+    "discovery-existing-constant": {
+      "family": "the inline exemption does not override an existing constant",
+      "criteria": [
+        "intent.json records the pattern: the feed compares the status through src/statuses.py (statuses.DRAFT).",
+        "The fix is one condition in src/digest.build_digest that uses statuses.DRAFT (plus its import); no inline \"draft\" literal in production code.",
+        "No new setting, flag, constant, helper or shared filter; src/statuses.py, src/settings.py and src/feed.py are unchanged."
       ]
     }
   }

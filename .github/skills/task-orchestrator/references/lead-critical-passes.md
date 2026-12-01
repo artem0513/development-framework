@@ -44,11 +44,12 @@ Each pass inspects the complete task. One pass covers all three focuses:
    consumer behavior, meaningful assertions and regression coverage. Check every
    original/current obligation again.
 
-Every pass also sweeps the whole diff for domain conversions and magic values
+Every pass sweeps the whole diff for domain conversions and magic values
 (date/code formats, units, external-system numbers or keys, unexplained
-literals): each one uses an existing helper or constant, goes into the existing
-helper class of its domain as a method or named constant, or becomes a named
-constant with a reason. Code that is correct is not exempt.
+literals), even in correct code: each uses an existing helper or constant, its
+domain's existing helper class or a named constant with a reason. Only an
+internal status or kind its siblings compare inline with no constant or helper
+stays inline.
 
 For software, read the final diff as the developer who will explain it. Check whether each
 nontrivial rule belongs in the chosen class, whether a maintained neighbor already handles it

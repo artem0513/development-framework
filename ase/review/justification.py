@@ -29,6 +29,8 @@ MAX_CHAIN_LINKS = 2
 FREE_FORM_WHY = re.compile(r'(?i)^\W*(cleanup|clean[- ]up|consistency|while (i was )?here|improve\w*|refactor\w*|tidy\w*|'
                            r'robust\w*|best practice|for safety|just in case)\W*$')
 MAX_WHY_CHARACTERS = 300
+# intent.pattern: one line naming the concern's class and two or three `path:line` references, not a document.
+MAX_PATTERN_CHARACTERS = 500
 MAX_TEXT_CHARACTERS = 2000
 MAX_REQUIREMENTS = 50
 MAX_ENTRIES = 2000
@@ -45,12 +47,16 @@ def enabled(contract):
 
 
 def validate_intent(value):
-    """The intent contract: problem, requirements R1..Rn and what must stay unchanged."""
-    if not isinstance(value, dict) or set(value) - {'problem', 'requirements', 'unchanged'}:
-        raise ValueError('intent holds problem, requirements and unchanged')
+    """The intent contract: problem, how the codebase handles the concern, requirements R1..Rn and what must stay unchanged."""
+    if not isinstance(value, dict) or set(value) - {'problem', 'pattern', 'requirements', 'unchanged'}:
+        raise ValueError('intent holds problem, pattern, requirements and unchanged')
     text(value.get('problem'), 'intent.problem', limit=MAX_TEXT_CHARACTERS)
     if '\n' in value['problem'].strip():
         raise ValueError('intent.problem is one line: who is harmed, what happens, through which entry point')
+    if 'pattern' in value:
+        text(value['pattern'], 'intent.pattern', limit=MAX_PATTERN_CHARACTERS)
+        if '\n' in value['pattern'].strip():
+            raise ValueError('intent.pattern is one line: <class> -> where the codebase handles it, with path:line references')
     requirements = value.get('requirements')
     if not isinstance(requirements, list) or not 1 <= len(requirements) <= MAX_REQUIREMENTS:
         raise ValueError('intent.requirements lists 1 to ' + str(MAX_REQUIREMENTS) + ' requirements')

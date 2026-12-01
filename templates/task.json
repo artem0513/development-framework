@@ -5,6 +5,7 @@
   "request": "Replace with the ticket text: the observed problem or requested behaviour, its source and constraints.",
   "intent": {
     "problem": "Replace with one line: who is harmed, what happens, and through which entry point.",
+    "pattern": "Replace with one line: the concern's class -> where the codebase already handles it, with two or three path:line references.",
     "requirements": [
       {
         "id": "R1",
