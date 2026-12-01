@@ -220,6 +220,7 @@ class FinishTests(unittest.TestCase):
         self.assertEqual(result['approval_provenance'], 'owner_asserted')
         self.assertIn('Plan approval by owner (test:ok, owner-asserted, not verified)', result['pr_body'])
         self.assertIn('test:ok', result['owner_review'])
+        self.assertNotIn('Approved in advance', result['pr_body'])
 
     def test_base_must_leave_a_nonempty_change_against_its_merge_base(self):
         for base, message in (('HEAD', 'already contains HEAD'), ('feature', 'already contains HEAD'),

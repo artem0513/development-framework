@@ -34,8 +34,13 @@ def _validate(value):
 
 
 # Records holding a task's implementation receipts: the first and the latest candidate, each
-# stage's latest candidate and each stage's latest blocked attempt (kept apart from candidates).
+# stage's latest candidate and every blocked attempt (kept apart from candidates).
 IMPLEMENTATION_KINDS = ('implementation', 'baseline_implementation', 'stage_implementation', 'blocked_implementation')
+
+
+def blocked_attempt_key(stage_key, receipt):
+    """One record per blocked attempt, so a later attempt never drops an earlier session from independence checks."""
+    return stage_key + ':' + receipt['execution_id']
 
 
 def implementation_receipts(db, task_id):

@@ -98,6 +98,35 @@ class QuickLaneTests(unittest.TestCase):
         self.assertEqual(read_record(self.store.db, 'approval', 'p')['payload']['provenance'], 'captured_prompt')
         self.assertEqual(read_record(self.store.db, 'approval', 'g')['payload']['provenance'], 'owner_asserted')
 
+    def test_a_reply_captured_before_the_current_plan_does_not_approve_it(self):
+        from ase.prompts import capture
+        tasks = TaskService(self.store)
+        request = capture(self.store, {'prompt': 'X must be 2', 'session_id': 's'})
+        follow_up = capture(self.store, {'prompt': 'also check Y', 'session_id': 's'})
+        task = start(self.store, task_id='r', request='X must be 2', resources=['src'], test_command='pytest',
+                     summary='Set X to 2', user_message_ref=request['id'])
+        approve = lambda ref: tasks.approve('r', proposal_hash=task['proposal_hash'], user_message_ref=ref,
+                                            approved_stage_ids=['implement'])
+        with self.assertRaisesRegex(ValueError, 'predates the current plan'):
+            approve(follow_up['id'])
+        # A revised quick task keeps both guards against the request and a reply to the older plan.
+        reply_to_first_plan = capture(self.store, {'prompt': 'looks fine', 'session_id': 's'})
+        task = tasks.snapshot('r')
+        revised = copy.deepcopy(task['contract']); revised['acceptance'][0]['expected'] = 'X must be 2 and Y stays'
+        task = tasks.revise('r', revised, expected_revision=task['revision'])
+        self.assertEqual(task['contract']['lane'], 'quick')
+        task = tasks.propose('r', {'summary': 'Set X to 2, keep Y', 'stage_ids': ['implement']}, expected_revision=task['revision'])
+        for ref, message in ((request['id'], 'plan first'), (reply_to_first_plan['id'], 'predates the current plan')):
+            with self.subTest(ref=ref), self.assertRaisesRegex(ValueError, message):
+                approve(ref)
+        # A coarse clock (about 15 ms on Windows before Python 3.13) could give the reply the plan's timestamp.
+        from ase.store import now
+        shown = now()
+        while now() <= shown:
+            pass
+        reply = capture(self.store, {'prompt': 'ok, go with the plan', 'session_id': 's'})
+        self.assertEqual(approve(reply['id'])['state'], 'READY')
+
     def test_approval_records_provenance_and_preapproval_cannot_cite_an_older_prompt(self):
         from ase.prompts import capture
         from ase.state import read_record, write_record

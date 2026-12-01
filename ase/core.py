@@ -270,7 +270,7 @@ def execute(argv, cwd, log, timeout=300, *, env=None, cancel_requested=None, sen
     output = ""
     if not error:
         # Loaded before launch: a slow first import after Popen let fast children exit before job assignment.
-        from .runner import _WindowsJob, _job_api
+        from .runner import _WindowsJob, _job_api, await_exit
         try:
             if os.name == "nt":
                 _job_api()
@@ -335,7 +335,7 @@ def execute(argv, cwd, log, timeout=300, *, env=None, cancel_requested=None, sen
                                 pass
                         if proc.poll() is None:
                             proc.kill()
-                    proc.wait(timeout=30)
+                    await_exit(proc, 30)
                 code = proc.returncode
                 spool.seek(0)
                 output = spool.read(max_output_bytes if max_output_bytes is not None else -1).decode("utf-8", "replace")

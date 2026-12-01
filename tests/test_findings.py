@@ -10,6 +10,7 @@ from unittest.mock import patch
 from ase.findings import Findings, finding_id
 from ase.gates import evaluate_gate
 from ase.state import hash_value
+from test_runner import patched_verify_receipt
 
 P1 = {"severity": "P1", "path": "app.py", "line": 3, "message": "Null dereference"}
 P2 = {"severity": "P2", "path": "app.py", "line": 9, "message": "Style-only duplication"}
@@ -25,11 +26,11 @@ class FindingServiceTests(unittest.TestCase):
     def setUp(self):
         self.store = _Store()
         self.contract_hash = 'c1'
-        review = patch('ase.runner.verify_receipt', return_value={'result': {'payload': {'findings': [P1, P2], 'summary': 's'}}})
+        self.enterContext(patched_verify_receipt(return_value={'result': {'payload': {'findings': [P1, P2], 'summary': 's'}}}))
         snapshot = patch('ase.tasks.TaskService.snapshot', side_effect=lambda task_id: {
             'task_id': task_id, 'contract_hash': self.contract_hash, 'proposal_hash': 'proposal'})
-        review.start(); snapshot.start()
-        self.addCleanup(review.stop); self.addCleanup(snapshot.stop)
+        snapshot.start()
+        self.addCleanup(snapshot.stop)
         from ase.state import write_record
         write_record(self.store.db, 'verification', 't:review', {'role': 'review', 'ended_at_utc': '2026-11-21T10:00:00+00:00'},
                      expected_revision=0)

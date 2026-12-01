@@ -854,6 +854,8 @@ class TaskService:
             stages = {s["id"]: s for s in task["contract"]["stages"]}
             if not set(approved_stage_ids).issubset(stages):
                 raise ValueError("Approval stage scope differs from contract")
+            proposed = db.execute("SELECT created,sequence FROM runtime_events WHERE task_id=? AND kind='proposal' ORDER BY sequence DESC LIMIT 1",
+                                  (task_id,)).fetchone()
             if task["contract"].get("lane") == "quick" and not owner_preapproved:
                 # The request message is not an approval of a plan the owner has not seen yet, unless the
                 # owner said in it to follow the recommended plan without asking (owner_preapproved).
@@ -869,6 +871,9 @@ class TaskService:
                     request_prompt = resolve(self.store, request_ref)
                     if not reply or reply["captured"] <= request_prompt["captured"]:
                         raise ValueError("The request is a captured prompt; approve with the owner's captured reply (prompt:<id>) given after it")
+                    # A follow-up sent before the plan existed (such as "also check Y") is not a reply to the plan.
+                    if proposed and reply["captured"] <= proposed[0]:
+                        raise ValueError("The cited reply predates the current plan; approve with the owner's reply to the plan shown")
             from .prompts import resolve
             cited = resolve(self.store, user_message_ref.strip())
             if cited is not None and owner_preapproved:
@@ -879,8 +884,6 @@ class TaskService:
                 request_prompt = resolve(self.store, request_ref) if request_ref.startswith("prompt:") else None
                 if request_prompt and cited["captured"] < request_prompt["captured"]:
                     raise ValueError("The cited pre-approval prompt predates the task request; cite the request or a later owner prompt")
-            proposed = db.execute("SELECT created,sequence FROM runtime_events WHERE task_id=? AND kind='proposal' ORDER BY sequence DESC LIMIT 1",
-                                  (task_id,)).fetchone()
             approval_record = read_record(db, "approval", task_id)
             current = approval_record["payload"] or {}
             if current.get("proposal_hash") != proposal_hash or current.get("contract_hash") != task["contract_hash"]:

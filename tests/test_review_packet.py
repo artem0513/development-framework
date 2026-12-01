@@ -23,7 +23,7 @@ from ase.state import read_record
 from ase.store import Store
 from ase.tasks import TaskService, record_baseline, validate_contract_v2
 from ase.workflow import WorkflowController
-from test_runner import FIXTURE
+from test_runner import FIXTURE, patched_verify_receipt
 
 FOLDERS = ("alpha", "beta", "gamma")
 
@@ -177,7 +177,7 @@ class PacketFixture(unittest.TestCase):
             verified = verify_receipt(receipt, **kwargs)
             self.assertEqual(verified["evidence_kind"], "protocol_only")
             return {**verified, "evidence_kind": "independent_cli"}
-        with patch("ase.gates.verify_receipt", side_effect=seam), patch("ase.runner.verify_receipt", side_effect=seam):
+        with patch("ase.gates.verify_receipt", side_effect=seam), patched_verify_receipt(side_effect=seam):
             return GateService(self.store).gate(task_id)
 
 
@@ -573,7 +573,7 @@ class ReviewPacketTests(PacketFixture):
         self.assertIsNotNone(read_record(self.store.db, "verification_part", part_key("split", "change", "beta"))["payload"])
         def seam(receipt, **kwargs):
             return {**verify_receipt(receipt, **kwargs), "evidence_kind": "independent_cli"}
-        with patch("ase.gates.verify_receipt", side_effect=seam), patch("ase.runner.verify_receipt", side_effect=seam):
+        with patch("ase.gates.verify_receipt", side_effect=seam), patched_verify_receipt(side_effect=seam):
             verdict = GateService(self.store).gate("split", "change")
         self.assertEqual(verdict["status"], "REJECTED")
         self.assertTrue(any("Review part beta: P1: injected part defect" in r for r in verdict["rejected_reasons"]))

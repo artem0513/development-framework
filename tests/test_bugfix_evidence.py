@@ -380,7 +380,8 @@ class BugfixPlanTests(existing.AdequacyFixture):
         self.assertEqual(self._candidate_invocations(trusted),[])
         # A blocked attempt is kept apart from the latest candidate record.
         self.assertIsNone(read_record(self.store.db,'stage_implementation','adequacy:code')['payload'])
-        receipt=read_record(self.store.db,'blocked_implementation','adequacy:code')['payload']
+        key,=self.store.db.execute("SELECT key FROM runtime_records WHERE kind='blocked_implementation' AND key LIKE 'adequacy:code:%'").fetchone()
+        receipt=read_record(self.store.db,'blocked_implementation',key)['payload']
         self.assertIsNone(receipt['pid'])
         self.assertEqual(receipt['status'],'BLOCKED')
         self.assertTrue(verify_capture(receipt)['capture_only'])

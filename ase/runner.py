@@ -113,6 +113,24 @@ class _WindowsJob:
             self.handle = None
 
 
+_MILLISECONDS_PER_SECOND = 1000  # WaitForSingleObject takes milliseconds
+
+
+def await_exit(process, timeout):
+    """Wait for the process itself to exit after it was ended, then return its exit code.
+
+    On Windows, Popen.kill() on a process a closed job is already ending gets access denied,
+    and the standard library then records the exit code without waiting. Popen.wait() alone
+    would return while the child still holds its working directory and open files.
+    """
+    if os.name == "nt":
+        import _winapi
+        # A failed wait raises OSError; only a real timeout becomes TimeoutExpired.
+        if _winapi.WaitForSingleObject(process._handle, max(0, int(timeout * _MILLISECONDS_PER_SECOND))) == _winapi.WAIT_TIMEOUT:
+            raise subprocess.TimeoutExpired(process.args, timeout)
+    return process.wait(timeout=timeout)
+
+
 def capture_process(argv, cwd, *, timeout, max_output_bytes, input_bytes=None, extra_output_paths=(), cancel_requested=None, env=None, launch_guard=None, deadline=None):
     """Run shell=False with an owned input channel; never inherit chat stdin."""
     if type(timeout) not in (int, float) or timeout <= 0 or type(max_output_bytes) is not int or max_output_bytes < 1024:
@@ -178,7 +196,7 @@ def capture_process(argv, cwd, *, timeout, max_output_bytes, input_bytes=None, e
                     except ProcessLookupError: pass
                 if job: job.close()
                 if process.poll() is None: process.kill()
-                process.wait(timeout=10)
+                await_exit(process, 10)
                 code = process.returncode
                 if writer: writer.join(timeout=2)
                 if input_bytes is not None and not delivered and error is None:

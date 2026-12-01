@@ -16,6 +16,7 @@ from .evidence.compact import MAX_EXPANDED, expand_packet
 from .protocol import MAX_DECLARED_PACKET_BYTES
 
 from .adapters import get_adapter
+from .candidate_capture import blocked_attempt_key
 from .gates import GateService, source_resources, source_snapshot, stage_checks, verification_context_hash, verification_context_hashes
 from .profiles import validate_access, validate_evidence_spec, has_software, evaluate_contract_profiles
 from .runner import Runner, verify_receipt
@@ -1680,7 +1681,8 @@ class WorkflowController:
                         return {'status': 'BLOCKED', 'blocked_reasons': [progress['capture_recovery_blocker']]}
                     if settled_blocked is not None:
                         # The same record the live path writes, so usage and independence see the session.
-                        self._save('blocked_implementation', progress_key, settled_blocked['receipt'])
+                        self._save('blocked_implementation', blocked_attempt_key(progress_key, settled_blocked['receipt']),
+                                   settled_blocked['receipt'])
                         # Explicit resume continues with a fresh candidate that sees this feedback.
                         candidate_feedback = self._settle_blocked_candidate(task, stage, progress, settled_blocked['result'], sequence)
                         progress = read_record(self.store.db, 'cycle', progress_key)['payload']
@@ -1814,7 +1816,8 @@ class WorkflowController:
                 if blocked_attempt:
                     # A blocked attempt proposed no edits. Keep it apart so it never
                     # replaces the latest candidate that proposals and lead review read.
-                    self._save("blocked_implementation", task_id + ":" + stage_id, candidate["receipt"])
+                    self._save("blocked_implementation", blocked_attempt_key(task_id + ":" + stage_id, candidate["receipt"]),
+                               candidate["receipt"])
                 else:
                     self._save("implementation", task_id, candidate["receipt"])
                     # Preserve unfinished independent stages before a later stage

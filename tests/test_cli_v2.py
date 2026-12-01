@@ -218,6 +218,19 @@ class UniversalCLITests(unittest.TestCase):
         self.assertEqual(approved["state"], "READY")
         self.assertEqual(approved["next"], quick["next"][2:])
 
+    def test_quick_lane_preapproval_flag_reaches_the_approval_and_cannot_mix_with_a_file(self):
+        (self.root / "src").mkdir()
+        quick = self.cli("task", "quick", "--id", "q", "--request", "X must be 2, go ahead without asking", "--resource", "src",
+                         "--test", "pytest", "--summary", "Set X to 2", "--user-message-ref", "chat:owner-1",
+                         "--intent", self.intent_file())
+        mixed = self.cli("task", "approve", "q", "--owner-preapproved", "--file", self.payload(
+            {"proposal_hash": quick["proposal_hash"], "user_message_ref": "chat:owner-1", "approved_stage_ids": ["implement"]}), ok=3)
+        self.assertIn("cannot be mixed", json.dumps(mixed))
+        # Without the flag the request message is refused as an approval, so READY shows the flag arrived.
+        approved = self.cli("task", "approve", "q", "--proposal-hash", quick["proposal_hash"], "--stage", "implement",
+                            "--user-message-ref", "chat:owner-1", "--owner-preapproved")
+        self.assertEqual(approved["state"], "READY")
+
     def test_quick_lane_approval_outside_git_names_the_baseline_error(self):
         (self.root / "src").mkdir()
         quick = self.cli("task", "quick", "--id", "q", "--request", "X must be 2", "--resource", "src",

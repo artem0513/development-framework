@@ -43,7 +43,7 @@ MODULES = (
     _module('implementation', 'Persist/apply scoped edits with before-image and crash reconciliation.',
         'edit_application.py local_edit_intent.py candidate_capture.py',
         'edit_application local_edit_authority local_edit_inventory local_edit_recovery candidate_capture candidate_capture_recovery audit_candidate_authority binary_asset_recovery',
-        ('storage','tasks')),
+        ('storage','tasks','backends')),
     _module('testing', 'Execute approved checks, capture logs and actual test counts.',
         'testing/__init__.py testing/execution.py', 'bun_counts command_log_paths secret_execution ci_runner',
         ('storage','tasks','discovery','execution')),

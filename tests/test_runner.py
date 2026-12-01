@@ -1,13 +1,17 @@
 """Protocol-only subprocess fixtures; these are not independent model judgments."""
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
+import ase.runner
 from ase.runner import Runner, verify_receipt
 from ase.adapters.codex import CodexAdapter
 from ase.protocol import validate_payload
@@ -15,6 +19,36 @@ from ase.protocol import validate_payload
 
 SCHEMA = {"type": "object", "properties": {"verdict": {"type": "string", "enum": ["PASS", "FAIL"]}},
           "required": ["verdict"], "additionalProperties": False}
+
+
+# Modules whose import runs `from .runner import ... verify_receipt`; several are imported lazily.
+COPIES_VERIFY_RECEIPT_AT_IMPORT = ('ase.action_evidence', 'ase.candidate_capture', 'ase.evidence.packets', 'ase.gates',
+                                   'ase.lead_inputs', 'ase.lead_review', 'ase.local_edit_intent', 'ase.testing.adequacy',
+                                   'ase.workflow')
+
+
+@contextmanager
+def patched_verify_receipt(**double):
+    """Patch ase.runner.verify_receipt without leaving the double in modules imported meanwhile.
+
+    A module first imported inside the patch binds the double through `from ..runner import
+    verify_receipt` and kept it for the rest of the process, so later tests in that process
+    saw protocol-only receipts as independent ones. Loading those modules first keeps every one
+    of them on the real function inside the patch too, whatever ran earlier in the process;
+    calls that import verify_receipt when they run still see the double.
+    """
+    import importlib
+    for name in COPIES_VERIFY_RECEIPT_AT_IMPORT:
+        importlib.import_module(name)
+    real = ase.runner.verify_receipt
+    with patch('ase.runner.verify_receipt', **double) as replaced:
+        try:
+            yield replaced
+        finally:
+            for module in list(sys.modules.values()):
+                if getattr(module, '__name__', '').startswith('ase.') and getattr(module, 'verify_receipt', None) is replaced:
+                    module.verify_receipt = real
+
 
 FIXTURE = r'''
 import json, os, pathlib, subprocess, sys, time, uuid
@@ -472,3 +506,65 @@ class RunnerCaptureRegressionTests(TransportFixture):
         log = self.trusted / 'invocations.jsonl'
         calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
         self.assertIn(calls, ([], [['--version']]))
+
+
+class AwaitExitTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt', 'the recorded-without-waiting exit code is a Windows Popen behaviour')
+    def test_exit_code_recorded_without_waiting_does_not_end_the_wait(self):
+        from ase.runner import await_exit
+        process = subprocess.Popen([sys.executable, '-c', 'import time;time.sleep(30)'])
+        self.addCleanup(process.wait, 10)
+        self.addCleanup(process.kill)
+        self.addCleanup(setattr, process, 'returncode', None)
+        # Popen.kill() on a process a closed job is still ending records the code this way, without waiting.
+        process.returncode = 0
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            await_exit(process, 0.5)
+        self.assertGreaterEqual(time.monotonic() - started, 0.4)
+        process.returncode = None
+        process.kill()
+        self.assertEqual(await_exit(process, 10), 1)  # Popen.kill() ends a Windows process with exit code 1
+
+    def test_cancelled_execute_and_capture_wait_for_the_real_exit(self):
+        from unittest import mock
+        from ase import runner
+        from ase.core import execute
+        waited, original = [], runner.await_exit
+        def recording(process, timeout):
+            waited.append(process.pid)
+            return original(process, timeout)
+        code = "from pathlib import Path;import time;Path('ready').write_text('ready');time.sleep(30)"
+        with tempfile.TemporaryDirectory() as name, mock.patch.object(runner, 'await_exit', recording):
+            root = Path(name)
+            marker = root / 'ready'
+            self.assertTrue(execute([sys.executable, '-c', code], root, root / 'check.log', 20, cancel_requested=marker.exists)['cancelled'])
+            marker.unlink()
+            self.assertTrue(runner.capture_process([sys.executable, '-c', code], root, timeout=20, max_output_bytes=4096,
+                                                   cancel_requested=marker.exists)['cancelled'])
+        self.assertEqual(len(set(waited)), 2)
+
+
+class PatchedVerifyReceiptTests(unittest.TestCase):
+    def test_module_imported_inside_the_patch_gets_the_real_function_back(self):
+        import types
+        probe = types.ModuleType('ase.verify_receipt_probe')
+        self.addCleanup(sys.modules.pop, probe.__name__, None)
+        with patched_verify_receipt(return_value={'evidence_kind': 'independent_cli'}) as replaced:
+            sys.modules[probe.__name__] = probe
+            probe.verify_receipt = ase.runner.verify_receipt  # what a first `from ..runner import verify_receipt` binds
+            self.assertIs(probe.verify_receipt, replaced)
+            # Loaded before the patch, so its copy is the real function whatever ran earlier.
+            self.assertIs(sys.modules['ase.testing.adequacy'].verify_receipt, verify_receipt)
+        self.assertIs(probe.verify_receipt, verify_receipt)
+        self.assertIs(ase.runner.verify_receipt, verify_receipt)
+
+    def test_every_module_that_copies_verify_receipt_at_import_is_loaded_first(self):
+        import re
+        package = Path(ase.runner.__file__).parent
+        copying = set()
+        for path in package.rglob('*.py'):
+            for names in re.findall(r'^from \.{1,2}runner import (\([^)]*\)|.*)', path.read_text(encoding='utf-8'), re.M):
+                if re.search(r'\bverify_receipt\b', names):
+                    copying.add('.'.join(('ase', *path.relative_to(package).with_suffix('').parts)))
+        self.assertEqual(copying, set(COPIES_VERIFY_RECEIPT_AT_IMPORT))

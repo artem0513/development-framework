@@ -57,6 +57,13 @@ def run_git(repo, *args):
     return done.stdout.strip()
 
 
+def blocked_attempts(store, stage_key):
+    """Every stored blocked attempt of a stage, one record per execution."""
+    rows = store.db.execute("SELECT key FROM runtime_records WHERE kind='blocked_implementation' AND substr(key,1,?)=? "
+                            "ORDER BY key", (len(stage_key) + 1, stage_key + ":")).fetchall()
+    return [read_record(store.db, "blocked_implementation", row[0])["payload"] for row in rows]
+
+
 @unittest.skipUnless(shutil.which("git"), "git required")
 class BinaryAssetRecoveryTests(unittest.TestCase):
     def setUp(self):
@@ -110,6 +117,11 @@ class BinaryAssetRecoveryTests(unittest.TestCase):
     def candidates(self):
         counter = self.provider.parent / "candidates"
         return int(counter.read_text()) if counter.exists() else 0
+
+    def blocked_attempt(self):
+        attempts = blocked_attempts(self.store, TASK + ":change")
+        self.assertEqual(len(attempts), 1, attempts)
+        return attempts[0]
 
     def cycle(self):
         return read_record(self.store.db, "cycle", TASK + ":change")["payload"] or {}
@@ -198,7 +210,7 @@ class BinaryAssetRecoveryTests(unittest.TestCase):
         from ase.action_evidence import _proposal
         from ase.gates import source_snapshot
         self.run_stage(resume=False)
-        blocked = read_record(self.store.db, "blocked_implementation", TASK + ":change")["payload"]
+        blocked = self.blocked_attempt()
         with transaction(self.store.db) as db:
             write_record(db, "stage_implementation", TASK + ":change", blocked,
                          expected_revision=read_record(db, "stage_implementation", TASK + ":change")["revision"])
@@ -217,7 +229,7 @@ class BinaryAssetRecoveryTests(unittest.TestCase):
         self.assertEqual(first["status"], "BLOCKED")
         self.assertIn("SOURCE_COVERAGE_MISSING", first["blocked_reasons"])
         self.assertTrue(any("src/assets/logo.png" in reason for reason in first["blocked_reasons"]), first)
-        blocked = read_record(self.store.db, "blocked_implementation", TASK + ":change")["payload"]
+        blocked = self.blocked_attempt()
         self.assertEqual(blocked["status"], "BLOCKED")
         self.assertTrue(verify_capture(blocked, require_current_policy=False)["capture_only"])
         # A blocked attempt never replaces the latest candidate that proposals and lead review read.
@@ -238,7 +250,7 @@ class BinaryAssetRecoveryTests(unittest.TestCase):
 
     def test_resume_reconciles_a_task_stuck_on_a_blocked_capture(self):
         self.run_stage(resume=False)
-        blocked = read_record(self.store.db, "blocked_implementation", TASK + ":change")["payload"]
+        blocked = self.blocked_attempt()
         # Earlier runtimes left this exact state: the blocked receipt saved as the latest
         # candidate and the reservation marked CAPTURE_BLOCKED on resume.
         with transaction(self.store.db) as db:
@@ -263,7 +275,7 @@ class BinaryAssetRecoveryTests(unittest.TestCase):
 
     def test_an_unverifiable_capture_still_requires_reconciliation(self):
         self.run_stage(resume=False)
-        blocked = read_record(self.store.db, "blocked_implementation", TASK + ":change")["payload"]
+        blocked = self.blocked_attempt()
         (Path(blocked["artifact_root"]) / "result.json").write_bytes(b"{}")
         with transaction(self.store.db) as db:
             record = read_record(db, "cycle", TASK + ":change")
@@ -276,7 +288,7 @@ class BinaryAssetRecoveryTests(unittest.TestCase):
 
     def test_resume_from_implementing_settles_a_valid_blocked_capture_and_records_it(self):
         self.run_stage(resume=False)
-        blocked = read_record(self.store.db, "blocked_implementation", TASK + ":change")["payload"]
+        blocked = self.blocked_attempt()
         # A crash right after the capture: neither the blocked record nor the settlement was saved.
         with transaction(self.store.db) as db:
             db.execute("DELETE FROM runtime_records WHERE kind='blocked_implementation'")
@@ -288,7 +300,7 @@ class BinaryAssetRecoveryTests(unittest.TestCase):
         self.declare_logo()
         resumed = self.run_stage(resume=True)
         self.assertFalse(any("reconciliation" in reason for reason in resumed["blocked_reasons"]), resumed)
-        recorded = read_record(self.store.db, "blocked_implementation", TASK + ":change")["payload"]
+        recorded = self.blocked_attempt()
         self.assertEqual(recorded["execution_id"], blocked["execution_id"])
         self.assertEqual(read_record(self.store.db, "implementation", TASK)["payload"]["status"], "COMPLETE")
         self.assertEqual(self.candidates(), 2)
@@ -330,12 +342,23 @@ class BinaryAssetRecoveryTests(unittest.TestCase):
     def test_independent_roles_may_not_reuse_a_blocked_attempt_session(self):
         from ase.candidate_capture import implementation_receipts
         self.run_stage(resume=False)
-        blocked = read_record(self.store.db, "blocked_implementation", TASK + ":change")["payload"]
+        blocked = self.blocked_attempt()
         self.assertIn(blocked["execution_id"], [item["execution_id"] for item in implementation_receipts(self.store.db, TASK)])
         self.declare_logo()
         self.run_stage(resume=True)
         verdict = self.gate_at_protocol_boundary(review_session=blocked["session_id"])
         self.assertIn("Independent roles reused the same provider session", verdict["rejected_reasons"], verdict)
+
+    def test_every_blocked_attempt_of_a_stage_stays_in_the_independence_set(self):
+        from ase.candidate_capture import implementation_receipts
+        self.run_stage(resume=False)
+        # Still undeclared: the fresh attempt after resume blocks again and must not replace the first.
+        self.run_stage(resume=True)
+        attempts = blocked_attempts(self.store, TASK + ":change")
+        self.assertEqual(len({attempt["execution_id"] for attempt in attempts}), 2, attempts)
+        known = [item["execution_id"] for item in implementation_receipts(self.store.db, TASK)]
+        for attempt in attempts:
+            self.assertIn(attempt["execution_id"], known)
 
     def assert_gate_approved_at_protocol_boundary(self):
         verdict = self.gate_at_protocol_boundary()

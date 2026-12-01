@@ -311,7 +311,8 @@ class LeadReviewTests(unittest.TestCase):
         def boundary(receipt, **kwargs):
             return {**real(receipt, **kwargs), 'evidence_kind': 'independent_cli'}
         stack = ExitStack()
-        for module in ('ase.runner', 'ase.gates', 'ase.workflow', 'ase.lead_review'):
+        stack.enter_context(transport.patched_verify_receipt(side_effect=boundary))
+        for module in ('ase.gates', 'ase.workflow', 'ase.lead_review'):
             stack.enter_context(patch(module + '.verify_receipt', side_effect=boundary))
         return stack
 
