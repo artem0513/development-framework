@@ -3,6 +3,23 @@
   "schema_version": 2,
   "profile": "software",
   "request": "Replace with the ticket text: the observed problem or requested behaviour, its source and constraints.",
+  "intent": {
+    "problem": "Replace with one line: who is harmed, what happens, and through which entry point.",
+    "requirements": [
+      {
+        "id": "R1",
+        "text": "Replace with one behaviour change the ticket asks for; nothing else."
+      }
+    ],
+    "unchanged": [
+      "access",
+      "visibility",
+      "order",
+      "messages",
+      "signatures",
+      "shared_files"
+    ]
+  },
   "scope": {
     "resources": [
       "src",

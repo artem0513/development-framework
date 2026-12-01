@@ -53,12 +53,22 @@ for its named ancestor stage and apply its relevant decisions within the child t
   the way the project already parses it. Extra defensive code needs a concrete trigger on the base
   branch; code whose only effect is in another, unmerged change does not belong here. Keep the base
   structure of a changed method: no pre-declared locals or re-indented unchanged code only to fit new
-  control flow.
+  control flow. Reuse covers views and endpoints, not only mechanisms:
+  - *Views.* Before adding a screen, card, dialog or other view, search for an existing component
+    that already renders the same model or data. If one exists, reuse it and add the smallest generic
+    input, display or filter option it needs (for example read-only, active only, or which entity to
+    load), not a per-caller special case. Do not hand-write a parallel view. Shared helpers
+    extracted from it do not count as reuse when the view itself is copied.
+  - *Endpoints.* Before adding an endpoint, search for an existing query that returns the same model,
+    possibly for a narrower scope (the current user's organization, project or account), and reuse
+    it. Where a sibling query already widens its scope with an optional parameter and an in-query
+    check (for example "own organization, or any organization for an admin"), follow it. Keep
+    authorization where the project keeps it: where it is a controller-level role, a caller from
+    another area gets a thin endpoint in the controller of the area that owns the required role, dispatching the existing
+    query; never add a role to, or otherwise widen the authorization of, another area's endpoint. A
+    new query or a copied handler needs a stated reason in the plan.
+  - *Templates.* One wrapper with branches inside it, not the same wrapper copied into each branch.
 - **Before and while coding.**
-  - *Remove and see.* For every new catch, guard, fallback, conversion or check, state what breaks on
-    the base branch if it is removed. If nothing breaks, do not add it.
-  - *Proportional diff.* Before coding, estimate the change size from the requirement. If the actual
-    diff grows clearly larger, stop and explain the difference in the plan instead of continuing.
   - *Ask before working around.* If the simplest correct change touches code a rule or instruction
     seems to protect, stop and ask the owner with both options; never build a parallel mechanism to
     avoid the question.
@@ -68,6 +78,10 @@ for its named ancestor stage and apply its relevant decisions within the child t
   - *Readable classifications.* Write a classification as an explicit named set with one case per line;
     never introduce a constant to bound an impossible value. Keep exception and model types plain
     unless the project's own precedent puts logic there.
+  - *No new code comments.* Never add a comment of any kind to code: no `//` or `/* */` lines, no
+    XML doc (`///`), JSDoc or docstrings, no template comments. Edit an existing comment only when the
+    code it describes changes, or remove it when it becomes wrong. This overrides any earlier
+    guidance that asks for explanatory comments or doc comments on new members.
   - *Existing tooling first.* When the project configures analyzers, linters or formatters, run them
     on the changed files and declare that run as an evidence check so its output reaches the
     reviewers. Never install or configure new tools.
@@ -82,7 +96,7 @@ for its named ancestor stage and apply its relevant decisions within the child t
   callers can share the same contract. Similar code alone is insufficient reason to create a shared
   helper or dependency. Follow applicable project conventions and nearby maintained code. Choose
   clear names and control flow the team can read without chasing unnecessary wrappers or branches.
-  Keep a related refactor within the changed flow and check the affected callers.
+  Refactor only when the owner asks; name places worth refactoring as suggestions in the report.
 - **Types of a recognisable kind.** Before creating a new exception, DTO or model, enum,
   constants holder, extension or helper class, mapper, validator or interface, search where the
   project keeps existing types of that kind (same base type, suffix or role) and follow the
@@ -102,28 +116,17 @@ for its named ancestor stage and apply its relevant decisions within the child t
   data; an existing handling of the same condition there (fallback to the primary store,
   consistency check) is the first candidate fix. Record what you searched in the callee.
 
-## 2. Triage every risk; only required risks become code
+## 2. Failure modes are considerations, not triggers
 
-For each risk scenario you can think of (race, transient failure, stale data, duplicates,
-concurrent edits), classify it:
+Consider only failure modes the change itself introduces. A risk becomes code and a test (category
+(a)) only when the ticket or an acceptance criterion asks for it, or a concrete counterexample shows
+that this change breaks an existing invariant or contract, loses data or duplicates an external
+effect. Everything else stays out of code: note it under "Not handled", or ask the owner when the
+ticket's outcome depends on it. "More robust" is not a requirement, and a risk found later follows
+the same rule. Handling for anything else is an unjustified hunk ([change justification](change-justification.md)).
 
-- **(a) Required** -> code and test it. A risk is required when:
-  - the ticket or an acceptance criterion asks for it, or a reviewer demonstrates the concrete
-    counterexample below; or
-  - without it, the change itself would break the project's existing authorization, validation
-    or error conventions on new paths, existing invariants and contracts, lose or corrupt data,
-    or duplicate external or financial effects (with a concrete counterexample).
-- **(b) Already handled** by existing behaviour (a one-time state transition, an existing
-  transaction, a later re-check) -> note where.
-- **(c) Unlikely or out of scope** -> do not code it; list it under "Not handled" in the PR with
-  the reason ("not required by AC-x; no observed trigger").
-
-"More robust" is not a requirement. A theoretical race is (c) unless the ticket or evidence makes
-it real. A risk found later (review, lead pass, adequacy check) follows the same triage: without an
-(a) counterexample it goes under "Not handled", not into code or tests.
-
-**Hold edits that depend on an unresolved decision.** Follow the proposed failure path through
-the caller response and any committed write or external effect. A failure after a write can be a
+**Hold edits that depend on an unresolved decision.** For a failure this change introduces, follow
+the proposed failure path through the caller response and any committed write or external effect. A failure after a write can be a
 new regression even when the same pattern is used elsewhere. If the known contract settles the
 failure behavior, use it. If the acceptable result after failure needs an owner decision, show
 what is saved, what is missing and what a replay can do, then present conditional options.
@@ -158,9 +161,6 @@ This applies to recommended options and interim "quick fixes" as well as code.
 Otherwise leave the risk documented and unhandled, or ask the owner. Do not wrap new code in
 defensive re-checks of state the existing code already guarantees.
 
-Whether an addition beyond the ticket is "really needed" is not your call. Keep it only as an
-explicit question to the developer or lead, with its reason; never keep it silently.
-
 ## 4. Fix at the source, for every consumer
 
 For a persisted key or wire-format correction, verify existing records and old callers as well
@@ -182,7 +182,8 @@ changed entry point, including supported records with missing fields or retired 
 
 - Fix the component that produces the wrong value. Compare the real output at the boundary to the
   agreed contract and check callers, existing compensations and downstream effects. A compatible
-  repair in approved scope can proceed at the source, including in shared code. Declare a shared
+  repair in approved scope can proceed at the source, including in shared code once the owner
+  approved that shared-file edit. Declare a shared
   change and its affected consumers. When the correction has broad downstream impact, consumers
   may rely on the bad output, or you cannot establish a safe boundary, show the owner what can
   change and ask them to decide how to proceed before editing the affected flow.
@@ -214,7 +215,7 @@ State the chosen form, why not simpler and why not more complex.
 
 | Situation | Proportionate form | Wrong in either direction |
 |---|---|---|
-| A few lines in a large file | Edit those lines; tidy only the touched code when the risk is low or medium | Restructuring the file "while here" |
+| A few lines in a large file | Edit those lines; name a worthwhile tidy-up as a suggestion | Restructuring the file "while here" |
 | Substantial new logic for a large file | New classes/files (folder, or a project in the solution when large), called from the existing code | Growing the large file further |
 | The task changes most of a component's logic | Restructure that part, tests first, risk stated | Patching around it |
 | The ticket says how to do it ("do not refactor") | Follow it; note any risk | Overriding the instruction |
@@ -228,9 +229,8 @@ State the chosen form, why not simpler and why not more complex.
 ## 6. Who decides
 
 - **You decide** (justify in the proposal): code in any number of services in this workspace, new
-  files/folders/projects inside a solution, refactoring whose risk you judge low or medium in the
-  task's code or the flows it tests, additions that follow a pattern the service already uses,
-  root-cause fixes in shared code, `kind: "schema"` changes - an index or constraint migration a
+  files/folders/projects inside a solution, additions that follow a pattern the service already uses,
+  root-cause fixes in shared code once the owner approved that shared-file edit, `kind: "schema"` changes - an index or constraint migration a
   requirement needs. Identify affected consumers of shared code and preserve behavior their
   contracts require. Routine decisions remain within the approved change.
 - **In the implementation plan for the owner** (task-orchestrator, Plan and approval): HIGH -
@@ -310,9 +310,6 @@ State the chosen form, why not simpler and why not more complex.
   infrastructure is the owner's decision; where the project has tests elsewhere, ask in one line
   whether to add them. Local tests remain the task's executed evidence and adequacy proof.
   No tests for invented races, and no test volume several times larger than the change.
-- Required side effects (messages, payments) avoid duplicates on retry and keep related writes in
-  one existing transaction where the context allows (an instance of 2(a)). Prefer a reliable signal
-  over a heuristic.
 - PR description: short and plain - what the ticket asked, what changed, what was deliberately not
   handled, how it was verified. No showcase of mechanisms.
 - For a nonobvious public signature change, add one sentence on why the caller needs the new

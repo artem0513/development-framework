@@ -1100,7 +1100,9 @@ class WorkflowController:
             bindings["review_part_sha256"] = part_hash(part)
         packet = self._packet(task_id, stage_id=stage_id, part_id=None if part is None else part["id"], role=role)
         from .review import blind
+        from .review import justification_sessions
         blind_pass = role == "review" and handoff.get("purpose") == blind.PURPOSE
+        justification_pass = role == "review" and handoff.get("purpose") in justification_sessions.PURPOSES
         if role == "review":
             from .evidence.packets import amend_packet
             from .model_limits import packet_budget
@@ -1111,9 +1113,11 @@ class WorkflowController:
                 if examples is not None:
                     logical = {**logical, "files": [*logical["files"], examples], "coverage": {
                         **logical["coverage"], "included": [*logical["coverage"]["included"], examples["path"]]}}
+                if justification_pass:
+                    return justification_sessions.packet(logical, task["contract"])
                 return blind.blind_packet(logical) if blind_pass else logical
 
-            if examples is not None or blind_pass:
+            if examples is not None or blind_pass or justification_pass:
                 packet = amend_packet(packet, review_view, max_bytes=packet_budget(task['contract'], self.store.db, role))
         if handoff.get('purpose') == 'test_adequacy' and 'verification_scope' in handoff:
             from .testing.adequacy import test_source_candidates
@@ -1142,7 +1146,8 @@ class WorkflowController:
                 {'task_id': parent['task_id'], 'stage_id': mapped_stage, 'proposal': parent['proposal'],
                  'proposal_sha256': parent['proposal_hash']}
                 for parent, mapped_stage in parents if parent.get('proposal')]
-        handoff['task_proposal'] = {'withheld': blind.WITHHELD} if blind_pass else proposal
+        handoff['task_proposal'] = ({'withheld': justification_sessions.WITHHELD} if justification_pass
+                                    else {'withheld': blind.WITHHELD} if blind_pass else proposal)
         return {"role": role, "project": {"root": str(self.store.repo), "project_id": self.store.project_id}, "schema": schema,
                 "bindings": bindings, "source_packet": packet, "handoff": handoff}
 

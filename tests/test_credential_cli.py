@@ -99,7 +99,8 @@ class CredentialCLITests(unittest.TestCase):
                     'acceptance': [{'id': 'AC1', 'expected': 'Check succeeds', 'mandatory': True, 'evidence_ids': ['env-check']}],
                     'evidence': [{'id': 'env-check', 'kind': 'command', 'required': True,
                                   'argv': [sys.executable, '-c', "import os; print(os.environ['LAB_TOKEN'])"], 'access': access}],
-                    'stages': [{'id': 'observe', 'scope': scope, 'acceptance_ids': ['AC1'], 'depends_on': []}], 'unknowns': []}
+                    'stages': [{'id': 'observe', 'scope': scope, 'acceptance_ids': ['AC1'], 'depends_on': []}], 'unknowns': [],
+                    'intent': {'problem': 'Fixture problem: a user sees the old behaviour through the tested entry point.', 'requirements': [{'id': 'R1', 'text': 'Fixture requirement.'}], 'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files']}}
         source = self.root / 'task.json'; source.write_text(json.dumps(contract), encoding='utf-8')
         created = run('task', 'create', '--file', str(source))
         self.assertEqual(created.returncode, 0, created.stdout)

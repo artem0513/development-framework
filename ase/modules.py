@@ -48,7 +48,7 @@ MODULES = (
         'testing/__init__.py testing/execution.py', 'bun_counts command_log_paths secret_execution ci_runner',
         ('storage','tasks','discovery','execution')),
     _module('review', 'Run independent acceptance and review sessions against current evidence.',
-        'review/__init__.py review/service.py review/schema.py review/blind.py review/examples.py usage.py findings.py ci_check.py prompts.py report_md.py finish.py quick.py', 'stage_history revision_history audit_prerequisite usage findings ci_check agent_hooks report_md eval_suite replica_eval_fixture scope_eval_fixture helper_eval_fixture finish review_schema quick blind_review',
+        'review/__init__.py review/service.py review/schema.py review/blind.py review/examples.py review/hunks.py review/justification.py review/justification_sessions.py review/ablation.py review/complexity.py usage.py findings.py ci_check.py prompts.py report_md.py finish.py quick.py', 'stage_history revision_history audit_prerequisite usage findings ci_check agent_hooks report_md eval_suite replica_eval_fixture scope_eval_fixture helper_eval_fixture finish review_schema quick blind_review change_justification',
         ('tasks','evidence','backends','test-design'), ('independent-ac-verifier','independent-code-reviewer')),
     _module('lead-review', 'Original-main-bot whole-task critiques, approved requirements and capture recovery.',
         'lead_review.py lead_inputs.py', 'lead_review lead_review_crash lead_review_integration lead_inputs',

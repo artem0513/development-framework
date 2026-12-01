@@ -225,7 +225,7 @@ class ProductionReasoningScenariosTests(unittest.TestCase):
             selected = evaluation.capture(args)
         controller.assert_not_called()
         store.assert_not_called()
-        self.assertEqual(len(selected), 4)
+        self.assertEqual(len(selected), 10)
         self.assertFalse(list(args.output.rglob('*.sqlite3')))
         self.assertFalse((args.output / 'launch.json').exists())
         before = {path.name: path.read_bytes() for path in args.output.iterdir()}

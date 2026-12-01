@@ -129,7 +129,8 @@ class BugfixContractTests(unittest.TestCase):
     def test_cli_explicit_bugfix_and_restart_preserve_policy(self):
         with tempfile.TemporaryDirectory() as tmp:
             base=Path(tmp);repo=base/'repo';repo.mkdir()
-            file=base/'task.json';file.write_text(json.dumps(software_contract()))
+            intent={'problem': 'Fixture problem: a user sees the old behaviour through the tested entry point.', 'requirements': [{'id': 'R1', 'text': 'Fixture requirement.'}], 'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files']}
+            file=base/'task.json';file.write_text(json.dumps({**software_contract(),'intent':intent}))
             result=subprocess.run([sys.executable,'-B','-m','ase','--repo',str(repo),
                 '--home',str(base/'state'),'task','create','--file',str(file),'--bugfix'],
                 text=True,capture_output=True)
@@ -137,7 +138,7 @@ class BugfixContractTests(unittest.TestCase):
             with closing(Store(repo,base/'state')) as store:
                 task=TaskService(store).snapshot('adequacy-policy')
                 self.assertEqual(task['contract']['bugfix_evidence'],{'version':1,'required':True})
-                revised=TaskService(store).revise('adequacy-policy',software_contract(),expected_revision=task['revision'])
+                revised=TaskService(store).revise('adequacy-policy',{**software_contract(),'intent':intent},expected_revision=task['revision'])
                 self.assertEqual(revised['contract']['bugfix_evidence'],task['contract']['bugfix_evidence'])
 
     def test_child_inherits_bugfix_policy_from_approved_parent(self):

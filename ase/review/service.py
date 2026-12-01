@@ -155,6 +155,8 @@ class VerificationService:
                 blind_sha256 = hash_value(blind_receipt)
             except (ValueError, OSError, KeyError, TypeError):
                 blind_findings = []  # The gate reports the unusable blind receipt.
+        _justification_passes(context, task, task_id, stage_id, runners, adapters,
+                              review_schema_for(task['contract'], self.review_schema))
         planned = []
         journal = Findings(context.store)
         journal_scopes = {}
@@ -261,6 +263,38 @@ class VerificationService:
         if error is not None:
             raise error
         return GateService(context.store).gate(task_id, stage_id=stage_id)
+
+
+def _justification_passes(context, task, task_id, stage_id, runners, adapters, base_schema):
+    """Blind justification and the skeptical-lead pass: ticket, intent and diff only (whole-task verification)."""
+    from . import justification, justification_sessions as passes
+    from .complexity import count
+    from .hunks import load_patterns
+    from ..tasks import backend_for
+    if stage_id is not None or not justification.enabled(task['contract']):
+        return
+    baseline = read_record(context.store.db, 'baseline', task_id)['payload']
+    source = source_snapshot(context.store, task['contract'], task_id=task_id)
+    hunks, _, _ = justification.current_hunks(context.store, task['contract'], task_id, baseline, source)
+    ids = [hunk['id'] for hunk in hunks]
+    try:
+        new_things, _ = count(hunks, load_patterns(context.store.repo))
+    except ValueError:
+        return  # The invalid project patterns are a gate blocker; no validator session can be judged against them.
+    requirements = [row['id'] for row in (task['contract'].get('intent') or {}).get('requirements', [])]
+    backend = backend_for(task['contract'], 'review')
+    planned = [(passes.LABELS[purpose], runners[backend], adapters[backend], context._request(
+        task_id, 'review', passes.schema(base_schema, purpose, ids, requirements, new_things),
+        {'instruction': passes.INSTRUCTIONS[purpose], 'stage_id': None, 'purpose': purpose,
+         'hunks': passes.hunk_view(hunks), **({'new_things': new_things} if purpose == passes.COMPLEXITY else {})}))
+        for purpose in passes.PURPOSES]
+    results, error = context._call(task_id, lambda timeout: _run_sessions(context, task_id, planned, timeout))
+    for purpose in passes.PURPOSES:
+        receipt = (results.get(passes.LABELS[purpose]) or {}).get('receipt')
+        if receipt and (error is None or receipt.get('status') == 'COMPLETE'):
+            context._save('verification_justification', passes.key(task_id, None, purpose), receipt)
+    if error is not None:
+        raise error
 
 
 def _run_sessions(context, task_id, planned, timeout):

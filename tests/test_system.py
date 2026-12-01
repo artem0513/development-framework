@@ -80,6 +80,7 @@ class SystemTests(unittest.TestCase):
                           "kind": "test", "required": True, "parser": "unittest"}],
             "scope": {"resources": ["app.py", "test_app.py"], "effects": []},
             "stages": [{"id": "verify", "acceptance_ids": ["AC1"]}],
+            "intent": {'problem': 'Fixture problem: a user sees the old behaviour through the tested entry point.', 'requirements': [{'id': 'R1', 'text': 'Fixture requirement.'}], 'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files']},
         }
         source = self.base / "task.json"
         source.write_text(json.dumps(contract), encoding="utf-8")
@@ -375,7 +376,10 @@ class SystemTests(unittest.TestCase):
                     "commands": [{"id": "unit", "argv": [sys.executable, "-m", "unittest", "test_launcher_env", "-v"],
                                   "kind": "test", "parser": "unittest", "required": True}]}
         contract.update(schema_version=2, profile="software", scope={"resources": ["test_launcher_env.py"], "effects": []},
-                        evidence=contract.pop("commands"), stages=[{"id": "verify", "acceptance_ids": ["AC1"]}])
+                        evidence=contract.pop("commands"), stages=[{"id": "verify", "acceptance_ids": ["AC1"]}],
+                        intent={"problem": "Fixture problem: a child process sees the caller's home through the launcher.",
+                                "requirements": [{"id": "R1", "text": "Fixture requirement."}],
+                                "unchanged": ["access", "visibility", "order", "messages", "signatures", "shared_files"]})
         path = self.base / "launcher-task.json"
         path.write_text(json.dumps(contract), encoding="utf-8")
         launcher("start", str(path))

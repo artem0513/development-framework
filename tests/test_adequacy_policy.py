@@ -44,7 +44,7 @@ class AdequacyPolicyTests(unittest.TestCase):
             repo = base / 'work'
             repo.mkdir()
             file = base / 'contract.json'
-            file.write_text(json.dumps(software_contract()), encoding='utf-8')
+            file.write_text(json.dumps({**software_contract(), 'intent': {'problem': 'Fixture problem: a user sees the old behaviour through the tested entry point.', 'requirements': [{'id': 'R1', 'text': 'Fixture requirement.'}], 'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files']}}), encoding='utf-8')
             result = subprocess.run([sys.executable, '-B', '-m', 'ase', '--repo', str(repo),
                 '--home', str(base / 'state'), 'task', 'create', '--file', str(file)],
                 capture_output=True, text=True)

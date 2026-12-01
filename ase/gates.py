@@ -591,6 +591,13 @@ class GateService:
         part_blocked, part_rejected = part_blocked + blind_blocked, part_rejected + blind_rejected
         if blind_dismissed:
             result['blind_dismissed'] = blind_dismissed
+        if stage_id is None:
+            from .review.justification import justification_gate
+            justified_blocked, justified_rejected, justification = justification_gate(
+                self.store, task["contract"], task_id, current, baseline, source)
+            part_blocked, part_rejected = part_blocked + justified_blocked, part_rejected + justified_rejected
+            if justification is not None:
+                result['change_justification'] = justification
         extra.extend(part_blocked)
         if part_rejected:
             result['rejected_reasons'] = list(dict.fromkeys(result['rejected_reasons'] + part_rejected))

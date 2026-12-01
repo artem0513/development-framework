@@ -54,8 +54,8 @@ def validate_lane(contract):
         raise ValueError('A task with required test adequacy is on the full path; remove lane')
 
 
-def contract(*, task_id, request, resources, test_command, source, backend):
-    """A v2 software contract for one LOW-risk implementation stage."""
+def contract(*, task_id, request, resources, test_command, source, backend, intent=None):
+    """A v2 software contract for one LOW-risk implementation stage; with intent, change justification is on."""
     from .lead_review import policy_for_risk
     from .review.blind import POLICY as BLIND_REVIEW
     argv = _argv(test_command)
@@ -71,10 +71,12 @@ def contract(*, task_id, request, resources, test_command, source, backend):
             'unknowns': [], 'assumptions': [],
             'lead_review': policy_for_risk('LOW'), 'review_format': {'version': 2}, 'blind_review': dict(BLIND_REVIEW),
             'execution_policy': {'backend': backend, 'recovery_mode': 'progress', 'max_task_cycles': 6, 'max_diagnostic_passes': 3},
-            'reporting': {'timezone': 'local'}}
+            'reporting': {'timezone': 'local'},
+            **({'intent': intent, 'change_justification': {'version': 1}} if intent is not None else {})}
 
 
-def start(store, *, task_id, request, resources, test_command, summary, user_message_ref, backend='claude', base=None):
+def start(store, *, task_id, request, resources, test_command, summary, user_message_ref, backend='claude', base=None,
+          intent=None):
     """Create, discover and propose in one step. Nothing is approved here: the owner sees the plan
     first, and `ase task approve` then cites the owner's reply (not the request message)."""
     from .discovery import discover_capabilities, discovery_refresh_scope, record_discovery
@@ -104,7 +106,7 @@ def start(store, *, task_id, request, resources, test_command, summary, user_mes
                    + words[:1500] + ')')
     tasks = TaskService(store)
     task = tasks.create(contract(task_id=task_id, request=request, resources=resources, test_command=test_command,
-                                 source=source, backend=backend))
+                                 source=source, backend=backend, intent=intent))
     task_id = task['task_id']
     try:
         record_discovery(store, task_id, discover_capabilities(store.project, scope=discovery_refresh_scope(store, task_id),
@@ -117,13 +119,23 @@ def start(store, *, task_id, request, resources, test_command, summary, user_mes
             'next': ['show the owner the short implementation plan and wait for their reply',
                      f'ase task approve {task_id} --proposal-hash {task["proposal_hash"]} --stage implement '
                      '--user-message-ref <the owner reply that approves the plan>',
-                     *steps_after_approval(task_id, resources, backend)],
+                     *steps_after_approval(task_id, resources, backend, justified=intent is not None)],
             'limits': f'Quick lane: LOW risk, one stage, at most {QUICK_MAX_FILES} files / {QUICK_MAX_LINES} lines; '
                       'larger or riskier work uses the full path.'}
 
 
-def steps_after_approval(task_id, resources, backend):
+def steps_after_approval(task_id, resources, backend, justified=False):
     """Each entry is an `ase` command (parseable as written, placeholders aside), then `  # ` and why."""
+    ledger = [
+        f'ase task hunks {task_id}  # every diff hunk with its id and the unchanged categories it touches',
+        f'ase task ledger {task_id} --file <ledger.json>  # one reason per hunk: implements:Rk or required_by:<hunk id>; '
+        'remove any hunk you cannot justify',
+        f'ase task ablate {task_id}  # reverts each ledger chain in a copy and reruns the tests; remove what they do not need',
+    ] if justified else []
+    answers = [
+        f'ase task author-answers {task_id} --file <answers.json>  # answer each ticket-author question from the '
+        'hunk\'s requirement or an owner approval, or remove its hunk',
+    ] if justified else []
     return [
         f'ase events bind-local {task_id} --backend <codex|claude|copilot> --user-message-ref <the owner reply> '
         '--expected-revision 0  # binds this chat (its own backend) as the original lead once per task; use '
@@ -139,6 +151,8 @@ def steps_after_approval(task_id, resources, backend):
         '# then perform the critique in handoff.prompt and write handoff.capture_template filled in',
         f'ase lead-review record {task_id} --attempt <handoff.attempt_id> --file <assessment.json> '
         '--thread-id <thread_id> --expected-revision <revision returned by prepare>',
+        *ledger,
         f'ase task verify {task_id}  # final independent AC/review against the lead pass. After any later fix, '
         'run `ase task run` again before verify: verify alone blocks on stale evidence',
+        *answers,
         f'ase task finish {task_id} --base <default branch> --body-file <file>']

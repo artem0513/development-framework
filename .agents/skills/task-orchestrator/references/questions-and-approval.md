@@ -22,6 +22,10 @@ Hold only explicitly affected known stages and their dependents; absent or ambig
 
 Route remaining material questions to the task owner first. If team input is needed, prepare a concrete question for owner review and send only after explicit approval of that question and destination. Standing channel/routine-status permission does not bypass this review for unresolved task questions. Reuse approval of an already approved concrete question and destination. An internal draft is reversible task preparation and needs no separate approval.
 
+Route a question by who owns the answer. Intended technical behaviour, data flow or "how is X meant to work" goes to the ticket author or the tech lead; product wording, a UX choice or priority goes to the product owner. When it is unclear who owns the answer, ask the ticket author first. Another person's agreement does not settle a technical premise that the ticket author owns.
+
+Before implementing, collect the ticket author's later statements about the ticket (chat, comments, review). When one conflicts with the ticket text, present both readings with their concrete outcomes and ask the author; hold the edits that depend on the answer. The author's latest statement wins only once the author confirms it.
+
 The internal proposal is concise: result; approach/reason; technical means/reuse; main steps; verification; material assumptions. Keep the detailed contract separately inspectable. A progress update can state the intended action without asking the owner to reapprove an approved plan. Do not hide a material condition to meet the owner-message line target.
 
 Record task ID, contract revision, exact proposal hash, approved stages, user-message reference, UTC approval time and external-action bounds through `ase task propose` / `ase task approve` (global project options precede the subcommand). The record accounts for an observed user authorization; inventing a reference does not create permission. Reuse an already approved implementation plan (or, for work that changes nothing, the original authorization) for the same outcome and scope. Do not ask again for a technical correction that preserves it.

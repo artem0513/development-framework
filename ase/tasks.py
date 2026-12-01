@@ -351,7 +351,7 @@ def validate_contract_v2(value):
     allowed = {"id", "schema_version", "profile", "request", "scope", "acceptance", "evidence", "commands",
                "stages", "assumptions", "unknowns", "sources", "capabilities", "execution_policy", "reporting",
                "risk", "protected_paths", "parent_task_id", "parent_stage_id", "test_adequacy", "lead_review", "bugfix_evidence", "context_transport", "review_format", "blind_review", "lane",
-               "repository", "check_inputs", "review_packet"}
+               "repository", "check_inputs", "review_packet", "change_justification", "intent"}
     if not isinstance(value, dict) or set(value) - allowed:
         raise ValueError("Unknown task field; approval must be recorded separately")
     c = copy.deepcopy(value)
@@ -371,6 +371,15 @@ def validate_contract_v2(value):
     if 'blind_review' in c:
         from .review.blind import validate as validate_blind_review
         validate_blind_review(c['blind_review'])
+    if 'change_justification' in c or 'intent' in c:
+        from .review.justification import validate_intent, validate_policy as validate_justification
+        if 'change_justification' in c:
+            validate_justification(c['change_justification'])
+        if 'intent' in c:
+            validate_intent(c['intent'])
+        elif has_software(c) and c.get('change_justification'):
+            raise ValueError('change_justification requires intent: problem, requirements R1..Rn and unchanged, '
+                             'recorded before implementation')
     if 'context_transport' in c:
         from .protocol import validate_transport_policy
         validate_transport_policy(c['context_transport'])
@@ -642,7 +651,7 @@ class TaskService:
                 incoming.pop('lane', None)
             elif current['contract'].get('lane'):
                 incoming.setdefault('lane', current['contract']['lane'])
-            for field in ('review_format', 'blind_review'):
+            for field in ('review_format', 'blind_review', 'change_justification'):
                 if current['contract'].get(field):
                     incoming.setdefault(field, copy.deepcopy(current['contract'][field]))
         c = validate_contract_v2(incoming)

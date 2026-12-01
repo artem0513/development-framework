@@ -6,21 +6,212 @@ guards deliberately reject aliases. Resolve only this launcher-selected Python;
 runtime validation of configured host paths remains unchanged. Likewise, pin
 the child test process's temporary root to its physical path: hosted Windows
 TEMP may use an 8.3 spelling that deliberately fails lexical identity guards.
+
+With --parallel N the test files are split into N groups balanced by the
+durations recorded by earlier parallel runs (file size when none is recorded).
+Each group runs in its own process and writes its own log; files in
+SERIAL_TEST_FILES run afterwards in one final group, alone, because their
+timing or launcher checks are sensitive to load. Groups share the same physical
+temporary root as a serial run: every test creates its own unique temporary
+directory, and a nested per-group root would push the deepest task paths past
+the Windows path length limit.
 """
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
+import unittest
+import warnings
+
+
+SERIAL_TEST_FILES = {
+    "test_process_ownership.py": "Windows job-object and process-tree timing",
+    "test_runner.py": "subprocess timeouts and Windows job-object timing",
+    "test_project_local_install.py": "PowerShell launchers under the caller's execution policy",
+}
+GROUP_CHILD_FLAG = "--run-test-files"
+DURATIONS_FILE = Path("outputs") / "test-durations.json"
+LOGS_ROOT = Path("outputs") / "test-runs"
+RUN_STAMP_FORMAT = "%Y%m%dT%H%M%S%fZ"
+
+
+def physical_temporary_root():
+    return Path(tempfile.gettempdir()).resolve(strict=True)
+
+
+def pinned_environment(temporary_root):
+    environment = os.environ.copy()
+    environment.update({key: str(temporary_root) for key in ("TMPDIR", "TEMP", "TMP")})
+    return environment
+
+
+def interpreter():
+    return str(Path(sys.executable).resolve(strict=True))
 
 
 def main():
-    args = sys.argv[1:] or ["discover", "-s", "tests", "-v"]
-    environment = os.environ.copy()
-    temporary_root = str(Path(tempfile.gettempdir()).resolve(strict=True))
-    environment.update({key: temporary_root for key in ("TMPDIR", "TEMP", "TMP")})
-    return subprocess.call([str(Path(sys.executable).resolve(strict=True)), "-B", "-m", "unittest", *args],
-        env=environment)
+    args = sys.argv[1:]
+    if args[:1] == [GROUP_CHILD_FLAG]:
+        return run_group(args[1], args[2], args[3:])
+    if any(arg == "--parallel" or arg.startswith("--parallel=") for arg in args):
+        return run_parallel(args)
+    args = args or ["discover", "-s", "tests", "-v"]
+    return subprocess.call([interpreter(), "-B", "-m", "unittest", *args],
+        env=pinned_environment(physical_temporary_root()))
+
+
+def run_group(summary_path, start, names):
+    sys.path.insert(0, os.getcwd())
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+    runner = unittest.TextTestRunner(verbosity=2, warnings=None if sys.warnoptions else "default")
+    files, results = {}, []
+    began = time.perf_counter()
+    if runner.warnings:
+        warnings.simplefilter(runner.warnings)
+    for name in names:
+        result = unittest.TextTestResult(runner.stream, runner.descriptions, runner.verbosity)
+        results.append(result)
+        file_began = time.perf_counter()
+        result.startTestRun()
+        try:
+            unittest.TestLoader().discover(start, pattern=name, top_level_dir=start)(result)
+        finally:
+            result.stopTestRun()
+        files[name] = {
+            "tests": result.testsRun,
+            "failures": [test.id() for test, _ in result.failures],
+            "errors": [test.id() for test, _ in result.errors],
+            "skipped": len(result.skipped),
+            "unexpected_successes": [test.id() for test in result.unexpectedSuccesses],
+            "seconds": round(time.perf_counter() - file_began, 3),
+        }
+    elapsed = time.perf_counter() - began
+    for result in results:
+        result.printErrors()
+    tests = sum(result.testsRun for result in results)
+    successful = all(result.wasSuccessful() for result in results)
+    runner.stream.writeln(unittest.TextTestResult.separator2)
+    runner.stream.writeln(f"Ran {tests} test{'s' if tests != 1 else ''} in {elapsed:.3f}s")
+    runner.stream.writeln()
+    runner.stream.writeln("OK" if successful else "FAILED")
+    Path(summary_path).write_text(json.dumps({"files": files, "successful": successful}, indent=2), encoding="utf-8")
+    return 0 if successful else 1
+
+
+def recorded_durations():
+    try:
+        recorded = json.loads(DURATIONS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {name: float(seconds) for name, seconds in recorded.items()
+        if isinstance(seconds, (int, float)) and seconds >= 0} if isinstance(recorded, dict) else {}
+
+
+def balanced_groups(paths, count, durations):
+    sizes = {path.name: max(path.stat().st_size, 1) for path in paths}
+    known = [path.name for path in paths if path.name in durations]
+    seconds_per_byte = (sum(durations[name] for name in known) / sum(sizes[name] for name in known)
+        if known and sum(durations[name] for name in known) > 0 else 1.0)
+    weight = {path.name: durations.get(path.name, sizes[path.name] * seconds_per_byte) for path in paths}
+    groups = [[] for _ in range(min(count, len(paths)))]
+    totals = [0.0] * len(groups)
+    for name in sorted(weight, key=lambda name: (-weight[name], name)):
+        index = totals.index(min(totals))
+        groups[index].append(name)
+        totals[index] += weight[name]
+    return [sorted(group) for group in groups if group]
+
+
+def launch_group(index, names, start, logs, temporary_root, serial=False):
+    summary = (logs / f"group-{index}.json").resolve()
+    log = logs / f"group-{index}.log"
+    summary.unlink(missing_ok=True)
+    began = time.perf_counter()
+    with log.open("w", encoding="utf-8") as output:
+        command = [interpreter(), "-B", str(Path(__file__).resolve()), GROUP_CHILD_FLAG, str(summary), str(start)]
+        returncode = subprocess.call([*command, *names], stdout=output, stderr=subprocess.STDOUT,
+            env=pinned_environment(temporary_root))
+    try:
+        recorded = json.loads(summary.read_text(encoding="utf-8"))["files"]
+        files = {name: recorded[name] for name in names if name in recorded}
+    except (OSError, ValueError, KeyError, TypeError):
+        files = {}
+    missing = [name for name in names if name not in files]
+    for name in missing:
+        error = f"{name}: group exited {returncode} without a result, see its log"
+        files[name] = {"tests": 0, "failures": [], "errors": [error], "skipped": 0, "unexpected_successes": [],
+            "seconds": None}
+    return {"index": index, "serial": serial, "files": files, "returncode": returncode, "log": str(log),
+        "seconds": round(time.perf_counter() - began, 1)}
+
+
+def run_parallel(argv):
+    parser = argparse.ArgumentParser(prog="run_tests.py", description="Run the test files in parallel groups.")
+    parser.add_argument("--parallel", type=int, required=True, metavar="N", help="number of concurrent groups")
+    parser.add_argument("--start", default="tests", help="test directory (default: tests)")
+    parser.add_argument("--logs", type=Path, help="directory for group logs (default: outputs/test-runs/<time>)")
+    args = parser.parse_args(argv)
+    if args.parallel < 1:
+        parser.error("--parallel must be at least 1")
+    start = Path(args.start).resolve(strict=True)
+    paths = sorted(start.glob("test*.py"))
+    if not paths:
+        parser.error(f"no test files in {args.start}")
+    logs = args.logs or LOGS_ROOT / datetime.now(timezone.utc).strftime(RUN_STAMP_FORMAT)
+    logs.mkdir(parents=True, exist_ok=True)
+    temporary_root = physical_temporary_root()
+    serial = sorted(path.name for path in paths if path.name in SERIAL_TEST_FILES)
+    groups = balanced_groups([path for path in paths if path.name not in SERIAL_TEST_FILES], args.parallel,
+        recorded_durations())
+    began = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=max(len(groups), 1)) as pool:
+        results = list(pool.map(lambda item: launch_group(item[0], item[1], start, logs, temporary_root),
+            enumerate(groups, 1)))
+    if serial:
+        results.append(launch_group(len(groups) + 1, serial, start, logs, temporary_root, serial=True))
+    return report(results, time.perf_counter() - began)
+
+
+def report(results, elapsed):
+    durations = recorded_durations()
+    total = failed = 0
+    problems = []
+    for group in results:
+        files = group["files"]
+        tests = sum(entry["tests"] for entry in files.values())
+        bad = {name: entry for name, entry in files.items()
+            if entry["failures"] or entry["errors"] or entry["unexpected_successes"]}
+        total += tests
+        failed += sum(len(entry["failures"]) + len(entry["errors"]) + len(entry["unexpected_successes"])
+            for entry in bad.values())
+        if group["returncode"] != 0 and not bad:
+            problems.append((f"group {group['index']}", [f"exited {group['returncode']} with no failing test"]))
+        problems.extend((name, entry["failures"] + entry["errors"] + entry["unexpected_successes"])
+            for name, entry in sorted(bad.items()))
+        durations.update({name: entry["seconds"] for name, entry in files.items() if entry["seconds"] is not None})
+        print(f"group {group['index']} ({'serial' if group['serial'] else 'parallel'}): {len(files)} files, "
+            f"{tests} tests, {len(bad)} failing files, "
+            f"exit {group['returncode']}, {group['seconds']}s, log {group['log']}")
+    try:
+        DURATIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        DURATIONS_FILE.write_text(json.dumps(dict(sorted(durations.items())), indent=2), encoding="utf-8")
+    except OSError as error:
+        print(f"durations not recorded: {error}", file=sys.stderr)
+    for name, tests in problems:
+        print(f"FAIL {name}: {len(tests)} failing")
+        for test in tests:
+            print(f"  {test}")
+    successful = not problems and all(group["returncode"] == 0 for group in results)
+    print(f"Ran {total} tests in {elapsed:.1f}s across {len(results)} groups: "
+        f"{'OK' if successful else f'FAILED ({failed} failing)'}")
+    return 0 if successful else 1
 
 
 if __name__ == "__main__":

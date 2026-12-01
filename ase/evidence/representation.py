@@ -375,7 +375,9 @@ def part_gate(store, contract, task_id, stage_id, current, changed):
     if len(uncovered) > MAX_LISTED_REASONS:
         blocked.append(str(len(uncovered) - MAX_LISTED_REASONS) + " more changed files are not covered by exactly one review part")
     # A part session must be its own execution: never the implementation's or another independent session's.
-    executions, sessions = known_sessions(store, task_id, stage_id, current)
+    from ..review.justification_sessions import PURPOSES, key as justification_key
+    executions, sessions = known_sessions(store, task_id, stage_id, current, extra=[
+        ('verification_justification', justification_key(task_id, None, purpose)) for purpose in PURPOSES])
     for part in declared:
         receipt = read_record(store.db, "verification_part", part_key(task_id, stage_id, part["id"]))["payload"]
         part_blocked, part_rejected = review_session_verdict(store, contract, current, receipt, "Review part " + part["id"],

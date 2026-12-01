@@ -392,6 +392,16 @@ def parser():
     dispose.add_argument("--reason", required=True)
     dispose.add_argument("--user-message-ref", required=True)
     dispose.add_argument("--owner-quote", help="Owner's exact words when prompt capture is unavailable (reported as not verified)")
+    hunks = task.add_parser("hunks", help="List current diff hunks with stable ids, detected categories and ledger status")
+    hunks.add_argument("task_id")
+    ledger = task.add_parser("ledger", help="Record the change ledger: one reason per hunk (implements:Rk or required_by:<hunk>)")
+    ledger.add_argument("task_id")
+    ledger.add_argument("--file", required=True, help="Ledger JSON outside the repository or in an ignored folder")
+    ablate = task.add_parser("ablate", help="Revert each ledger chain in a disposable copy and rerun the acceptance checks")
+    ablate.add_argument("task_id")
+    answers = task.add_parser("author-answers", help="Answer the ticket-author questions, each grounded in the hunk's Rk or an owner approval")
+    answers.add_argument("task_id")
+    answers.add_argument("--file", required=True, help="Answers JSON outside the repository or in an ignored folder")
     quick = task.add_parser("quick", help="Small LOW-risk change: create, discover and propose in one step; the owner approves the plan")
     quick.add_argument("--id", required=True, dest="quick_id")
     quick.add_argument("--request", required=True, help="The owner's request (becomes the acceptance criterion)")
@@ -400,6 +410,8 @@ def parser():
     quick.add_argument("--summary", required=True, help="Planned change in one or two sentences")
     quick.add_argument("--user-message-ref", required=True)
     quick.add_argument("--backend", default="claude", choices=("codex", "claude", "copilot"))
+    quick.add_argument("--intent", required=True, help="Path to the intent contract JSON file: problem, requirements R1..Rn, "
+                       "unchanged (see references/change-justification.md)")
     quick.add_argument("--base", help="Default branch; refuses the quick lane if the branch is already over its budget")
     finish = task.add_parser("finish", help="Before push/PR: gate + clean tree + ci-check + PR body in one answer")
     finish.add_argument("task_id")
@@ -454,7 +466,7 @@ def _task_command(store, action, args):
         from .quick import start
         return start(store, task_id=args.quick_id, request=args.request, resources=args.resources,
                      test_command=args.test_command, summary=args.summary, user_message_ref=args.user_message_ref,
-                     backend=args.backend, base=args.base)
+                     backend=args.backend, base=args.base, intent=load(args.intent))
     if action == "create":
         contract=_new_contract(args.file)
         if args.bugfix:
@@ -469,6 +481,8 @@ def _task_command(store, action, args):
     if action == "status":
         from .usage import task_usage
         return {**task, "readiness": tasks.readiness(args.task_id, include_progress=True), "usage": task_usage(store, args.task_id)}
+    if action in {"hunks", "ledger", "ablate", "author-answers"}:
+        return _justification_command(store, tasks, task, action, args)
     if action in {"findings", "dispose-finding"}:
         from .findings import Findings
         service = Findings(store)
@@ -499,7 +513,8 @@ def _task_command(store, action, args):
         contract = task["contract"]
         if contract.get("lane") == "quick" and isinstance(result, dict):
             from .quick import steps_after_approval
-            steps = steps_after_approval(args.task_id, contract["scope"]["resources"], contract["execution_policy"]["backend"])
+            steps = steps_after_approval(args.task_id, contract["scope"]["resources"], contract["execution_policy"]["backend"],
+                                         justified=bool(contract.get("change_justification")))
             if result.get("baseline_warning"):
                 steps = ["# " + result["baseline_warning"], *steps]
             result = {**result, "next": steps}
@@ -574,6 +589,38 @@ def _task_command(store, action, args):
     raise ValueError("Unknown task command")
 
 
+def _justification_command(store, tasks, task, action, args):
+    """Change ledger, hunk listing, ablation and lead answers for the current diff."""
+    from .gates import source_snapshot
+    from .review import justification
+    from .state import read_record, transaction, write_record
+    task_id = args.task_id
+    if action == "author-answers":
+        from .review.justification_sessions import record_answers
+        return record_answers(store, task_id, None, load(args.file))
+    if action == "ledger":
+        value = justification.validate_ledger(load(args.file))
+        with transaction(store.db) as db:
+            old = read_record(db, justification.LEDGER_KIND, task_id)
+            write_record(db, justification.LEDGER_KIND, task_id, {"ledger": value}, expected_revision=old["revision"])
+    baseline = read_record(store.db, "baseline", task_id)["payload"]
+    source = source_snapshot(store, task["contract"], task_id=task_id)
+    hunks, files, problems = justification.current_hunks(store, task["contract"], task_id, baseline, source)
+    if action == "ablate":
+        from .review.ablation import ablate
+        return ablate(store, task_id, task["contract"], tasks.execution_plan(task_id)["checks"], hunks, files,
+                      source["fingerprint"])
+    intent = task["contract"].get("intent") or {"requirements": []}
+    entries = justification.current_entries(store, task_id, hunks)
+    rows = [{"id": hunk["id"], "header": hunk["header"], "categories": hunk["categories"],
+             "removed": hunk["removed"][:20], "added": hunk["added"][:20],
+             "ledger": entries.get(hunk["id"]),
+             "problems": justification.entry_problems(store, intent, entries, hunk, hunks) if "intent" in task["contract"] else []}
+            for hunk in hunks]
+    stale = sorted({row["hunk"] for row in justification.ledger(store, task_id)["entries"]} - set(entries))
+    return {"task_id": task_id, "hunks": rows, "problems": problems, "stale_ledger_entries": stale}
+
+
 def _new_contract(path):
     from .profiles import has_software
     contract = load(path)
@@ -585,6 +632,8 @@ def _new_contract(path):
         contract.setdefault('test_adequacy', {'version': 1, 'required': True})
         from .review.blind import POLICY as BLIND_REVIEW
         contract.setdefault('blind_review', dict(BLIND_REVIEW))
+        from .review.justification import POLICY as CHANGE_JUSTIFICATION
+        contract.setdefault('change_justification', dict(CHANGE_JUSTIFICATION))
     return contract
 
 

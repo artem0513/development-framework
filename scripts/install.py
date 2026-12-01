@@ -445,10 +445,11 @@ SOURCE_FIRST_RULE = ('When you investigate a fault or recommend a fix, also as a
                      'callee/source already handles the same condition (sibling paths, fallbacks) and recommend fixing it there; '
                      'treat a lead\'s suggested fix as a hypothesis. No consumer-side retry, wait, timeout or compensation as the '
                      'fix for a source fault while the source can be fixed, unless a requirement or documented contract prescribes it. ')
-FAILURE_DECISION_RULE = ('Hold a patch that depends on an unresolved owner decision. If a new error can occur after a '
-                         'write commits, check what persisted and what retry does. A similar call elsewhere does not '
-                         'authorize a new failure in this flow. Unless this flow has an agreed failure policy, give the '
-                         'owner the options and hold the dependent diff. An inaccessible source does not justify guessing '
+FAILURE_DECISION_RULE = ('Hold a patch that depends on an unresolved owner decision. Only when the change itself can '
+                         'raise a new error after a write commits, check what persisted and what retry does; a new edge '
+                         'case the ticket did not mention goes to the owner as a question. A similar call elsewhere does not '
+                         'authorize a new failure in this flow. For a failure this change introduces, unless the flow has an '
+                         'agreed failure policy, give the owner the options and hold the dependent diff. An inaccessible source does not justify guessing '
                          'a correction to money, permissions or stored data. If two interpretations fit the same input, '
                          'show that input and its different outcomes, then get the fallback approved. Verify deployment and retries '
                          'before claiming single execution. A schedule or one replica setting alone cannot rule out repeats or overlap. ')
@@ -501,7 +502,7 @@ def _routing(skill_root, project_local=False, private=False, codex_override=Fals
             'Restore local context, propose the outcome concisely, and reuse an approved implementation plan for the same scope. '
             'Before asking about a missing fact, inspect supplied context and relevant authorized sources or environment with safe read-only checks. '
             'Keep the original chat as lead, process its durable ase events inbox and return results through available native tools. '
-            'For software, plan relevant risk scenarios and require current independent test adequacy alongside acceptance/review. '
+            'For software, plan the requirement scenarios and the failure modes the change introduces, and require current independent test adequacy alongside acceptance/review. '
             'Distinguish retrievable facts from owner-only decisions; ask only for a material remaining gap, with checked evidence and a concise hypothesis/recommendation. '
             + SOURCE_FIRST_RULE + FAILURE_DECISION_RULE + OUT_OF_SCOPE_RULE + HELPER_RULE +
             'Independent acceptance and review plus the evidence gate are required for verified completion.'

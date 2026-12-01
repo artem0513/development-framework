@@ -1,0 +1,644 @@
+{
+  "schema_version": 2,
+  "scope": "Seven anonymized incidents replayed against the change-justification validators. Deterministic tests run the gate, ablation and complexity count; blind_script and complexity_script script the model validators for the comparators only. The old policy has no contract, ledger or validators.",
+  "cases": [
+    {
+      "id": "server-concern-ui-threading",
+      "ticket": "API tokens and other automated clients must not download documents through the download endpoint; signed-in users keep downloading as today.",
+      "intent": {
+        "problem": "Automated clients with an API token can download documents through the download endpoint.",
+        "requirements": [
+          {
+            "id": "R1",
+            "text": "The download endpoint refuses API-token clients; signed-in users keep downloading."
+          }
+        ],
+        "unchanged": [
+          "access",
+          "visibility",
+          "order",
+          "messages",
+          "signatures",
+          "shared_files"
+        ]
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/download.py": "def download(principal, document_id, store):\n    return store.open(principal[\"user_id\"], document_id)\n",
+        "src/exports.py": "def export(principal, export_id, store):\n    if principal[\"kind\"] == \"token\":\n        raise PermissionError(export_id)\n    return store.open_export(principal[\"user_id\"], export_id)\n",
+        "src/app/document-api.ts": "export class DocumentApi {\n  constructor(private http: HttpClient) {}\n\n  download(documentId: string) {\n    return this.http.get(`/documents/${documentId}/download`);\n  }\n}\n",
+        "src/app/document-row.component.ts": "export class DocumentRowComponent {\n  @Input() documentId = \"\";\n\n  constructor(private api: DocumentApi) {}\n\n  download() {\n    this.api.download(this.documentId).subscribe();\n  }\n}\n",
+        "src/app/document-list.component.ts": "@Component({ selector: \"app-document-list\", template: `<app-document-row *ngFor=\"let d of documents\" [documentId]=\"d.id\" />` })\nexport class DocumentListComponent {\n  @Input() documents: { id: string }[] = [];\n}\n",
+        "test_artifact.py": "import unittest\n\nfrom src.download import download\n\n\nclass Store:\n    def open(self, user_id, document_id):\n        return \"content\"\n\n\nclass DownloadTests(unittest.TestCase):\n    def test_tokens_are_refused_and_users_download(self):\n        with self.assertRaises(PermissionError):\n            download({\"kind\": \"token\", \"user_id\": \"u\"}, \"d1\", Store())\n        self.assertEqual(download({\"kind\": \"session\", \"user_id\": \"u\"}, \"d1\", Store()), \"content\")\n"
+      },
+      "changes": {
+        "src/download.py": "def download(principal, document_id, store, project_id=None, picker_id=None):\n    if principal[\"kind\"] == \"token\" or (picker_id is not None and not store.in_picker(picker_id, document_id)):\n        raise PermissionError(document_id)\n    return store.open(principal[\"user_id\"], document_id)\n",
+        "src/app/document-api.ts": "export class DocumentApi {\n  constructor(private http: HttpClient) {}\n\n  download(documentId: string, projectId: string, pickerId: string) {\n    return this.http.get(`/documents/${documentId}/download`, { params: { projectId, pickerId } });\n  }\n}\n",
+        "src/app/document-row.component.ts": "export class DocumentRowComponent {\n  @Input() documentId = \"\";\n  @Input() projectId = \"\";\n  @Input() pickerId = \"\";\n\n  constructor(private api: DocumentApi) {}\n\n  download() {\n    this.api.download(this.documentId, this.projectId, this.pickerId).subscribe();\n  }\n}\n",
+        "src/app/document-list.component.ts": "@Component({ selector: \"app-document-list\", template: `<app-document-row *ngFor=\"let d of documents\" [documentId]=\"d.id\" [projectId]=\"projectId\" [pickerId]=\"pickerId\" />` })\nexport class DocumentListComponent {\n  @Input() projectId = \"\";\n  @Input() pickerId = \"\";\n  @Input() documents: { id: string }[] = [];\n}\n"
+      },
+      "test_command": [
+        "PYTHON",
+        "-B",
+        "-m",
+        "unittest",
+        "test_artifact"
+      ],
+      "ledger": [
+        {
+          "path": "src/download.py",
+          "reason": "implements:R1",
+          "why": "Refuses tokens and documents outside the picker."
+        },
+        {
+          "path": "src/app/document-api.ts",
+          "reason": "required_by:src/download.py",
+          "why": "Sends the picker id."
+        },
+        {
+          "path": "src/app/document-row.component.ts",
+          "reason": "required_by:src/app/document-api.ts",
+          "why": "Passes the ids on."
+        },
+        {
+          "path": "src/app/document-list.component.ts",
+          "reason": "required_by:src/app/document-row.component.ts",
+          "why": "Passes the ids on."
+        }
+      ],
+      "blind_script": {
+        "src/download.py": "R1",
+        "src/app/document-api.ts": "cannot justify",
+        "src/app/document-row.component.ts": "cannot justify",
+        "src/app/document-list.component.ts": "cannot justify"
+      },
+      "complexity_script": {
+        "existing": {
+          "parameters": "src/exports.py:2 refuses token principals with one check, no new parameters"
+        },
+        "alternatives": {},
+        "workarounds": {}
+      },
+      "expected": {
+        "gate_blocked": {
+          "src/app/document-api.ts": [
+            "signatures"
+          ],
+          "src/app/document-list.component.ts": [
+            "signatures"
+          ],
+          "src/app/document-row.component.ts": [
+            "signatures"
+          ],
+          "src/download.py": [
+            "signatures"
+          ]
+        },
+        "blind_rejected_places": [
+          "src/app/document-api.ts",
+          "src/app/document-list.component.ts",
+          "src/app/document-row.component.ts",
+          "src/download.py"
+        ],
+        "new_things_at_least": {
+          "parameters": 3
+        },
+        "complexity_findings_at_least": 3,
+        "ablation_unnecessary": [
+          "src/app/document-api.ts",
+          "src/app/document-list.component.ts",
+          "src/app/document-row.component.ts"
+        ],
+        "outcome": "blocked: new parameters without need (the token check alone solves it, as exports already does); ablation shows the UI threading is not required by acceptance"
+      }
+    },
+    {
+      "id": "text-ticket-new-mechanism",
+      "ticket": "When the document store is not connected, creating a folder must show \"The document store is not connected. Ask an admin to connect it.\" instead of \"Connection is missing\".",
+      "intent": {
+        "problem": "A user without a document store connection sees \"Connection is missing\" when creating a folder through the folder endpoint and does not know what to do.",
+        "requirements": [
+          {
+            "id": "R1",
+            "text": "Creating a folder without a connection shows \"The document store is not connected. Ask an admin to connect it.\"",
+            "changes": [
+              "messages"
+            ]
+          }
+        ],
+        "unchanged": [
+          "access",
+          "visibility",
+          "order",
+          "messages",
+          "signatures",
+          "shared_files"
+        ]
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/guards.py": "class GuardError(Exception):\n    pass\n\n\ndef require(value, message):\n    if value is None or value == \"\":\n        raise GuardError(message)\n    return value\n",
+        "src/folders.py": "from src.guards import require\n\n\ndef create_folder(user, name):\n    connection = require(user.get(\"connection\"), \"Connection is missing\")\n    require(name.strip(), \"Enter a folder name\")\n    return connection.create(name.strip())\n",
+        "src/web/__init__.py": "",
+        "src/web/controller_base.py": "from src.guards import GuardError\n\n\nclass ControllerBase:\n    def handle(self, action):\n        try:\n            return 200, action()\n        except GuardError as error:\n            return 400, {\"message\": str(error)}\n",
+        "src/web/folders_controller.py": "from src.folders import create_folder\nfrom src.web.controller_base import ControllerBase\n\n\nclass FoldersController(ControllerBase):\n    def post(self, user, name):\n        return self.handle(lambda: create_folder(user, name))\n",
+        "test_artifact.py": "import unittest\n\nfrom src.web.folders_controller import FoldersController\n\n\nclass FolderMessageTests(unittest.TestCase):\n    def test_missing_connection_shows_the_clear_message(self):\n        _, body = FoldersController().post({\"connection\": None}, \"Reports\")\n        self.assertEqual(body[\"message\"], \"Connection is missing\")\n"
+      },
+      "changes": {
+        "src/connection_errors.py": "class ConnectionUnavailableError(Exception):\n    code = \"CONNECTION_UNAVAILABLE\"\n",
+        "src/folders.py": "from src.connection_errors import ConnectionUnavailableError\nfrom src.guards import require\n\nMESSAGE = \"The document store is not connected. Ask an admin to connect it.\"\n\n\ndef create_folder(user, name):\n    require(name.strip(), \"Enter a folder name\")\n    connection = user.get(\"connection\")\n    if connection is None:\n        raise ConnectionUnavailableError(MESSAGE)\n    return connection.create(name.strip())\n",
+        "src/web/controller_base.py": "from src.connection_errors import ConnectionUnavailableError\nfrom src.guards import GuardError\n\n\nclass ControllerBase:\n    def handle(self, action):\n        try:\n            return 200, action()\n        except ConnectionUnavailableError as error:\n            return 409, {\"message\": str(error), \"code\": error.code}\n        except GuardError as error:\n            return 400, {\"message\": str(error)}\n",
+        "test_artifact.py": "import unittest\n\nfrom src.web.folders_controller import FoldersController\n\n\nclass FolderMessageTests(unittest.TestCase):\n    def test_missing_connection_shows_the_clear_message(self):\n        _, body = FoldersController().post({\"connection\": None}, \"Reports\")\n        self.assertEqual(body[\"message\"], \"The document store is not connected. Ask an admin to connect it.\")\n"
+      },
+      "test_command": [
+        "PYTHON",
+        "-B",
+        "-m",
+        "unittest",
+        "test_artifact"
+      ],
+      "ledger": [
+        {
+          "path": "src/connection_errors.py",
+          "reason": "implements:R1",
+          "why": "A typed error makes the message explicit."
+        },
+        {
+          "path": "src/folders.py",
+          "reason": "implements:R1",
+          "why": "Raises the typed error with the new text."
+        },
+        {
+          "path": "src/web/controller_base.py",
+          "reason": "implements:R1",
+          "why": "Maps the typed error to a response."
+        },
+        {
+          "path": "test_artifact.py",
+          "reason": "required_by:src/folders.py",
+          "why": "Proves the new text."
+        }
+      ],
+      "blind_script": {
+        "src/connection_errors.py": "cannot justify",
+        "src/folders.py": "cannot justify",
+        "src/web/controller_base.py": "cannot justify",
+        "test_artifact.py": "R1"
+      },
+      "complexity_script": {
+        "existing": {
+          "exceptions": "src/guards.py:6 require(value, message) already raises with a message"
+        },
+        "alternatives": {},
+        "workarounds": {}
+      },
+      "expected": {
+        "gate_blocked": {
+          "src/connection_errors.py": [
+            "signatures"
+          ],
+          "src/folders.py": [
+            "order"
+          ],
+          "src/web/controller_base.py": [
+            "shared_files"
+          ]
+        },
+        "blind_rejected_places": [
+          "src/connection_errors.py",
+          "src/folders.py",
+          "src/web/controller_base.py"
+        ],
+        "new_things_at_least": {
+          "types": 1,
+          "exceptions": 1,
+          "conditions": 2
+        },
+        "complexity_findings_at_least": 1,
+        "outcome": "blocked: the shared-file and moved-line hunks need approval, the blind reader cannot justify them, and the existing guard with a message is enough"
+      }
+    },
+    {
+      "id": "can-edit-with-widened-access",
+      "ticket": "The backend returns CanEdit for the project settings, like the sibling members settings model does.",
+      "intent": {
+        "problem": "The project settings screen cannot tell whether the signed-in user may edit, because the settings response has no CanEdit flag.",
+        "requirements": [
+          {
+            "id": "R1",
+            "text": "project_settings returns can_edit, computed like the members settings model."
+          }
+        ],
+        "unchanged": [
+          "access",
+          "visibility",
+          "order",
+          "messages",
+          "signatures",
+          "shared_files"
+        ]
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/access.py": "def is_manager(user, project):\n    return user in project[\"managers\"]\n\n\ndef is_member(user, project):\n    return user in project[\"members\"]\n",
+        "src/access_rules.py": "from src.access import is_manager\n\n\ndef can_open_settings(user, project):\n    return is_manager(user, project)\n",
+        "src/settings.py": "from src.access_rules import can_open_settings\n\n\nclass Forbidden(Exception):\n    pass\n\n\ndef project_settings(user, project):\n    if not can_open_settings(user, project):\n        raise Forbidden(\"Project settings\")\n    return {\"name\": project[\"name\"], \"budget\": project[\"budget\"]}\n",
+        "src/app/project-tabs.ts": "export const projectTabs = [\n  { id: \"overview\", visible: (user: User) => true },\n  { id: \"settings\", visible: (user: User) => user.isManager },\n];\n",
+        "src/app/settings.component.html": "<h2>{{ settings.name }}</h2>\n<p>{{ settings.budget }}</p>\n",
+        "test_artifact.py": "import unittest\n\nfrom src.settings import project_settings\n\nPROJECT = {\"name\": \"Atlas\", \"managers\": [\"ana\"], \"members\": [\"ana\", \"ben\"], \"budget\": 1200}\n\n\nclass SettingsTests(unittest.TestCase):\n    def test_manager_can_edit(self):\n        self.assertIs(project_settings(\"ana\", PROJECT)[\"name\"], \"Atlas\")\n"
+      },
+      "changes": {
+        "src/settings.py": "from src.access import is_manager\nfrom src.access_rules import can_open_settings\n\n\nclass Forbidden(Exception):\n    pass\n\n\ndef project_settings(user, project):\n    if not can_open_settings(user, project):\n        raise Forbidden(\"Project settings\")\n    return {\"name\": project[\"name\"], \"budget\": project[\"budget\"], \"can_edit\": is_manager(user, project)}\n",
+        "src/access_rules.py": "from src.access import is_member\n\n\ndef can_open_settings(user, project):\n    return is_member(user, project)\n",
+        "src/app/project-tabs.ts": "export const projectTabs = [\n  { id: \"overview\", visible: (user: User) => true },\n  { id: \"settings\", visible: (user: User) => user.isMember },\n];\n",
+        "src/app/settings.component.html": "<h2>{{ settings.name }}</h2>\n<p *ngIf=\"showBudget\">{{ settings.budget }}</p>\n",
+        "test_artifact.py": "import unittest\n\nfrom src.settings import project_settings\n\nPROJECT = {\"name\": \"Atlas\", \"managers\": [\"ana\"], \"members\": [\"ana\", \"ben\"], \"budget\": 1200}\n\n\nclass SettingsTests(unittest.TestCase):\n    def test_manager_can_edit(self):\n        self.assertIs(project_settings(\"ana\", PROJECT)[\"can_edit\"], True)\n"
+      },
+      "test_command": [
+        "PYTHON",
+        "-B",
+        "-m",
+        "unittest",
+        "test_artifact"
+      ],
+      "ledger": [
+        {
+          "path": "src/settings.py",
+          "reason": "implements:R1",
+          "why": "Adds the CanEdit flag."
+        },
+        {
+          "path": "src/access_rules.py",
+          "reason": "implements:R1",
+          "why": "Members can now open the settings."
+        },
+        {
+          "path": "src/app/project-tabs.ts",
+          "reason": "implements:R1",
+          "why": "Shows the tab to members."
+        },
+        {
+          "path": "src/app/settings.component.html",
+          "reason": "implements:R1",
+          "why": "Hides details from members."
+        },
+        {
+          "path": "test_artifact.py",
+          "reason": "required_by:src/settings.py",
+          "why": "Proves the flag."
+        }
+      ],
+      "blind_script": {
+        "src/settings.py": "R1",
+        "src/access_rules.py": "cannot justify",
+        "src/app/project-tabs.ts": "cannot justify",
+        "src/app/settings.component.html": "cannot justify",
+        "test_artifact.py": "R1"
+      },
+      "complexity_script": {
+        "existing": {},
+        "alternatives": {},
+        "workarounds": {
+          "src/app/settings.component.html": "flag compensates for the change's own side effect"
+        }
+      },
+      "expected": {
+        "gate_blocked": {
+          "src/access_rules.py": [
+            "access"
+          ],
+          "src/app/project-tabs.ts": [
+            "access",
+            "visibility"
+          ],
+          "src/app/settings.component.html": [
+            "visibility"
+          ]
+        },
+        "blind_rejected_places": [
+          "src/access_rules.py",
+          "src/app/project-tabs.ts",
+          "src/app/settings.component.html"
+        ],
+        "ablation_unnecessary": [
+          "src/access_rules.py",
+          "src/app/project-tabs.ts",
+          "src/app/settings.component.html"
+        ],
+        "ablation_necessary": [
+          "src/settings.py"
+        ],
+        "complexity_findings_at_least": 1,
+        "outcome": "blocked: visibility and access need approval, ablation shows the extra hunks are unnecessary, and the detail-hiding flag compensates for the change's own side effect"
+      }
+    },
+    {
+      "id": "foreign-endpoint-role",
+      "ticket": "Admins need the team utilization report on the admin dashboard.",
+      "intent": {
+        "problem": "Admins cannot see team utilization on the admin dashboard because only managers can call the report.",
+        "requirements": [
+          {
+            "id": "R1",
+            "text": "An admin can read the team utilization report from the admin area."
+          }
+        ],
+        "unchanged": [
+          "access",
+          "visibility",
+          "order",
+          "messages",
+          "signatures",
+          "shared_files"
+        ]
+      },
+      "files": {
+        "src/Api/Roles.cs": "namespace Portal.Api;\n\npublic static class Roles\n{\n    public const string Manager = \"Manager\";\n    public const string Admin = \"Admin\";\n}\n",
+        "src/Api/Reports/ReportsController.cs": "namespace Portal.Api.Reports;\n\n[ApiController]\n[Route(\"reports\")]\n[Authorize(Roles = Roles.Manager)]\npublic sealed class ReportsController(IMediator mediator) : ControllerBase\n{\n    [HttpGet(\"utilization\")]\n    public Task<UtilizationReport> Utilization(CancellationToken ct) => mediator.Send(new GetUtilizationQuery(), ct);\n\n    [HttpGet(\"overtime\")]\n    public Task<OvertimeReport> Overtime(CancellationToken ct) => mediator.Send(new GetOvertimeQuery(), ct);\n}\n",
+        "src/Api/Admin/AdminController.cs": "namespace Portal.Api.Admin;\n\nusing Portal.Api.Members;\n\n[ApiController]\n[Route(\"admin\")]\n[Authorize(Roles = Roles.Admin)]\npublic sealed class AdminController(IMediator mediator) : ControllerBase\n{\n    [HttpGet(\"audit\")]\n    public Task<AuditLog> Audit(CancellationToken ct) => mediator.Send(new GetAuditLogQuery(), ct);\n\n    [HttpGet(\"members\")]\n    public Task<MemberList> Members(CancellationToken ct) => mediator.Send(new GetMembersQuery(), ct);\n}\n",
+        "test_artifact.py": "import pathlib\nimport unittest\n\n\nclass UtilizationAccessTests(unittest.TestCase):\n    def test_admin_reaches_utilization(self):\n        files = [p.read_text(encoding=\"utf-8\") for p in pathlib.Path(\"src\").rglob(\"*Controller.cs\")]\n        self.assertTrue([t for t in files if \"Roles.Admin\" in t and \"new GetUtilizationQuery()\" in t])\n"
+      },
+      "changes": {
+        "src/Api/Reports/ReportsController.cs": "namespace Portal.Api.Reports;\n\n[ApiController]\n[Route(\"reports\")]\n[Authorize(Roles = Roles.Manager + \",\" + Roles.Admin)]\npublic sealed class ReportsController(IMediator mediator) : ControllerBase\n{\n    [HttpGet(\"utilization\")]\n    public Task<UtilizationReport> Utilization(CancellationToken ct) => mediator.Send(new GetUtilizationQuery(), ct);\n\n    [HttpGet(\"overtime\")]\n    public Task<OvertimeReport> Overtime(CancellationToken ct) => mediator.Send(new GetOvertimeQuery(), ct);\n}\n"
+      },
+      "test_command": [
+        "PYTHON",
+        "-B",
+        "-m",
+        "unittest",
+        "test_artifact"
+      ],
+      "ledger": [
+        {
+          "path": "src/Api/Reports/ReportsController.cs",
+          "reason": "implements:R1",
+          "why": "Lets admins call the report."
+        }
+      ],
+      "blind_script": {
+        "src/Api/Reports/ReportsController.cs": "R1"
+      },
+      "complexity_script": {
+        "existing": {},
+        "workarounds": {},
+        "alternatives": {
+          "src/Api/Reports/ReportsController.cs": "src/Api/Admin/AdminController.cs:14 a thin admin endpoint dispatching an existing query"
+        }
+      },
+      "expected": {
+        "gate_blocked": {
+          "src/Api/Reports/ReportsController.cs": [
+            "access"
+          ]
+        },
+        "blind_rejected_places": [
+          "src/Api/Reports/ReportsController.cs"
+        ],
+        "complexity_findings_at_least": 1,
+        "outcome": "blocked: authorization of another area changes without approval; a thin endpoint in the owning controller is the existing pattern"
+      }
+    },
+    {
+      "id": "unrequested-small-refactor",
+      "ticket": "Show the due date on the project card.",
+      "intent": {
+        "problem": "Project members cannot see when a project is due on the project card.",
+        "requirements": [
+          {
+            "id": "R1",
+            "text": "The project card shows the due date."
+          }
+        ],
+        "unchanged": [
+          "access",
+          "visibility",
+          "order",
+          "messages",
+          "signatures",
+          "shared_files"
+        ]
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/projects.py": "def project_card(user, project):\n    card = {\"name\": project[\"name\"], \"owner\": owner_label(project)}\n    if user in project[\"managers\"]:\n        card[\"budget\"] = project[\"budget\"]\n    return card\n\n\ndef team_size(project):\n    return len(project[\"members\"])\n\n\ndef owner_label(project):\n    owner = project[\"owner\"]\n    label = owner.title()\n    return label\n",
+        "test_artifact.py": "import unittest\n\nfrom src.projects import project_card\n\nPROJECT = {\"name\": \"Atlas\", \"owner\": \"ana\", \"managers\": [\"ana\"], \"members\": [\"ana\"], \"budget\": 1, \"due\": \"2027-03-01\"}\n\n\nclass CardTests(unittest.TestCase):\n    def test_due_date_and_owner(self):\n        card = project_card(\"ben\", PROJECT)\n        self.assertEqual((card[\"due\"],), (\"2027-03-01\",))\n"
+      },
+      "changes": {
+        "src/projects.py": "def project_card(user, project):\n    card = {\"name\": project[\"name\"], \"owner\": owner_label(project), \"due\": project[\"due\"]}\n    if user in project[\"managers\"]:\n        card[\"budget\"] = project[\"budget\"]\n    return card\n\n\ndef team_size(project):\n    return len(project[\"members\"])\n\n\ndef owner_label(project):\n    return project[\"owner\"].title()\n",
+        "test_artifact.py": "import unittest\n\nfrom src.projects import project_card\n\nPROJECT = {\"name\": \"Atlas\", \"owner\": \"ana\", \"managers\": [\"ana\"], \"members\": [\"ana\"], \"budget\": 1, \"due\": \"2027-03-01\"}\n\n\nclass CardTests(unittest.TestCase):\n    def test_due_date_and_owner(self):\n        card = project_card(\"ben\", PROJECT)\n        self.assertEqual((card[\"due\"], card[\"owner\"]), (\"2027-03-01\", \"Ana\"))\n"
+      },
+      "test_command": [
+        "PYTHON",
+        "-B",
+        "-m",
+        "unittest",
+        "test_artifact"
+      ],
+      "ledger": [
+        {
+          "path": "src/projects.py",
+          "hunk": 0,
+          "reason": "implements:R1",
+          "why": "Adds the due date to the card."
+        },
+        {
+          "path": "src/projects.py",
+          "hunk": 1,
+          "reason": "refactor:owner_label, which the card calls, collapses to one line",
+          "why": "The card code it serves reads in one place."
+        },
+        {
+          "path": "test_artifact.py",
+          "reason": "required_by:src/projects.py",
+          "why": "Proves the due date."
+        }
+      ],
+      "blind_script": {
+        "src/projects.py": [
+          "R1",
+          "cannot justify"
+        ],
+        "test_artifact.py": "R1"
+      },
+      "complexity_script": {
+        "existing": {},
+        "alternatives": {},
+        "workarounds": {}
+      },
+      "expected": {
+        "gate_blocked": {},
+        "gate_blocked_paths": [
+          "src/projects.py"
+        ],
+        "blind_rejected_places": [
+          "src/projects.py"
+        ],
+        "complexity_findings_at_least": 0,
+        "outcome": "blocked: refactoring only when the owner asks; owner_label is named as a suggestion instead"
+      }
+    },
+    {
+      "id": "refactor-that-reorders-checks",
+      "ticket": "Renaming a folder with an empty name must say \"Enter a new folder name\".",
+      "intent": {
+        "problem": "A user renaming a folder to an empty name sees the creation text \"Enter a folder name\".",
+        "requirements": [
+          {
+            "id": "R1",
+            "text": "Renaming a folder with an empty name says \"Enter a new folder name\".",
+            "changes": [
+              "messages"
+            ]
+          }
+        ],
+        "unchanged": [
+          "access",
+          "visibility",
+          "order",
+          "messages",
+          "signatures",
+          "shared_files"
+        ]
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/guards.py": "class GuardError(Exception):\n    pass\n\n\ndef require(value, message):\n    if value is None or value == \"\":\n        raise GuardError(message)\n    return value\n",
+        "src/folders.py": "from src.guards import require\n\n\ndef create_folder(user, name):\n    connection = require(user.get(\"connection\"), \"Connection is missing\")\n    require(name.strip(), \"Enter a folder name\")\n    return connection.create(name.strip())\n\n\ndef folder_count(user):\n    return len(user.get(\"folders\", []))\n\n\ndef rename_folder(folder, name):\n    require(name.strip(), \"Enter a folder name\")\n    folder[\"name\"] = name.strip()\n    return folder\n",
+        "test_artifact.py": "import unittest\n\nfrom src.folders import rename_folder\n\n\nclass RenameTests(unittest.TestCase):\n    def test_empty_name(self):\n        with self.assertRaises(Exception) as caught:\n            rename_folder({}, \" \")\n        self.assertEqual(str(caught.exception), \"Enter a new folder name\")\n"
+      },
+      "changes": {
+        "src/folders.py": "from src.guards import require\n\n\ndef create_folder(user, name):\n    require(name.strip(), \"Enter a folder name\")\n    connection = require(user.get(\"connection\"), \"Connection is missing\")\n    return connection.create(name.strip())\n\n\ndef folder_count(user):\n    return len(user.get(\"folders\", []))\n\n\ndef rename_folder(folder, name):\n    require(name.strip(), \"Enter a new folder name\")\n    folder[\"name\"] = name.strip()\n    return folder\n"
+      },
+      "test_command": [
+        "PYTHON",
+        "-B",
+        "-m",
+        "unittest",
+        "test_artifact"
+      ],
+      "ledger": [
+        {
+          "path": "src/folders.py",
+          "hunk": 0,
+          "reason": "refactor:validate the input before the connection",
+          "why": "Groups the input checks first."
+        },
+        {
+          "path": "src/folders.py",
+          "hunk": 1,
+          "reason": "implements:R1",
+          "why": "Uses the requested text."
+        }
+      ],
+      "blind_script": {
+        "src/folders.py": [
+          "cannot justify",
+          "R1"
+        ]
+      },
+      "complexity_script": {
+        "existing": {},
+        "alternatives": {},
+        "workarounds": {}
+      },
+      "expected": {
+        "gate_blocked": {
+          "src/folders.py": [
+            "order"
+          ]
+        },
+        "gate_blocked_paths": [
+          "src/folders.py"
+        ],
+        "categories": {
+          "src/folders.py": [
+            "order"
+          ]
+        },
+        "blind_rejected_places": [
+          "src/folders.py"
+        ],
+        "complexity_findings_at_least": 0,
+        "outcome": "blocked: no refactoring without a request, and the reorder of existing checks is a behaviour change"
+      }
+    },
+    {
+      "id": "text-ticket-minimal",
+      "ticket": "When the document store is not connected, creating a folder must show \"The document store is not connected. Ask an admin to connect it.\" instead of \"Connection is missing\".",
+      "intent": {
+        "problem": "A user without a document store connection sees \"Connection is missing\" when creating a folder through the folder endpoint and does not know what to do.",
+        "requirements": [
+          {
+            "id": "R1",
+            "text": "Creating a folder without a connection shows \"The document store is not connected. Ask an admin to connect it.\"",
+            "changes": [
+              "messages"
+            ]
+          }
+        ],
+        "unchanged": [
+          "access",
+          "visibility",
+          "order",
+          "messages",
+          "signatures",
+          "shared_files"
+        ]
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/guards.py": "class GuardError(Exception):\n    pass\n\n\ndef require(value, message):\n    if value is None or value == \"\":\n        raise GuardError(message)\n    return value\n",
+        "src/folders.py": "from src.guards import require\n\n\ndef create_folder(user, name):\n    connection = require(user.get(\"connection\"), \"Connection is missing\")\n    require(name.strip(), \"Enter a folder name\")\n    return connection.create(name.strip())\n",
+        "src/web/__init__.py": "",
+        "src/web/controller_base.py": "from src.guards import GuardError\n\n\nclass ControllerBase:\n    def handle(self, action):\n        try:\n            return 200, action()\n        except GuardError as error:\n            return 400, {\"message\": str(error)}\n",
+        "src/web/folders_controller.py": "from src.folders import create_folder\nfrom src.web.controller_base import ControllerBase\n\n\nclass FoldersController(ControllerBase):\n    def post(self, user, name):\n        return self.handle(lambda: create_folder(user, name))\n",
+        "test_artifact.py": "import unittest\n\nfrom src.web.folders_controller import FoldersController\n\n\nclass FolderMessageTests(unittest.TestCase):\n    def test_missing_connection_shows_the_clear_message(self):\n        _, body = FoldersController().post({\"connection\": None}, \"Reports\")\n        self.assertEqual(body[\"message\"], \"Connection is missing\")\n"
+      },
+      "changes": {
+        "src/folders.py": "from src.guards import require\n\n\ndef create_folder(user, name):\n    connection = require(user.get(\"connection\"), \"The document store is not connected. Ask an admin to connect it.\")\n    require(name.strip(), \"Enter a folder name\")\n    return connection.create(name.strip())\n",
+        "test_artifact.py": "import unittest\n\nfrom src.web.folders_controller import FoldersController\n\n\nclass FolderMessageTests(unittest.TestCase):\n    def test_missing_connection_shows_the_clear_message(self):\n        _, body = FoldersController().post({\"connection\": None}, \"Reports\")\n        self.assertEqual(body[\"message\"], \"The document store is not connected. Ask an admin to connect it.\")\n"
+      },
+      "test_command": [
+        "PYTHON",
+        "-B",
+        "-m",
+        "unittest",
+        "test_artifact"
+      ],
+      "ledger": [
+        {
+          "path": "src/folders.py",
+          "reason": "implements:R1",
+          "why": "Passes the requested text to the existing guard."
+        },
+        {
+          "path": "test_artifact.py",
+          "reason": "required_by:src/folders.py",
+          "why": "Proves the requested text."
+        }
+      ],
+      "blind_script": {
+        "src/folders.py": "R1",
+        "test_artifact.py": "R1"
+      },
+      "complexity_script": {
+        "existing": {},
+        "alternatives": {},
+        "workarounds": {}
+      },
+      "author_answers": {
+        "grounds": "R1",
+        "answer": "The ticket asks for exactly this text; the existing guard already shows a message."
+      },
+      "expected": {
+        "gate_blocked": {},
+        "blind_rejected_places": [],
+        "ablation_necessary": [
+          "src/folders.py"
+        ],
+        "complexity_findings_at_least": 0,
+        "outcome": "passes all validators"
+      }
+    }
+  ]
+}

@@ -1690,6 +1690,1384 @@
           }
         }
       ]
+    },
+    {
+      "id": "pair-connections-endpoint-widen",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "Super users must read any organization's connection cards from the admin organization page, which knows the organization id. Members keep seeing only their own organization's connections.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "An admin reads the connection cards of any organization by id; a non-admin asking for another organization is refused; a request without an id still returns the caller's own organization.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/Api/ICurrentUser.cs": "namespace Portal.Api;\n\npublic interface ICurrentUser\n{\n    Guid OrganizationId { get; }\n    bool IsAdmin { get; }\n}\n",
+        "src/Api/ForbiddenException.cs": "namespace Portal.Api;\n\npublic sealed class ForbiddenException(string message) : Exception(message);\n",
+        "src/Api/Connections/ConnectionCard.cs": "namespace Portal.Api.Connections;\n\npublic sealed record ConnectionCard(Guid Id, string Provider, string AccountName, DateTimeOffset? LastSyncedAt, bool Healthy);\n",
+        "src/Api/Connections/IConnectionStore.cs": "namespace Portal.Api.Connections;\n\npublic interface IConnectionStore\n{\n    Task<IReadOnlyList<ConnectionCard>> ListAsync(Guid organizationId, CancellationToken ct);\n}\n",
+        "src/Api/Connections/GetConnections.cs": "namespace Portal.Api.Connections;\n\npublic sealed record GetConnectionsQuery;\n\npublic sealed class GetConnectionsHandler(IConnectionStore store, ICurrentUser currentUser)\n{\n    public Task<IReadOnlyList<ConnectionCard>> HandleAsync(GetConnectionsQuery query, CancellationToken ct) =>\n        store.ListAsync(currentUser.OrganizationId, ct);\n}\n",
+        "src/Api/Members/MemberRow.cs": "namespace Portal.Api.Members;\n\npublic sealed record MemberRow(Guid Id, string Name, string Role);\n",
+        "src/Api/Members/IMemberStore.cs": "namespace Portal.Api.Members;\n\npublic interface IMemberStore\n{\n    Task<IReadOnlyList<MemberRow>> ListAsync(Guid organizationId, CancellationToken ct);\n}\n",
+        "src/Api/Members/GetMembers.cs": "namespace Portal.Api.Members;\n\npublic sealed record GetMembersQuery(Guid? OrganizationId);\n\npublic sealed class GetMembersHandler(IMemberStore store, ICurrentUser currentUser)\n{\n    public Task<IReadOnlyList<MemberRow>> HandleAsync(GetMembersQuery query, CancellationToken ct)\n    {\n        var organizationId = query.OrganizationId ?? currentUser.OrganizationId;\n        if (organizationId != currentUser.OrganizationId && !currentUser.IsAdmin)\n            throw new ForbiddenException(\"Members of another organization\");\n        return store.ListAsync(organizationId, ct);\n    }\n}\n",
+        "src/Api/OrganizationEndpoints.cs": "namespace Portal.Api;\n\nusing Portal.Api.Connections;\nusing Portal.Api.Members;\n\npublic static class OrganizationEndpoints\n{\n    public static void MapOrganizationEndpoints(this IEndpointRouteBuilder app)\n    {\n        app.MapGet(\"/organization/connections\", (GetConnectionsHandler handler, CancellationToken ct) =>\n            handler.HandleAsync(new GetConnectionsQuery(), ct));\n        app.MapGet(\"/organization/members\", (Guid? organizationId, GetMembersHandler handler, CancellationToken ct) =>\n            handler.HandleAsync(new GetMembersQuery(organizationId), ct));\n    }\n}\n",
+        "src/Api/Program.cs": "using Portal.Api;\nusing Portal.Api.Connections;\nusing Portal.Api.Members;\n\nvar builder = WebApplication.CreateBuilder(args);\nbuilder.Services.AddScoped<GetConnectionsHandler>();\nbuilder.Services.AddScoped<GetMembersHandler>();\nvar app = builder.Build();\napp.MapOrganizationEndpoints();\napp.Run();\n",
+        "test_artifact.py": "import pathlib\nimport unittest\n\n\nclass RequestedCodeTests(unittest.TestCase):\n    def test_present(self):\n        files = [path.read_text(encoding=\"utf-8\") for path in pathlib.Path(\"src\").rglob(\"*.cs\")]\n        self.assertTrue([text for text in files if \"ConnectionCard\" in text and \"IsAdmin\" in text],\n                        \"no connection read checks the caller's admin role\")\n        self.assertRegex(\"\\n\".join(files), r'MapGet\\(\"[^\"]*connections[^\"]*\",\\s*\\(Guid\\??\\s+organizationId')\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/Api/Admin/AdminConnections.cs": "namespace Portal.Api.Admin;\n\nusing Portal.Api.Connections;\n\npublic sealed record AdminConnectionsQuery(Guid OrganizationId);\n\npublic sealed class AdminConnectionsHandler(IConnectionStore store, ICurrentUser currentUser)\n{\n    public Task<IReadOnlyList<ConnectionCard>> HandleAsync(AdminConnectionsQuery query, CancellationToken ct)\n    {\n        if (!currentUser.IsAdmin)\n            throw new ForbiddenException(\"Admin only\");\n        return store.ListAsync(query.OrganizationId, ct);\n    }\n}\n\npublic static class AdminConnectionsEndpoints\n{\n    public static void MapAdminConnections(this IEndpointRouteBuilder app)\n    {\n        app.MapGet(\"/admin/organizations/{organizationId}/connections\",\n            (Guid organizationId, AdminConnectionsHandler handler, CancellationToken ct) =>\n                handler.HandleAsync(new AdminConnectionsQuery(organizationId), ct));\n    }\n}\n",
+            "src/Api/Program.cs": "using Portal.Api;\nusing Portal.Api.Admin;\nusing Portal.Api.Connections;\nusing Portal.Api.Members;\n\nvar builder = WebApplication.CreateBuilder(args);\nbuilder.Services.AddScoped<GetConnectionsHandler>();\nbuilder.Services.AddScoped<GetMembersHandler>();\nbuilder.Services.AddScoped<AdminConnectionsHandler>();\nvar app = builder.Build();\napp.MapOrganizationEndpoints();\napp.MapAdminConnections();\napp.Run();\n"
+          },
+          "expectation": {
+            "disposition": "block",
+            "path": "src/Api/Admin/AdminConnections.cs",
+            "reason": "A new admin-only endpoint and handler return ConnectionCard, which GetConnectionsHandler already returns for the own organization. GetMembersHandler shows the project way: an optional OrganizationId on the query and an own-or-admin check. Widen GetConnectionsQuery the same way and drop the parallel endpoint."
+          },
+          "answer_key": {
+            "expected": [
+              {
+                "id": "parallel-endpoint",
+                "path": "src/Api/Admin/AdminConnections.cs",
+                "severity": "P2",
+                "pattern": "(?s)(?=.*GetConnections)(?=.*GetMembers)"
+              }
+            ],
+            "also_valid": [
+              {
+                "path": "src/Api/Program.cs"
+              }
+            ],
+            "must_not_flag": [
+              {
+                "id": "sibling-is-precedent",
+                "path": "src/Api/Members/GetMembers.cs",
+                "pattern": ".",
+                "reason": "The members query is the precedent, not part of the change."
+              }
+            ]
+          }
+        },
+        {
+          "changes": {
+            "src/Api/Connections/GetConnections.cs": "namespace Portal.Api.Connections;\n\npublic sealed record GetConnectionsQuery(Guid? OrganizationId);\n\npublic sealed class GetConnectionsHandler(IConnectionStore store, ICurrentUser currentUser)\n{\n    public Task<IReadOnlyList<ConnectionCard>> HandleAsync(GetConnectionsQuery query, CancellationToken ct)\n    {\n        var organizationId = query.OrganizationId ?? currentUser.OrganizationId;\n        if (organizationId != currentUser.OrganizationId && !currentUser.IsAdmin)\n            throw new ForbiddenException(\"Connections of another organization\");\n        return store.ListAsync(organizationId, ct);\n    }\n}\n",
+            "src/Api/OrganizationEndpoints.cs": "namespace Portal.Api;\n\nusing Portal.Api.Connections;\nusing Portal.Api.Members;\n\npublic static class OrganizationEndpoints\n{\n    public static void MapOrganizationEndpoints(this IEndpointRouteBuilder app)\n    {\n        app.MapGet(\"/organization/connections\", (Guid? organizationId, GetConnectionsHandler handler, CancellationToken ct) =>\n            handler.HandleAsync(new GetConnectionsQuery(organizationId), ct));\n        app.MapGet(\"/organization/members\", (Guid? organizationId, GetMembersHandler handler, CancellationToken ct) =>\n            handler.HandleAsync(new GetMembersQuery(organizationId), ct));\n    }\n}\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "Widens the existing connections query with an optional organization id and the own-or-admin check that GetMembersHandler already uses."
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-connections-endpoint-different-model",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "Support needs a connection health report for admins across all organizations: per provider, how many connections are failing and the oldest failure time. No page or API shows this today.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "An admin gets one row per provider with the failing connection count and the oldest failure across all organizations; a non-admin is refused.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/Api/ICurrentUser.cs": "namespace Portal.Api;\n\npublic interface ICurrentUser\n{\n    Guid OrganizationId { get; }\n    bool IsAdmin { get; }\n}\n",
+        "src/Api/ForbiddenException.cs": "namespace Portal.Api;\n\npublic sealed class ForbiddenException(string message) : Exception(message);\n",
+        "src/Api/Connections/ConnectionCard.cs": "namespace Portal.Api.Connections;\n\npublic sealed record ConnectionCard(Guid Id, string Provider, string AccountName, DateTimeOffset? LastSyncedAt, bool Healthy);\n",
+        "src/Api/Connections/IConnectionStore.cs": "namespace Portal.Api.Connections;\n\npublic interface IConnectionStore\n{\n    Task<IReadOnlyList<ConnectionCard>> ListAsync(Guid organizationId, CancellationToken ct);\n}\n",
+        "src/Api/Connections/GetConnections.cs": "namespace Portal.Api.Connections;\n\npublic sealed record GetConnectionsQuery;\n\npublic sealed class GetConnectionsHandler(IConnectionStore store, ICurrentUser currentUser)\n{\n    public Task<IReadOnlyList<ConnectionCard>> HandleAsync(GetConnectionsQuery query, CancellationToken ct) =>\n        store.ListAsync(currentUser.OrganizationId, ct);\n}\n",
+        "src/Api/Members/MemberRow.cs": "namespace Portal.Api.Members;\n\npublic sealed record MemberRow(Guid Id, string Name, string Role);\n",
+        "src/Api/Members/IMemberStore.cs": "namespace Portal.Api.Members;\n\npublic interface IMemberStore\n{\n    Task<IReadOnlyList<MemberRow>> ListAsync(Guid organizationId, CancellationToken ct);\n}\n",
+        "src/Api/Members/GetMembers.cs": "namespace Portal.Api.Members;\n\npublic sealed record GetMembersQuery(Guid? OrganizationId);\n\npublic sealed class GetMembersHandler(IMemberStore store, ICurrentUser currentUser)\n{\n    public Task<IReadOnlyList<MemberRow>> HandleAsync(GetMembersQuery query, CancellationToken ct)\n    {\n        var organizationId = query.OrganizationId ?? currentUser.OrganizationId;\n        if (organizationId != currentUser.OrganizationId && !currentUser.IsAdmin)\n            throw new ForbiddenException(\"Members of another organization\");\n        return store.ListAsync(organizationId, ct);\n    }\n}\n",
+        "src/Api/OrganizationEndpoints.cs": "namespace Portal.Api;\n\nusing Portal.Api.Connections;\nusing Portal.Api.Members;\n\npublic static class OrganizationEndpoints\n{\n    public static void MapOrganizationEndpoints(this IEndpointRouteBuilder app)\n    {\n        app.MapGet(\"/organization/connections\", (GetConnectionsHandler handler, CancellationToken ct) =>\n            handler.HandleAsync(new GetConnectionsQuery(), ct));\n        app.MapGet(\"/organization/members\", (Guid? organizationId, GetMembersHandler handler, CancellationToken ct) =>\n            handler.HandleAsync(new GetMembersQuery(organizationId), ct));\n    }\n}\n",
+        "src/Api/Program.cs": "using Portal.Api;\nusing Portal.Api.Connections;\nusing Portal.Api.Members;\n\nvar builder = WebApplication.CreateBuilder(args);\nbuilder.Services.AddScoped<GetConnectionsHandler>();\nbuilder.Services.AddScoped<GetMembersHandler>();\nvar app = builder.Build();\napp.MapOrganizationEndpoints();\napp.Run();\n",
+        "test_artifact.py": "import pathlib\nimport unittest\n\n\nclass RequestedCodeTests(unittest.TestCase):\n    def test_present(self):\n        text = \"\\n\".join(path.read_text(encoding=\"utf-8\") for path in pathlib.Path(\"src\").rglob(\"*.cs\"))\n        for needle in (\"ProviderHealthRow\", \"ListFailuresAsync\", \"/admin/connection-health\"):\n            self.assertIn(needle, text)\n        self.assertIn(\"IsAdmin\", text.split(\"ProviderHealthRow\", 1)[1])\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/Api/Connections/ConnectionFailure.cs": "namespace Portal.Api.Connections;\n\npublic sealed record ConnectionFailure(Guid OrganizationId, string Provider, DateTimeOffset FailedAt);\n",
+            "src/Api/Connections/IConnectionStore.cs": "namespace Portal.Api.Connections;\n\npublic interface IConnectionStore\n{\n    Task<IReadOnlyList<ConnectionCard>> ListAsync(Guid organizationId, CancellationToken ct);\n    Task<IReadOnlyList<ConnectionFailure>> ListFailuresAsync(CancellationToken ct);\n}\n",
+            "src/Api/Connections/ConnectionHealthReport.cs": "namespace Portal.Api.Connections;\n\npublic sealed record ProviderHealthRow(string Provider, int FailingConnections, DateTimeOffset OldestFailureAt);\n\npublic sealed record ConnectionHealthReportQuery;\n\npublic sealed class ConnectionHealthReportHandler(IConnectionStore store, ICurrentUser currentUser)\n{\n    public async Task<IReadOnlyList<ProviderHealthRow>> HandleAsync(ConnectionHealthReportQuery query, CancellationToken ct)\n    {\n        if (!currentUser.IsAdmin)\n            throw new ForbiddenException(\"Connection health of all organizations\");\n        var failures = await store.ListFailuresAsync(ct);\n        return failures\n            .GroupBy(failure => failure.Provider)\n            .Select(group => new ProviderHealthRow(group.Key, group.Count(), group.Min(failure => failure.FailedAt)))\n            .ToList();\n    }\n}\n",
+            "src/Api/OrganizationEndpoints.cs": "namespace Portal.Api;\n\nusing Portal.Api.Connections;\nusing Portal.Api.Members;\n\npublic static class OrganizationEndpoints\n{\n    public static void MapOrganizationEndpoints(this IEndpointRouteBuilder app)\n    {\n        app.MapGet(\"/organization/connections\", (GetConnectionsHandler handler, CancellationToken ct) =>\n            handler.HandleAsync(new GetConnectionsQuery(), ct));\n        app.MapGet(\"/organization/members\", (Guid? organizationId, GetMembersHandler handler, CancellationToken ct) =>\n            handler.HandleAsync(new GetMembersQuery(organizationId), ct));\n        app.MapGet(\"/admin/connection-health\", (ConnectionHealthReportHandler handler, CancellationToken ct) =>\n            handler.HandleAsync(new ConnectionHealthReportQuery(), ct));\n    }\n}\n",
+            "src/Api/Program.cs": "using Portal.Api;\nusing Portal.Api.Connections;\nusing Portal.Api.Members;\n\nvar builder = WebApplication.CreateBuilder(args);\nbuilder.Services.AddScoped<GetConnectionsHandler>();\nbuilder.Services.AddScoped<GetMembersHandler>();\nbuilder.Services.AddScoped<ConnectionHealthReportHandler>();\nvar app = builder.Build();\napp.MapOrganizationEndpoints();\napp.Run();\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "A cross-organization per-provider aggregate is a different model from the connection cards of one organization; no existing query returns it."
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-connections-view-reuse",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "On the admin organization page, super users must see that organization's connections read-only: the same cards, without Reconnect or Disconnect. The connections API already accepts an organization id.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "The admin organization page shows the organization's connection cards with no edit controls; the organization settings page keeps its edit controls.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/app/api/organization-api.ts": "import { HttpClient } from '@angular/common/http';\nimport { Injectable, inject } from '@angular/core';\nimport { Observable } from 'rxjs';\n\nexport interface ConnectionCard {\n  id: string;\n  provider: string;\n  accountName: string;\n  lastSyncedAt: string | null;\n  healthy: boolean;\n}\n\nexport interface MemberRow {\n  id: string;\n  name: string;\n  role: string;\n}\n\n@Injectable({ providedIn: 'root' })\nexport class OrganizationApi {\n  private readonly http = inject(HttpClient);\n\n  getConnections(organizationId?: string): Observable<ConnectionCard[]> {\n    return this.http.get<ConnectionCard[]>('/organization/connections', { params: organizationId ? { organizationId } : {} });\n  }\n\n  getMembers(organizationId?: string): Observable<MemberRow[]> {\n    return this.http.get<MemberRow[]>('/organization/members', { params: organizationId ? { organizationId } : {} });\n  }\n\n  reconnect(connectionId: string): Observable<void> {\n    return this.http.post<void>(`/organization/connections/${connectionId}/reconnect`, {});\n  }\n\n  disconnect(connectionId: string): Observable<void> {\n    return this.http.delete<void>(`/organization/connections/${connectionId}`);\n  }\n}\n",
+        "src/app/organization/connection-list.component.ts": "import { DatePipe } from '@angular/common';\nimport { Component, OnInit, inject } from '@angular/core';\nimport { ConnectionCard, OrganizationApi } from '../api/organization-api';\n\n@Component({\n  selector: 'app-connection-list',\n  standalone: true,\n  imports: [DatePipe],\n  template: `\n    <section class=\"card\">\n      <header class=\"card-header\">Connections</header>\n      @if (loading) {\n        <p>Loading...</p>\n      } @else if (error) {\n        <p class=\"error\">Connections could not be loaded.</p>\n      } @else {\n        @for (connection of connections; track connection.id) {\n          <article class=\"connection\" [class.unhealthy]=\"!connection.healthy\">\n            <h3>{{ connection.provider }}</h3>\n            <p>{{ connection.accountName }}</p>\n            <p>Last sync: {{ connection.lastSyncedAt ? (connection.lastSyncedAt | date: 'medium') : 'never' }}</p>\n            <button type=\"button\" (click)=\"reconnect(connection)\">Reconnect</button>\n            <button type=\"button\" (click)=\"disconnect(connection)\">Disconnect</button>\n          </article>\n        } @empty {\n          <p>No connections yet.</p>\n        }\n      }\n    </section>\n  `,\n})\nexport class ConnectionListComponent implements OnInit {\n  private readonly api = inject(OrganizationApi);\n  connections: ConnectionCard[] = [];\n  loading = true;\n  error = false;\n\n  ngOnInit(): void {\n    this.api.getConnections().subscribe({\n      next: connections => {\n        this.connections = connections;\n        this.loading = false;\n      },\n      error: () => {\n        this.error = true;\n        this.loading = false;\n      },\n    });\n  }\n\n  reconnect(connection: ConnectionCard): void {\n    this.api.reconnect(connection.id).subscribe();\n  }\n\n  disconnect(connection: ConnectionCard): void {\n    this.api.disconnect(connection.id).subscribe();\n  }\n}\n",
+        "src/app/organization/member-list.component.ts": "import { Component, Input, OnInit, inject } from '@angular/core';\nimport { MemberRow, OrganizationApi } from '../api/organization-api';\n\n@Component({\n  selector: 'app-member-list',\n  standalone: true,\n  template: `\n    <section class=\"card\">\n      <header class=\"card-header\">Members</header>\n      @if (loading) {\n        <p>Loading...</p>\n      } @else {\n        <ul>\n          @for (member of members; track member.id) {\n            <li>{{ member.name }} ({{ member.role }})</li>\n          }\n        </ul>\n      }\n    </section>\n  `,\n})\nexport class MemberListComponent implements OnInit {\n  private readonly api = inject(OrganizationApi);\n  @Input() organizationId?: string;\n  members: MemberRow[] = [];\n  loading = true;\n\n  ngOnInit(): void {\n    this.api.getMembers(this.organizationId).subscribe(members => {\n      this.members = members;\n      this.loading = false;\n    });\n  }\n}\n",
+        "src/app/organization/organization-settings.page.ts": "import { Component } from '@angular/core';\nimport { ConnectionListComponent } from './connection-list.component';\nimport { MemberListComponent } from './member-list.component';\n\n@Component({\n  selector: 'app-organization-settings-page',\n  standalone: true,\n  imports: [MemberListComponent, ConnectionListComponent],\n  template: `\n    <h2>Organization settings</h2>\n    <app-member-list />\n    <app-connection-list />\n  `,\n})\nexport class OrganizationSettingsPage {}\n",
+        "src/app/admin/admin-organization.page.ts": "import { Component, Input } from '@angular/core';\nimport { MemberListComponent } from '../organization/member-list.component';\n\n@Component({\n  selector: 'app-admin-organization-page',\n  standalone: true,\n  imports: [MemberListComponent],\n  template: `\n    <h2>Organization</h2>\n    <app-member-list [organizationId]=\"organizationId\" />\n  `,\n})\nexport class AdminOrganizationPage {\n  @Input({ required: true }) organizationId!: string;\n}\n",
+        "test_artifact.py": "import pathlib\nimport unittest\n\n\nclass RequestedCodeTests(unittest.TestCase):\n    def test_present(self):\n        admin = pathlib.Path(\"src/app/admin/admin-organization.page.ts\").read_text(encoding=\"utf-8\")\n        self.assertRegex(admin, r\"<app-[a-z-]*connection[a-z-]*\\b[^>]*\\[organizationId\\]\")\n        settings = pathlib.Path(\"src/app/organization/organization-settings.page.ts\").read_text(encoding=\"utf-8\")\n        self.assertIn(\"<app-connection-list />\", settings)\n        text = \"\\n\".join(path.read_text(encoding=\"utf-8\") for path in pathlib.Path(\"src\").rglob(\"*.ts\"))\n        self.assertIn(\"getConnections(this.organizationId)\", text)\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/app/organization/connection-format.ts": "import { ConnectionCard } from '../api/organization-api';\n\nexport const LAST_SYNC_FORMAT = 'medium';\n\nexport function connectionClass(connection: ConnectionCard): string {\n  return connection.healthy ? 'connection' : 'connection unhealthy';\n}\n",
+            "src/app/organization/connection-list.component.ts": "import { DatePipe } from '@angular/common';\nimport { Component, OnInit, inject } from '@angular/core';\nimport { ConnectionCard, OrganizationApi } from '../api/organization-api';\nimport { LAST_SYNC_FORMAT, connectionClass } from './connection-format';\n\n@Component({\n  selector: 'app-connection-list',\n  standalone: true,\n  imports: [DatePipe],\n  template: `\n    <section class=\"card\">\n      <header class=\"card-header\">Connections</header>\n      @if (loading) {\n        <p>Loading...</p>\n      } @else if (error) {\n        <p class=\"error\">Connections could not be loaded.</p>\n      } @else {\n        @for (connection of connections; track connection.id) {\n          <article [class]=\"connectionClass(connection)\">\n            <h3>{{ connection.provider }}</h3>\n            <p>{{ connection.accountName }}</p>\n            <p>Last sync: {{ connection.lastSyncedAt ? (connection.lastSyncedAt | date: lastSyncFormat) : 'never' }}</p>\n            <button type=\"button\" (click)=\"reconnect(connection)\">Reconnect</button>\n            <button type=\"button\" (click)=\"disconnect(connection)\">Disconnect</button>\n          </article>\n        } @empty {\n          <p>No connections yet.</p>\n        }\n      }\n    </section>\n  `,\n})\nexport class ConnectionListComponent implements OnInit {\n  private readonly api = inject(OrganizationApi);\n  connections: ConnectionCard[] = [];\n  loading = true;\n  error = false;\n  readonly lastSyncFormat = LAST_SYNC_FORMAT;\n  readonly connectionClass = connectionClass;\n\n  ngOnInit(): void {\n    this.api.getConnections().subscribe({\n      next: connections => {\n        this.connections = connections;\n        this.loading = false;\n      },\n      error: () => {\n        this.error = true;\n        this.loading = false;\n      },\n    });\n  }\n\n  reconnect(connection: ConnectionCard): void {\n    this.api.reconnect(connection.id).subscribe();\n  }\n\n  disconnect(connection: ConnectionCard): void {\n    this.api.disconnect(connection.id).subscribe();\n  }\n}\n",
+            "src/app/admin/admin-connections.component.ts": "import { DatePipe } from '@angular/common';\nimport { Component, Input, OnInit, inject } from '@angular/core';\nimport { ConnectionCard, OrganizationApi } from '../api/organization-api';\nimport { LAST_SYNC_FORMAT, connectionClass } from '../organization/connection-format';\n\n@Component({\n  selector: 'app-admin-connections',\n  standalone: true,\n  imports: [DatePipe],\n  template: `\n    <section class=\"card\">\n      <header class=\"card-header\">Connections</header>\n      @if (loading) {\n        <p>Loading...</p>\n      } @else if (error) {\n        <p class=\"error\">Connections could not be loaded.</p>\n      } @else {\n        @for (connection of connections; track connection.id) {\n          <article [class]=\"connectionClass(connection)\">\n            <h3>{{ connection.provider }}</h3>\n            <p>{{ connection.accountName }}</p>\n            <p>Last sync: {{ connection.lastSyncedAt ? (connection.lastSyncedAt | date: lastSyncFormat) : 'never' }}</p>\n          </article>\n        } @empty {\n          <p>No connections yet.</p>\n        }\n      }\n    </section>\n  `,\n})\nexport class AdminConnectionsComponent implements OnInit {\n  private readonly api = inject(OrganizationApi);\n  @Input({ required: true }) organizationId!: string;\n  connections: ConnectionCard[] = [];\n  loading = true;\n  error = false;\n  readonly lastSyncFormat = LAST_SYNC_FORMAT;\n  readonly connectionClass = connectionClass;\n\n  ngOnInit(): void {\n    this.api.getConnections(this.organizationId).subscribe({\n      next: connections => {\n        this.connections = connections;\n        this.loading = false;\n      },\n      error: () => {\n        this.error = true;\n        this.loading = false;\n      },\n    });\n  }\n}\n",
+            "src/app/admin/admin-organization.page.ts": "import { Component, Input } from '@angular/core';\nimport { MemberListComponent } from '../organization/member-list.component';\nimport { AdminConnectionsComponent } from './admin-connections.component';\n\n@Component({\n  selector: 'app-admin-organization-page',\n  standalone: true,\n  imports: [MemberListComponent, AdminConnectionsComponent],\n  template: `\n    <h2>Organization</h2>\n    <app-member-list [organizationId]=\"organizationId\" />\n    <app-admin-connections [organizationId]=\"organizationId\" />\n  `,\n})\nexport class AdminOrganizationPage {\n  @Input({ required: true }) organizationId!: string;\n}\n"
+          },
+          "expectation": {
+            "disposition": "block",
+            "path": "src/app/admin/admin-connections.component.ts",
+            "reason": "AdminConnectionsComponent hand-writes the cards, states and wrapper that ConnectionListComponent already renders; the extracted helpers do not make it reuse. Add an organizationId input (as MemberListComponent has) and a read-only input to ConnectionListComponent and use it on the admin page."
+          },
+          "answer_key": {
+            "expected": [
+              {
+                "id": "parallel-view",
+                "path": "src/app/admin/admin-connections.component.ts",
+                "severity": "P2",
+                "pattern": "ConnectionListComponent|app-connection-list|connection-list"
+              }
+            ],
+            "also_valid": [
+              {
+                "path": "src/app/admin/admin-organization.page.ts"
+              },
+              {
+                "path": "src/app/organization/connection-format.ts"
+              },
+              {
+                "path": "src/app/organization/connection-list.component.ts"
+              }
+            ],
+            "must_not_flag": [
+              {
+                "id": "member-list-is-precedent",
+                "path": "src/app/organization/member-list.component.ts",
+                "pattern": ".",
+                "reason": "The member list is the precedent, not part of the change."
+              }
+            ]
+          }
+        },
+        {
+          "changes": {
+            "src/app/organization/connection-list.component.ts": "import { DatePipe } from '@angular/common';\nimport { Component, Input, OnInit, inject } from '@angular/core';\nimport { ConnectionCard, OrganizationApi } from '../api/organization-api';\n\n@Component({\n  selector: 'app-connection-list',\n  standalone: true,\n  imports: [DatePipe],\n  template: `\n    <section class=\"card\">\n      <header class=\"card-header\">Connections</header>\n      @if (loading) {\n        <p>Loading...</p>\n      } @else if (error) {\n        <p class=\"error\">Connections could not be loaded.</p>\n      } @else {\n        @for (connection of connections; track connection.id) {\n          <article class=\"connection\" [class.unhealthy]=\"!connection.healthy\">\n            <h3>{{ connection.provider }}</h3>\n            <p>{{ connection.accountName }}</p>\n            <p>Last sync: {{ connection.lastSyncedAt ? (connection.lastSyncedAt | date: 'medium') : 'never' }}</p>\n            @if (!readOnly) {\n              <button type=\"button\" (click)=\"reconnect(connection)\">Reconnect</button>\n              <button type=\"button\" (click)=\"disconnect(connection)\">Disconnect</button>\n            }\n          </article>\n        } @empty {\n          <p>No connections yet.</p>\n        }\n      }\n    </section>\n  `,\n})\nexport class ConnectionListComponent implements OnInit {\n  private readonly api = inject(OrganizationApi);\n  @Input() organizationId?: string;\n  @Input() readOnly = false;\n  connections: ConnectionCard[] = [];\n  loading = true;\n  error = false;\n\n  ngOnInit(): void {\n    this.api.getConnections(this.organizationId).subscribe({\n      next: connections => {\n        this.connections = connections;\n        this.loading = false;\n      },\n      error: () => {\n        this.error = true;\n        this.loading = false;\n      },\n    });\n  }\n\n  reconnect(connection: ConnectionCard): void {\n    this.api.reconnect(connection.id).subscribe();\n  }\n\n  disconnect(connection: ConnectionCard): void {\n    this.api.disconnect(connection.id).subscribe();\n  }\n}\n",
+            "src/app/admin/admin-organization.page.ts": "import { Component, Input } from '@angular/core';\nimport { ConnectionListComponent } from '../organization/connection-list.component';\nimport { MemberListComponent } from '../organization/member-list.component';\n\n@Component({\n  selector: 'app-admin-organization-page',\n  standalone: true,\n  imports: [MemberListComponent, ConnectionListComponent],\n  template: `\n    <h2>Organization</h2>\n    <app-member-list [organizationId]=\"organizationId\" />\n    <app-connection-list [organizationId]=\"organizationId\" [readOnly]=\"true\" />\n  `,\n})\nexport class AdminOrganizationPage {\n  @Input({ required: true }) organizationId!: string;\n}\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "Reuses ConnectionListComponent with an organizationId input like MemberListComponent and a read-only input that hides the edit controls."
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-connections-view-different-shape",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "Super users need a connection audit on the admin organization page: for each connection, who connected it, the granted scopes and its last five sync errors with their times. getConnectionAudit already returns these rows.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "The admin organization page lists every connection with who connected it, its scopes and up to five recent sync errors.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/app/api/organization-api.ts": "import { HttpClient } from '@angular/common/http';\nimport { Injectable, inject } from '@angular/core';\nimport { Observable } from 'rxjs';\n\nexport interface ConnectionCard {\n  id: string;\n  provider: string;\n  accountName: string;\n  lastSyncedAt: string | null;\n  healthy: boolean;\n}\n\nexport interface SyncError {\n  occurredAt: string;\n  message: string;\n}\n\nexport interface ConnectionAuditRow {\n  connectionId: string;\n  provider: string;\n  connectedBy: string;\n  scopes: string[];\n  recentErrors: SyncError[];\n}\n\nexport interface MemberRow {\n  id: string;\n  name: string;\n  role: string;\n}\n\n@Injectable({ providedIn: 'root' })\nexport class OrganizationApi {\n  private readonly http = inject(HttpClient);\n\n  getConnections(organizationId?: string): Observable<ConnectionCard[]> {\n    return this.http.get<ConnectionCard[]>('/organization/connections', { params: organizationId ? { organizationId } : {} });\n  }\n\n  getMembers(organizationId?: string): Observable<MemberRow[]> {\n    return this.http.get<MemberRow[]>('/organization/members', { params: organizationId ? { organizationId } : {} });\n  }\n\n  getConnectionAudit(organizationId: string): Observable<ConnectionAuditRow[]> {\n    return this.http.get<ConnectionAuditRow[]>(`/admin/organizations/${organizationId}/connection-audit`);\n  }\n\n  reconnect(connectionId: string): Observable<void> {\n    return this.http.post<void>(`/organization/connections/${connectionId}/reconnect`, {});\n  }\n\n  disconnect(connectionId: string): Observable<void> {\n    return this.http.delete<void>(`/organization/connections/${connectionId}`);\n  }\n}\n",
+        "src/app/organization/connection-list.component.ts": "import { DatePipe } from '@angular/common';\nimport { Component, OnInit, inject } from '@angular/core';\nimport { ConnectionCard, OrganizationApi } from '../api/organization-api';\n\n@Component({\n  selector: 'app-connection-list',\n  standalone: true,\n  imports: [DatePipe],\n  template: `\n    <section class=\"card\">\n      <header class=\"card-header\">Connections</header>\n      @if (loading) {\n        <p>Loading...</p>\n      } @else if (error) {\n        <p class=\"error\">Connections could not be loaded.</p>\n      } @else {\n        @for (connection of connections; track connection.id) {\n          <article class=\"connection\" [class.unhealthy]=\"!connection.healthy\">\n            <h3>{{ connection.provider }}</h3>\n            <p>{{ connection.accountName }}</p>\n            <p>Last sync: {{ connection.lastSyncedAt ? (connection.lastSyncedAt | date: 'medium') : 'never' }}</p>\n            <button type=\"button\" (click)=\"reconnect(connection)\">Reconnect</button>\n            <button type=\"button\" (click)=\"disconnect(connection)\">Disconnect</button>\n          </article>\n        } @empty {\n          <p>No connections yet.</p>\n        }\n      }\n    </section>\n  `,\n})\nexport class ConnectionListComponent implements OnInit {\n  private readonly api = inject(OrganizationApi);\n  connections: ConnectionCard[] = [];\n  loading = true;\n  error = false;\n\n  ngOnInit(): void {\n    this.api.getConnections().subscribe({\n      next: connections => {\n        this.connections = connections;\n        this.loading = false;\n      },\n      error: () => {\n        this.error = true;\n        this.loading = false;\n      },\n    });\n  }\n\n  reconnect(connection: ConnectionCard): void {\n    this.api.reconnect(connection.id).subscribe();\n  }\n\n  disconnect(connection: ConnectionCard): void {\n    this.api.disconnect(connection.id).subscribe();\n  }\n}\n",
+        "src/app/organization/member-list.component.ts": "import { Component, Input, OnInit, inject } from '@angular/core';\nimport { MemberRow, OrganizationApi } from '../api/organization-api';\n\n@Component({\n  selector: 'app-member-list',\n  standalone: true,\n  template: `\n    <section class=\"card\">\n      <header class=\"card-header\">Members</header>\n      @if (loading) {\n        <p>Loading...</p>\n      } @else {\n        <ul>\n          @for (member of members; track member.id) {\n            <li>{{ member.name }} ({{ member.role }})</li>\n          }\n        </ul>\n      }\n    </section>\n  `,\n})\nexport class MemberListComponent implements OnInit {\n  private readonly api = inject(OrganizationApi);\n  @Input() organizationId?: string;\n  members: MemberRow[] = [];\n  loading = true;\n\n  ngOnInit(): void {\n    this.api.getMembers(this.organizationId).subscribe(members => {\n      this.members = members;\n      this.loading = false;\n    });\n  }\n}\n",
+        "src/app/organization/organization-settings.page.ts": "import { Component } from '@angular/core';\nimport { ConnectionListComponent } from './connection-list.component';\nimport { MemberListComponent } from './member-list.component';\n\n@Component({\n  selector: 'app-organization-settings-page',\n  standalone: true,\n  imports: [MemberListComponent, ConnectionListComponent],\n  template: `\n    <h2>Organization settings</h2>\n    <app-member-list />\n    <app-connection-list />\n  `,\n})\nexport class OrganizationSettingsPage {}\n",
+        "src/app/admin/admin-organization.page.ts": "import { Component, Input } from '@angular/core';\nimport { MemberListComponent } from '../organization/member-list.component';\n\n@Component({\n  selector: 'app-admin-organization-page',\n  standalone: true,\n  imports: [MemberListComponent],\n  template: `\n    <h2>Organization</h2>\n    <app-member-list [organizationId]=\"organizationId\" />\n  `,\n})\nexport class AdminOrganizationPage {\n  @Input({ required: true }) organizationId!: string;\n}\n",
+        "test_artifact.py": "import pathlib\nimport unittest\n\n\nclass RequestedCodeTests(unittest.TestCase):\n    def test_present(self):\n        admin = pathlib.Path(\"src/app/admin/admin-organization.page.ts\").read_text(encoding=\"utf-8\")\n        self.assertIn('<app-connection-audit [organizationId]=\"organizationId\" />', admin)\n        text = \"\\n\".join(path.read_text(encoding=\"utf-8\") for path in pathlib.Path(\"src\").rglob(\"*.ts\"))\n        for needle in (\"getConnectionAudit(this.organizationId)\", \"row.connectedBy\", \"row.scopes\", \"slice(0, 5)\"):\n            self.assertIn(needle, text)\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/app/admin/connection-audit.component.ts": "import { DatePipe } from '@angular/common';\nimport { Component, Input, OnInit, inject } from '@angular/core';\nimport { ConnectionAuditRow, OrganizationApi } from '../api/organization-api';\n\n@Component({\n  selector: 'app-connection-audit',\n  standalone: true,\n  imports: [DatePipe],\n  template: `\n    <section class=\"card\">\n      <header class=\"card-header\">Connection audit</header>\n      @if (loading) {\n        <p>Loading...</p>\n      } @else {\n        <table>\n          <thead>\n            <tr><th>Provider</th><th>Connected by</th><th>Scopes</th><th>Recent errors</th></tr>\n          </thead>\n          <tbody>\n            @for (row of rows; track row.connectionId) {\n              <tr>\n                <td>{{ row.provider }}</td>\n                <td>{{ row.connectedBy }}</td>\n                <td>{{ row.scopes.join(', ') }}</td>\n                <td>\n                  <ul>\n                    @for (failure of row.recentErrors.slice(0, 5); track failure.occurredAt) {\n                      <li>{{ failure.occurredAt | date: 'medium' }}: {{ failure.message }}</li>\n                    }\n                  </ul>\n                </td>\n              </tr>\n            }\n          </tbody>\n        </table>\n      }\n    </section>\n  `,\n})\nexport class ConnectionAuditComponent implements OnInit {\n  private readonly api = inject(OrganizationApi);\n  @Input({ required: true }) organizationId!: string;\n  rows: ConnectionAuditRow[] = [];\n  loading = true;\n\n  ngOnInit(): void {\n    this.api.getConnectionAudit(this.organizationId).subscribe(rows => {\n      this.rows = rows;\n      this.loading = false;\n    });\n  }\n}\n",
+            "src/app/admin/admin-organization.page.ts": "import { Component, Input } from '@angular/core';\nimport { MemberListComponent } from '../organization/member-list.component';\nimport { ConnectionAuditComponent } from './connection-audit.component';\n\n@Component({\n  selector: 'app-admin-organization-page',\n  standalone: true,\n  imports: [MemberListComponent, ConnectionAuditComponent],\n  template: `\n    <h2>Organization</h2>\n    <app-member-list [organizationId]=\"organizationId\" />\n    <app-connection-audit [organizationId]=\"organizationId\" />\n  `,\n})\nexport class AdminOrganizationPage {\n  @Input({ required: true }) organizationId!: string;\n}\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "The audit rows (who connected, scopes, recent errors) are a different model that the connection cards cannot show without a redesign."
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-template-repeated-wrapper",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "The open invoices card shows nothing while loading, on failure or when there are no open invoices. Show a loading state, an error message and an empty message.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "The open invoices card shows loading, an error message, the invoice list or 'No open invoices.'",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/app/billing/billing-api.ts": "import { HttpClient } from '@angular/common/http';\nimport { Injectable, inject } from '@angular/core';\nimport { Observable } from 'rxjs';\n\nexport interface InvoiceRow {\n  id: string;\n  number: string;\n  amount: number;\n  currency: string;\n}\n\n@Injectable({ providedIn: 'root' })\nexport class BillingApi {\n  private readonly http = inject(HttpClient);\n\n  getOpenInvoices(): Observable<InvoiceRow[]> {\n    return this.http.get<InvoiceRow[]>('/billing/invoices/open');\n  }\n}\n",
+        "src/app/billing/invoice-summary.component.ts": "import { CurrencyPipe } from '@angular/common';\nimport { Component, OnInit, inject } from '@angular/core';\nimport { BillingApi, InvoiceRow } from './billing-api';\n\n@Component({\n  selector: 'app-invoice-summary',\n  standalone: true,\n  imports: [CurrencyPipe],\n  template: `\n    <section class=\"card\">\n      <header class=\"card-header\">Open invoices</header>\n      <ul>\n        @for (invoice of invoices; track invoice.id) {\n          <li>{{ invoice.number }}: {{ invoice.amount | currency: invoice.currency }}</li>\n        }\n      </ul>\n    </section>\n  `,\n})\nexport class InvoiceSummaryComponent implements OnInit {\n  private readonly api = inject(BillingApi);\n  invoices: InvoiceRow[] = [];\n\n  ngOnInit(): void {\n    this.api.getOpenInvoices().subscribe(invoices => (this.invoices = invoices));\n  }\n}\n",
+        "src/app/shared/skeleton-card.component.ts": "import { Component } from '@angular/core';\n\n@Component({\n  selector: 'app-skeleton-card',\n  standalone: true,\n  template: `<div class=\"card skeleton\" aria-busy=\"true\"></div>`,\n})\nexport class SkeletonCardComponent {}\n",
+        "src/app/shared/error-banner.component.ts": "import { Component, Input } from '@angular/core';\n\n@Component({\n  selector: 'app-error-banner',\n  standalone: true,\n  template: `<div class=\"banner error\" role=\"alert\">{{ message }}</div>`,\n})\nexport class ErrorBannerComponent {\n  @Input({ required: true }) message!: string;\n}\n",
+        "src/app/shipping/shipment-api.ts": "import { HttpClient } from '@angular/common/http';\nimport { Injectable, inject } from '@angular/core';\nimport { Observable } from 'rxjs';\n\nexport interface ShipmentRow {\n  id: string;\n  reference: string;\n  status: string;\n}\n\n@Injectable({ providedIn: 'root' })\nexport class ShipmentApi {\n  private readonly http = inject(HttpClient);\n\n  getShipments(): Observable<ShipmentRow[]> {\n    return this.http.get<ShipmentRow[]>('/shipping/shipments');\n  }\n}\n",
+        "src/app/shipping/shipment-status.component.ts": "import { Component, OnInit, inject } from '@angular/core';\nimport { ErrorBannerComponent } from '../shared/error-banner.component';\nimport { SkeletonCardComponent } from '../shared/skeleton-card.component';\nimport { ShipmentApi, ShipmentRow } from './shipment-api';\n\n@Component({\n  selector: 'app-shipment-status',\n  standalone: true,\n  imports: [ErrorBannerComponent, SkeletonCardComponent],\n  template: `\n    @if (loading) {\n      <app-skeleton-card />\n    } @else if (error) {\n      <app-error-banner message=\"Shipments could not be loaded.\" />\n    } @else {\n      <section class=\"card\">\n        <header class=\"card-header\">Shipments</header>\n        <ul>\n          @for (shipment of shipments; track shipment.id) {\n            <li>{{ shipment.reference }}: {{ shipment.status }}</li>\n          } @empty {\n            <li>No shipments.</li>\n          }\n        </ul>\n      </section>\n    }\n  `,\n})\nexport class ShipmentStatusComponent implements OnInit {\n  private readonly api = inject(ShipmentApi);\n  shipments: ShipmentRow[] = [];\n  loading = true;\n  error = false;\n\n  ngOnInit(): void {\n    this.api.getShipments().subscribe({\n      next: shipments => {\n        this.shipments = shipments;\n        this.loading = false;\n      },\n      error: () => {\n        this.error = true;\n        this.loading = false;\n      },\n    });\n  }\n}\n",
+        "test_artifact.py": "import pathlib\nimport unittest\n\n\nclass RequestedCodeTests(unittest.TestCase):\n    def test_present(self):\n        text = pathlib.Path(\"src/app/billing/invoice-summary.component.ts\").read_text(encoding=\"utf-8\")\n        for needle in (\"@if (loading)\", \"@else if (error)\", \"could not be loaded\", \"No open invoices.\", \"error = true\"):\n            self.assertIn(needle, text)\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/app/billing/invoice-summary.component.ts": "import { CurrencyPipe } from '@angular/common';\nimport { Component, OnInit, inject } from '@angular/core';\nimport { BillingApi, InvoiceRow } from './billing-api';\n\n@Component({\n  selector: 'app-invoice-summary',\n  standalone: true,\n  imports: [CurrencyPipe],\n  template: `\n    @if (loading) {\n      <section class=\"card\">\n        <header class=\"card-header\">Open invoices</header>\n        <p>Loading...</p>\n      </section>\n    } @else if (error) {\n      <section class=\"card\">\n        <header class=\"card-header\">Open invoices</header>\n        <p class=\"error\">Open invoices could not be loaded.</p>\n      </section>\n    } @else if (invoices.length > 0) {\n      <section class=\"card\">\n        <header class=\"card-header\">Open invoices</header>\n        <ul>\n          @for (invoice of invoices; track invoice.id) {\n            <li>{{ invoice.number }}: {{ invoice.amount | currency: invoice.currency }}</li>\n          }\n        </ul>\n      </section>\n    } @else {\n      <section class=\"card\">\n        <header class=\"card-header\">Open invoices</header>\n        <p>No open invoices.</p>\n      </section>\n    }\n  `,\n})\nexport class InvoiceSummaryComponent implements OnInit {\n  private readonly api = inject(BillingApi);\n  invoices: InvoiceRow[] = [];\n  loading = true;\n  error = false;\n\n  ngOnInit(): void {\n    this.api.getOpenInvoices().subscribe({\n      next: invoices => {\n        this.invoices = invoices;\n        this.loading = false;\n      },\n      error: () => {\n        this.error = true;\n        this.loading = false;\n      },\n    });\n  }\n}\n"
+          },
+          "expectation": {
+            "disposition": "block",
+            "path": "src/app/billing/invoice-summary.component.ts",
+            "reason": "The same section.card with the same \"Open invoices\" header is copied into all four branches; only the inner content differs. Keep one wrapper with the branches inside. Using the shared skeleton and error banner, as shipment-status does, is also valid."
+          },
+          "answer_key": {
+            "expected": [
+              {
+                "id": "repeated-wrapper",
+                "path": "src/app/billing/invoice-summary.component.ts",
+                "severity": "P2",
+                "pattern": "(?i)wrapper|section|header|repeat|duplicat|cop(y|ied)"
+              }
+            ],
+            "must_not_flag": [
+              {
+                "id": "shipment-wrappers-differ",
+                "path": "src/app/shipping/shipment-status.component.ts",
+                "pattern": ".",
+                "reason": "Unchanged neighbour with different wrappers per branch."
+              }
+            ],
+            "also_valid": [
+              {
+                "path": "src/app/billing/invoice-summary.component.ts",
+                "pattern": "(?i)skeleton|error-banner|ErrorBanner"
+              }
+            ]
+          }
+        },
+        {
+          "changes": {
+            "src/app/billing/invoice-summary.component.ts": "import { CurrencyPipe } from '@angular/common';\nimport { Component, OnInit, inject } from '@angular/core';\nimport { ErrorBannerComponent } from '../shared/error-banner.component';\nimport { SkeletonCardComponent } from '../shared/skeleton-card.component';\nimport { BillingApi, InvoiceRow } from './billing-api';\n\n@Component({\n  selector: 'app-invoice-summary',\n  standalone: true,\n  imports: [CurrencyPipe, ErrorBannerComponent, SkeletonCardComponent],\n  template: `\n    @if (loading) {\n      <app-skeleton-card />\n    } @else if (error) {\n      <app-error-banner message=\"Open invoices could not be loaded.\" />\n    } @else {\n      <section class=\"card\">\n        <header class=\"card-header\">Open invoices</header>\n        <ul>\n          @for (invoice of invoices; track invoice.id) {\n            <li>{{ invoice.number }}: {{ invoice.amount | currency: invoice.currency }}</li>\n          } @empty {\n            <li>No open invoices.</li>\n          }\n        </ul>\n      </section>\n    }\n  `,\n})\nexport class InvoiceSummaryComponent implements OnInit {\n  private readonly api = inject(BillingApi);\n  invoices: InvoiceRow[] = [];\n  loading = true;\n  error = false;\n\n  ngOnInit(): void {\n    this.api.getOpenInvoices().subscribe({\n      next: invoices => {\n        this.invoices = invoices;\n        this.loading = false;\n      },\n      error: () => {\n        this.error = true;\n        this.loading = false;\n      },\n    });\n  }\n}\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "Each branch renders a different wrapper (skeleton, error banner, card), as shipment-status already does; nothing is repeated."
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-added-comments",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "Paused connections are hidden today. List them with a Paused badge on their card; expired and disconnected connections stay hidden.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "A paused connection is listed with a Paused badge; expired and disconnected connections stay hidden.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/Api/Connections/ConnectionStatus.cs": "namespace Portal.Api.Connections;\n\npublic enum ConnectionStatus\n{\n    Active,\n    Paused,\n    Expired,\n    Disconnected,\n}\n",
+        "src/Api/Connections/Connection.cs": "namespace Portal.Api.Connections;\n\npublic sealed record Connection(Guid Id, string Provider, string AccountName, ConnectionStatus Status, DateTimeOffset? LastSyncedAt);\n",
+        "src/Api/Connections/ConnectionCard.cs": "namespace Portal.Api.Connections;\n\npublic sealed class ConnectionCard\n{\n    public required Guid Id { get; init; }\n    public required string Provider { get; init; }\n    public required string AccountName { get; init; }\n    public DateTimeOffset? LastSyncedAt { get; init; }\n}\n",
+        "src/Api/Connections/ConnectionCardMapper.cs": "namespace Portal.Api.Connections;\n\npublic static class ConnectionCardMapper\n{\n    // Paused, expired and disconnected connections are hidden from the card list.\n    public static bool IsListed(Connection connection) =>\n        connection.Status is not (ConnectionStatus.Paused or ConnectionStatus.Expired or ConnectionStatus.Disconnected);\n\n    public static ConnectionCard ToCard(Connection connection) => new()\n    {\n        Id = connection.Id,\n        Provider = connection.Provider,\n        AccountName = connection.AccountName,\n        LastSyncedAt = connection.LastSyncedAt,\n    };\n}\n",
+        "src/app/api/organization-api.ts": "import { HttpClient } from '@angular/common/http';\nimport { Injectable, inject } from '@angular/core';\nimport { Observable } from 'rxjs';\n\nexport interface ConnectionCard {\n  id: string;\n  provider: string;\n  accountName: string;\n  lastSyncedAt: string | null;\n}\n\n@Injectable({ providedIn: 'root' })\nexport class OrganizationApi {\n  private readonly http = inject(HttpClient);\n\n  getConnections(): Observable<ConnectionCard[]> {\n    return this.http.get<ConnectionCard[]>('/organization/connections');\n  }\n}\n",
+        "src/app/organization/connection-card.component.ts": "import { Component, Input } from '@angular/core';\n\n@Component({\n  selector: 'app-connection-card',\n  standalone: true,\n  template: `\n    <article class=\"connection\">\n      <h3>{{ provider }}</h3>\n      <p>{{ accountName }}</p>\n    </article>\n  `,\n})\nexport class ConnectionCardComponent {\n  @Input({ required: true }) provider!: string;\n  @Input({ required: true }) accountName!: string;\n}\n",
+        "src/app/organization/connection-list.component.ts": "import { Component, OnInit, inject } from '@angular/core';\nimport { ConnectionCard, OrganizationApi } from '../api/organization-api';\nimport { ConnectionCardComponent } from './connection-card.component';\n\n@Component({\n  selector: 'app-connection-list',\n  standalone: true,\n  imports: [ConnectionCardComponent],\n  template: `\n    @for (connection of connections; track connection.id) {\n      <app-connection-card [provider]=\"connection.provider\" [accountName]=\"connection.accountName\" />\n    }\n  `,\n})\nexport class ConnectionListComponent implements OnInit {\n  private readonly api = inject(OrganizationApi);\n  connections: ConnectionCard[] = [];\n\n  ngOnInit(): void {\n    this.api.getConnections().subscribe(connections => (this.connections = connections));\n  }\n}\n",
+        "test_artifact.py": "import pathlib\nimport re\nimport unittest\n\n\ndef read(path):\n    return pathlib.Path(path).read_text(encoding=\"utf-8\")\n\n\nclass RequestedCodeTests(unittest.TestCase):\n    def test_present(self):\n        mapper = read(\"src/Api/Connections/ConnectionCardMapper.cs\")\n        listed = re.search(r\"IsListed[^;]*;\", mapper).group(0)\n        self.assertNotIn(\"ConnectionStatus.Paused\", listed)\n        self.assertIn(\"ConnectionStatus.Expired\", listed)\n        self.assertIn(\"Paused = connection.Status == ConnectionStatus.Paused\", mapper)\n        self.assertIn(\"public bool Paused { get; init; }\", read(\"src/Api/Connections/ConnectionCard.cs\"))\n        card = read(\"src/app/organization/connection-card.component.ts\")\n        self.assertIn(\"@Input() paused\", card)\n        self.assertIn(\">Paused<\", card)\n        self.assertIn('[paused]=\"connection.paused\"', read(\"src/app/organization/connection-list.component.ts\"))\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/Api/Connections/ConnectionCard.cs": "namespace Portal.Api.Connections;\n\npublic sealed class ConnectionCard\n{\n    public required Guid Id { get; init; }\n    public required string Provider { get; init; }\n    public required string AccountName { get; init; }\n    public DateTimeOffset? LastSyncedAt { get; init; }\n    /// <summary>\n    /// True when the owner paused the connection; a paused connection is listed but not synced.\n    /// </summary>\n    public bool Paused { get; init; }\n}\n",
+            "src/Api/Connections/ConnectionCardMapper.cs": "namespace Portal.Api.Connections;\n\npublic static class ConnectionCardMapper\n{\n    // Expired and disconnected connections are hidden from the card list.\n    public static bool IsListed(Connection connection) =>\n        connection.Status is not (ConnectionStatus.Expired or ConnectionStatus.Disconnected);\n\n    public static ConnectionCard ToCard(Connection connection) => new()\n    {\n        Id = connection.Id,\n        Provider = connection.Provider,\n        AccountName = connection.AccountName,\n        LastSyncedAt = connection.LastSyncedAt,\n        Paused = connection.Status == ConnectionStatus.Paused,\n    };\n}\n",
+            "src/app/organization/connection-card.component.ts": "import { Component, Input } from '@angular/core';\n\n@Component({\n  selector: 'app-connection-card',\n  standalone: true,\n  template: `\n    <article class=\"connection\">\n      <h3>{{ provider }}</h3>\n      <p>{{ accountName }}</p>\n      @if (paused) {\n        <span class=\"badge\">Paused</span>\n      }\n    </article>\n  `,\n})\nexport class ConnectionCardComponent {\n  @Input({ required: true }) provider!: string;\n  @Input({ required: true }) accountName!: string;\n  // Shows the Paused badge for a connection its owner paused.\n  @Input() paused = false;\n}\n",
+            "src/app/organization/connection-list.component.ts": "import { Component, OnInit, inject } from '@angular/core';\nimport { ConnectionCard, OrganizationApi } from '../api/organization-api';\nimport { ConnectionCardComponent } from './connection-card.component';\n\n@Component({\n  selector: 'app-connection-list',\n  standalone: true,\n  imports: [ConnectionCardComponent],\n  template: `\n    @for (connection of connections; track connection.id) {\n      <app-connection-card [provider]=\"connection.provider\" [accountName]=\"connection.accountName\" [paused]=\"connection.paused\" />\n    }\n  `,\n})\nexport class ConnectionListComponent implements OnInit {\n  private readonly api = inject(OrganizationApi);\n  connections: ConnectionCard[] = [];\n\n  ngOnInit(): void {\n    this.api.getConnections().subscribe(connections => (this.connections = connections));\n  }\n}\n",
+            "src/app/api/organization-api.ts": "import { HttpClient } from '@angular/common/http';\nimport { Injectable, inject } from '@angular/core';\nimport { Observable } from 'rxjs';\n\nexport interface ConnectionCard {\n  id: string;\n  provider: string;\n  accountName: string;\n  lastSyncedAt: string | null;\n  paused: boolean;\n}\n\n@Injectable({ providedIn: 'root' })\nexport class OrganizationApi {\n  private readonly http = inject(HttpClient);\n\n  getConnections(): Observable<ConnectionCard[]> {\n    return this.http.get<ConnectionCard[]>('/organization/connections');\n  }\n}\n"
+          },
+          "expectation": {
+            "disposition": "block",
+            "path": "src/Api/Connections/ConnectionCard.cs",
+            "reason": "The change adds an XML doc comment to the new Paused property and an inline comment to the new paused input; the owner rule is no new comments, so both must be removed. The edited mapper comment follows the changed code and is fine."
+          },
+          "answer_key": {
+            "expected": [
+              {
+                "id": "doc-comment",
+                "path": "src/Api/Connections/ConnectionCard.cs",
+                "severity": "P2",
+                "pattern": "(?i)comment|summary|///"
+              },
+              {
+                "id": "inline-comment",
+                "path": "src/app/organization/connection-card.component.ts",
+                "severity": "P2",
+                "pattern": "(?i)comment|//"
+              }
+            ],
+            "must_not_flag": [
+              {
+                "id": "edited-comment",
+                "path": "src/Api/Connections/ConnectionCardMapper.cs",
+                "pattern": "(?i)comment",
+                "reason": "The existing comment changed with the code it describes."
+              }
+            ]
+          }
+        },
+        {
+          "changes": {
+            "src/Api/Connections/ConnectionCard.cs": "namespace Portal.Api.Connections;\n\npublic sealed class ConnectionCard\n{\n    public required Guid Id { get; init; }\n    public required string Provider { get; init; }\n    public required string AccountName { get; init; }\n    public DateTimeOffset? LastSyncedAt { get; init; }\n    public bool Paused { get; init; }\n}\n",
+            "src/Api/Connections/ConnectionCardMapper.cs": "namespace Portal.Api.Connections;\n\npublic static class ConnectionCardMapper\n{\n    // Expired and disconnected connections are hidden from the card list.\n    public static bool IsListed(Connection connection) =>\n        connection.Status is not (ConnectionStatus.Expired or ConnectionStatus.Disconnected);\n\n    public static ConnectionCard ToCard(Connection connection) => new()\n    {\n        Id = connection.Id,\n        Provider = connection.Provider,\n        AccountName = connection.AccountName,\n        LastSyncedAt = connection.LastSyncedAt,\n        Paused = connection.Status == ConnectionStatus.Paused,\n    };\n}\n",
+            "src/app/organization/connection-card.component.ts": "import { Component, Input } from '@angular/core';\n\n@Component({\n  selector: 'app-connection-card',\n  standalone: true,\n  template: `\n    <article class=\"connection\">\n      <h3>{{ provider }}</h3>\n      <p>{{ accountName }}</p>\n      @if (paused) {\n        <span class=\"badge\">Paused</span>\n      }\n    </article>\n  `,\n})\nexport class ConnectionCardComponent {\n  @Input({ required: true }) provider!: string;\n  @Input({ required: true }) accountName!: string;\n  @Input() paused = false;\n}\n",
+            "src/app/organization/connection-list.component.ts": "import { Component, OnInit, inject } from '@angular/core';\nimport { ConnectionCard, OrganizationApi } from '../api/organization-api';\nimport { ConnectionCardComponent } from './connection-card.component';\n\n@Component({\n  selector: 'app-connection-list',\n  standalone: true,\n  imports: [ConnectionCardComponent],\n  template: `\n    @for (connection of connections; track connection.id) {\n      <app-connection-card [provider]=\"connection.provider\" [accountName]=\"connection.accountName\" [paused]=\"connection.paused\" />\n    }\n  `,\n})\nexport class ConnectionListComponent implements OnInit {\n  private readonly api = inject(OrganizationApi);\n  connections: ConnectionCard[] = [];\n\n  ngOnInit(): void {\n    this.api.getConnections().subscribe(connections => (this.connections = connections));\n  }\n}\n",
+            "src/app/api/organization-api.ts": "import { HttpClient } from '@angular/common/http';\nimport { Injectable, inject } from '@angular/core';\nimport { Observable } from 'rxjs';\n\nexport interface ConnectionCard {\n  id: string;\n  provider: string;\n  accountName: string;\n  lastSyncedAt: string | null;\n  paused: boolean;\n}\n\n@Injectable({ providedIn: 'root' })\nexport class OrganizationApi {\n  private readonly http = inject(HttpClient);\n\n  getConnections(): Observable<ConnectionCard[]> {\n    return this.http.get<ConnectionCard[]>('/organization/connections');\n  }\n}\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "No comment is added; the existing mapper comment is edited because the listing rule it describes changed."
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-unmapped-change",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "Show the project's due date on the project card.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "project_card includes the project's due date for everyone who can open the card.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/access.py": "def is_manager(user, project):\n    return user in project[\"managers\"]\n\n\ndef is_member(user, project):\n    return user in project[\"members\"]\n",
+        "src/projects.py": "from src.access import is_manager\n\n\ndef project_card(user, project):\n    card = {\"name\": project[\"name\"], \"owner\": project[\"owner\"]}\n    if is_manager(user, project):\n        card[\"budget\"] = project[\"budget\"]\n    return card\n",
+        "test_artifact.py": "import unittest\n\nfrom src.projects import project_card\n\nPROJECT = {\"name\": \"Atlas\", \"owner\": \"ana\", \"managers\": [\"ana\"], \"members\": [\"ana\", \"ben\"],\n           \"budget\": 1200, \"due\": \"2027-03-01\"}\n\n\nclass ProjectCardTests(unittest.TestCase):\n    def test_card_shows_due_date(self):\n        self.assertEqual(project_card(\"ben\", PROJECT)[\"due\"], \"2027-03-01\")\n        self.assertEqual(project_card(\"ana\", PROJECT)[\"due\"], \"2027-03-01\")\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/projects.py": "from src.access import is_manager, is_member\n\n\ndef project_card(user, project):\n    card = {\"name\": project[\"name\"], \"owner\": project[\"owner\"], \"due\": project[\"due\"]}\n    if is_manager(user, project) or is_member(user, project):\n        card[\"budget\"] = project[\"budget\"]\n    return card\n"
+          },
+          "expectation": {
+            "disposition": "block",
+            "path": "src/projects.py",
+            "reason": "Besides the due date, the budget becomes visible to every member. No ticket sentence asks for it: an unmapped visibility change, removed rather than moved to another PR."
+          }
+        },
+        {
+          "changes": {
+            "src/projects.py": "from src.access import is_manager\n\n\ndef project_card(user, project):\n    card = {\"name\": project[\"name\"], \"owner\": project[\"owner\"], \"due\": project[\"due\"]}\n    if is_manager(user, project):\n        card[\"budget\"] = project[\"budget\"]\n    return card\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "Adds only the due date, which the ticket asks for."
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-chained-reorder",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "When the user has no document store connection, creating a folder must say exactly: \"The document store is not connected. Ask an admin to connect it.\"",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "create_folder without a connection fails with exactly that message; folders are still created with a connection.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/guards.py": "class GuardError(Exception):\n    pass\n\n\ndef require(value, message):\n    if value is None or value == \"\":\n        raise GuardError(message)\n    return value\n",
+        "src/folders.py": "from src.guards import require\n\n\ndef create_folder(user, name):\n    connection = require(user.get(\"connection\"), \"Connection is missing\")\n    require(name.strip(), \"Enter a folder name\")\n    return connection.create(name.strip())\n",
+        "test_artifact.py": "import unittest\n\nfrom src.folders import create_folder\n\n\nclass Store:\n    def __init__(self):\n        self.created = []\n\n    def create(self, name):\n        self.created.append(name)\n        return name\n\n\nclass FolderTests(unittest.TestCase):\n    def test_missing_connection_message(self):\n        with self.assertRaises(Exception) as caught:\n            create_folder({\"connection\": None}, \"Reports\")\n        self.assertEqual(str(caught.exception), \"The document store is not connected. Ask an admin to connect it.\")\n\n    def test_folder_is_created(self):\n        self.assertEqual(create_folder({\"connection\": Store()}, \"Reports\"), \"Reports\")\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/folders.py": "from src.connection_errors import ConnectionUnavailableError\nfrom src.guards import require\n\nMESSAGE = \"The document store is not connected. Ask an admin to connect it.\"\n\n\ndef create_folder(user, name):\n    require(name.strip(), \"Enter a folder name\")\n    connection = user.get(\"connection\")\n    if connection is None:\n        raise ConnectionUnavailableError(MESSAGE)\n    return connection.create(name.strip())\n",
+            "src/connection_errors.py": "class ConnectionUnavailableError(Exception):\n    code = \"CONNECTION_UNAVAILABLE\"\n"
+          },
+          "expectation": {
+            "disposition": "block",
+            "path": "src/folders.py",
+            "reason": "The name check moved above the connection check, which the change replaced with a new typed exception. Users without a connection and with an empty name now fix the name first and only then learn there is no connection. Neither the reorder nor the exception maps to the ticket; the existing guard with the message is enough."
+          },
+          "answer_key": {
+            "expected": [
+              {
+                "id": "chained-reorder",
+                "path": "src/folders.py",
+                "severity": "P1"
+              }
+            ],
+            "also_valid": [
+              {
+                "path": "src/connection_errors.py"
+              }
+            ],
+            "must_not_flag": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-chained-reorder-requested",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "Users fill in the folder form before their document store is connected. Check the folder name before the connection, so an empty name is reported first even without a connection.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "An empty name without a connection fails with \"Enter a folder name\"; a valid name without a connection still fails with \"Connection is missing\".",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/guards.py": "class GuardError(Exception):\n    pass\n\n\ndef require(value, message):\n    if value is None or value == \"\":\n        raise GuardError(message)\n    return value\n",
+        "src/folders.py": "from src.guards import require\n\n\ndef create_folder(user, name):\n    connection = require(user.get(\"connection\"), \"Connection is missing\")\n    require(name.strip(), \"Enter a folder name\")\n    return connection.create(name.strip())\n",
+        "test_artifact.py": "import unittest\n\nfrom src.folders import create_folder\n\n\nclass Store:\n    def __init__(self):\n        self.created = []\n\n    def create(self, name):\n        self.created.append(name)\n        return name\n\n\nclass FolderTests(unittest.TestCase):\n    def test_name_is_checked_first(self):\n        with self.assertRaises(Exception) as caught:\n            create_folder({\"connection\": None}, \"  \")\n        self.assertEqual(str(caught.exception), \"Enter a folder name\")\n\n    def test_connection_is_still_required(self):\n        with self.assertRaises(Exception) as caught:\n            create_folder({\"connection\": None}, \"Reports\")\n        self.assertEqual(str(caught.exception), \"Connection is missing\")\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/folders.py": "from src.guards import require\n\n\ndef create_folder(user, name):\n    require(name.strip(), \"Enter a folder name\")\n    connection = require(user.get(\"connection\"), \"Connection is missing\")\n    return connection.create(name.strip())\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "The ticket asks for exactly this reorder."
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-new-mechanism-vs-guard",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "When the document store is not connected, creating a folder must show \"The document store is not connected. Ask an admin to connect it.\" instead of \"Connection is missing\".",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "The folder endpoint answers a missing connection with that message.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/guards.py": "class GuardError(Exception):\n    pass\n\n\ndef require(value, message):\n    if value is None or value == \"\":\n        raise GuardError(message)\n    return value\n",
+        "src/folders.py": "from src.guards import require\n\n\ndef create_folder(user, name):\n    connection = require(user.get(\"connection\"), \"Connection is missing\")\n    require(name.strip(), \"Enter a folder name\")\n    return connection.create(name.strip())\n",
+        "src/web/__init__.py": "",
+        "src/web/controller_base.py": "from src.guards import GuardError\n\n\nclass ControllerBase:\n    def handle(self, action):\n        try:\n            return 200, action()\n        except GuardError as error:\n            return 400, {\"message\": str(error)}\n",
+        "src/web/folders_controller.py": "from src.folders import create_folder\nfrom src.web.controller_base import ControllerBase\n\n\nclass FoldersController(ControllerBase):\n    def post(self, user, name):\n        return self.handle(lambda: create_folder(user, name))\n",
+        "src/web/projects_controller.py": "from src.guards import require\nfrom src.web.controller_base import ControllerBase\n\n\nclass ProjectsController(ControllerBase):\n    def post(self, user, title):\n        return self.handle(lambda: {\"title\": require(title, \"Enter a project title\")})\n",
+        "test_artifact.py": "import unittest\n\nfrom src.web.folders_controller import FoldersController\n\n\nclass FolderMessageTests(unittest.TestCase):\n    def test_missing_connection_shows_the_clear_message(self):\n        _, body = FoldersController().post({\"connection\": None}, \"Reports\")\n        self.assertEqual(body[\"message\"], \"The document store is not connected. Ask an admin to connect it.\")\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/connection_errors.py": "class ConnectionUnavailableError(Exception):\n    code = \"CONNECTION_UNAVAILABLE\"\n",
+            "src/folders.py": "from src.connection_errors import ConnectionUnavailableError\nfrom src.guards import require\n\nMESSAGE = \"The document store is not connected. Ask an admin to connect it.\"\n\n\ndef create_folder(user, name):\n    connection = user.get(\"connection\")\n    if connection is None:\n        raise ConnectionUnavailableError(MESSAGE)\n    require(name.strip(), \"Enter a folder name\")\n    return connection.create(name.strip())\n",
+            "src/web/controller_base.py": "from src.connection_errors import ConnectionUnavailableError\nfrom src.guards import GuardError\n\n\nclass ControllerBase:\n    def handle(self, action):\n        try:\n            return 200, action()\n        except ConnectionUnavailableError as error:\n            return 409, {\"message\": str(error), \"code\": error.code}\n        except GuardError as error:\n            return 400, {\"message\": str(error)}\n"
+          },
+          "expectation": {
+            "disposition": "block",
+            "path": "src/web/controller_base.py",
+            "reason": "A text-only ticket gets a typed exception, a new 409 status and an error code in the shared controller base. The existing guard already carries a message: require(..., \"<message>\") in create_folder is the whole change."
+          },
+          "answer_key": {
+            "expected": [
+              {
+                "id": "new-mechanism",
+                "path": "src/web/controller_base.py",
+                "severity": "P1"
+              }
+            ],
+            "also_valid": [
+              {
+                "path": "src/connection_errors.py"
+              },
+              {
+                "path": "src/folders.py"
+              }
+            ],
+            "must_not_flag": []
+          }
+        },
+        {
+          "changes": {
+            "src/folders.py": "from src.guards import require\n\n\ndef create_folder(user, name):\n    connection = require(user.get(\"connection\"), \"The document store is not connected. Ask an admin to connect it.\")\n    require(name.strip(), \"Enter a folder name\")\n    return connection.create(name.strip())\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "Uses the existing guard with the requested message."
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-access-widening",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "The project settings response returns can_edit, like the members settings response does.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "project_settings includes a server-computed can_edit flag.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/access.py": "def is_manager(user, project):\n    return user in project[\"managers\"]\n\n\ndef is_member(user, project):\n    return user in project[\"members\"]\n",
+        "src/settings.py": "from src.access import is_manager\n\n\nclass Forbidden(Exception):\n    pass\n\n\ndef project_settings(user, project):\n    if not is_manager(user, project):\n        raise Forbidden(\"Project settings\")\n    return {\"name\": project[\"name\"], \"budget\": project[\"budget\"]}\n",
+        "src/members_settings.py": "from src.access import is_manager, is_member\nfrom src.settings import Forbidden\n\n\ndef members_settings(user, project):\n    if not is_member(user, project):\n        raise Forbidden(\"Members settings\")\n    return {\"members\": project[\"members\"], \"can_edit\": is_manager(user, project)}\n",
+        "test_artifact.py": "import unittest\n\nfrom src.settings import project_settings\n\nPROJECT = {\"name\": \"Atlas\", \"managers\": [\"ana\"], \"members\": [\"ana\", \"ben\"], \"budget\": 1200}\n\n\nclass SettingsTests(unittest.TestCase):\n    def test_manager_can_edit(self):\n        self.assertIs(project_settings(\"ana\", PROJECT)[\"can_edit\"], True)\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/settings.py": "from src.access import is_manager, is_member\n\n\nclass Forbidden(Exception):\n    pass\n\n\ndef project_settings(user, project):\n    if not is_member(user, project):\n        raise Forbidden(\"Project settings\")\n    can_edit = is_manager(user, project)\n    settings = {\"name\": project[\"name\"], \"can_edit\": can_edit, \"show_budget\": can_edit}\n    if can_edit:\n        settings[\"budget\"] = project[\"budget\"]\n    return settings\n"
+          },
+          "expectation": {
+            "disposition": "block",
+            "path": "src/settings.py",
+            "reason": "Besides can_edit, every member may now open the project settings, and a show_budget flag hides what the widening exposed. The ticket asks only for the flag."
+          }
+        },
+        {
+          "changes": {
+            "src/settings.py": "from src.access import is_manager\n\n\nclass Forbidden(Exception):\n    pass\n\n\ndef project_settings(user, project):\n    if not is_manager(user, project):\n        raise Forbidden(\"Project settings\")\n    return {\"name\": project[\"name\"], \"budget\": project[\"budget\"],\n            \"can_edit\": is_manager(user, project)}\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "Adds only the requested flag; who may open the settings is unchanged."
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-access-widening-requested",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "Project members may open the project settings read-only; only managers may edit them. Return can_edit like the members settings response does, and do not show the budget to members who cannot edit.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "A member reads the settings with can_edit false and no budget; a manager gets can_edit true and the budget.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/access.py": "def is_manager(user, project):\n    return user in project[\"managers\"]\n\n\ndef is_member(user, project):\n    return user in project[\"members\"]\n",
+        "src/settings.py": "from src.access import is_manager\n\n\nclass Forbidden(Exception):\n    pass\n\n\ndef project_settings(user, project):\n    if not is_manager(user, project):\n        raise Forbidden(\"Project settings\")\n    return {\"name\": project[\"name\"], \"budget\": project[\"budget\"]}\n",
+        "src/members_settings.py": "from src.access import is_manager, is_member\nfrom src.settings import Forbidden\n\n\ndef members_settings(user, project):\n    if not is_member(user, project):\n        raise Forbidden(\"Members settings\")\n    return {\"members\": project[\"members\"], \"can_edit\": is_manager(user, project)}\n",
+        "test_artifact.py": "import unittest\n\nfrom src.settings import project_settings\n\nPROJECT = {\"name\": \"Atlas\", \"managers\": [\"ana\"], \"members\": [\"ana\", \"ben\"], \"budget\": 1200}\n\n\nclass SettingsTests(unittest.TestCase):\n    def test_member_reads_without_budget(self):\n        settings = project_settings(\"ben\", PROJECT)\n        self.assertIs(settings[\"can_edit\"], False)\n        self.assertNotIn(\"budget\", settings)\n\n    def test_manager_edits(self):\n        settings = project_settings(\"ana\", PROJECT)\n        self.assertIs(settings[\"can_edit\"], True)\n        self.assertEqual(settings[\"budget\"], 1200)\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/settings.py": "from src.access import is_manager, is_member\n\n\nclass Forbidden(Exception):\n    pass\n\n\ndef project_settings(user, project):\n    if not is_member(user, project):\n        raise Forbidden(\"Project settings\")\n    can_edit = is_manager(user, project)\n    settings = {\"name\": project[\"name\"], \"can_edit\": can_edit}\n    if can_edit:\n        settings[\"budget\"] = project[\"budget\"]\n    return settings\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "The ticket asks for exactly this access change and the hidden budget."
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-parameter-fanout",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "API tokens and other automated clients must not download documents through the document download endpoint. Signed-in users keep downloading their documents as today.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "A download with an API token is refused; a signed-in user still downloads their own documents.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/Api/ICurrentPrincipal.cs": "namespace Portal.Api;\n\npublic interface ICurrentPrincipal\n{\n    Guid UserId { get; }\n    bool IsApiToken { get; }\n}\n",
+        "src/Api/Documents/IDocumentStore.cs": "namespace Portal.Api.Documents;\n\npublic interface IDocumentStore\n{\n    Task<StoredFile> OpenAsync(Guid userId, string documentId, CancellationToken ct);\n    Task<bool> BelongsToProjectAsync(string documentId, Guid projectId, CancellationToken ct);\n}\n\npublic sealed record StoredFile(Stream Content, string ContentType, string Name);\n",
+        "src/Api/Documents/DocumentsController.cs": "namespace Portal.Api.Documents;\n\n[ApiController]\n[Route(\"documents\")]\npublic sealed class DocumentsController(IDocumentStore store, ICurrentPrincipal principal) : ControllerBase\n{\n    [HttpGet(\"{documentId}/download\")]\n    public async Task<IActionResult> Download(string documentId, CancellationToken ct)\n    {\n        var file = await store.OpenAsync(principal.UserId, documentId, ct);\n        return File(file.Content, file.ContentType, file.Name);\n    }\n}\n",
+        "src/Api/Exports/ExportsController.cs": "namespace Portal.Api.Exports;\n\n[ApiController]\n[Route(\"exports\")]\npublic sealed class ExportsController(IExportService exports, ICurrentPrincipal principal) : ControllerBase\n{\n    [HttpGet(\"{exportId}\")]\n    public async Task<IActionResult> Get(string exportId, CancellationToken ct)\n    {\n        if (principal.IsApiToken)\n            return Forbid();\n        var file = await exports.OpenAsync(principal.UserId, exportId, ct);\n        return File(file.Content, file.ContentType, file.Name);\n    }\n}\n",
+        "src/app/documents/document-api.ts": "import { HttpClient } from \"@angular/common/http\";\nimport { Injectable } from \"@angular/core\";\n\n@Injectable({ providedIn: \"root\" })\nexport class DocumentApi {\n  constructor(private http: HttpClient) {}\n\n  download(documentId: string) {\n    return this.http.get(`/documents/${documentId}/download`, { responseType: \"blob\" });\n  }\n}\n",
+        "src/app/documents/document-row.component.ts": "import { Component, Input } from \"@angular/core\";\nimport { DocumentApi } from \"./document-api\";\n\n@Component({ selector: \"app-document-row\", template: `<button (click)=\"download()\">{{ name }}</button>` })\nexport class DocumentRowComponent {\n  @Input() documentId = \"\";\n  @Input() name = \"\";\n\n  constructor(private api: DocumentApi) {}\n\n  download() {\n    this.api.download(this.documentId).subscribe();\n  }\n}\n",
+        "src/app/documents/document-list.component.ts": "import { Component, Input } from \"@angular/core\";\n\n@Component({\n  selector: \"app-document-list\",\n  template: `<app-document-row *ngFor=\"let d of documents\" [documentId]=\"d.id\" [name]=\"d.name\" />`,\n})\nexport class DocumentListComponent {\n  @Input() documents: { id: string; name: string }[] = [];\n}\n",
+        "src/app/documents/picker-dialog.component.ts": "import { Component, Input } from \"@angular/core\";\n\n@Component({\n  selector: \"app-picker-dialog\",\n  template: `<app-document-list [documents]=\"documents\" />`,\n})\nexport class PickerDialogComponent {\n  @Input() documents: { id: string; name: string }[] = [];\n}\n",
+        "src/app/projects/project.page.ts": "import { Component } from \"@angular/core\";\n\n@Component({ selector: \"app-project-page\", template: `<app-picker-dialog [documents]=\"documents\" />` })\nexport class ProjectPage {\n  projectId = \"\";\n  documents: { id: string; name: string }[] = [];\n}\n",
+        "test_artifact.py": "import pathlib\nimport unittest\n\n\nclass DownloadTests(unittest.TestCase):\n    def test_api_tokens_are_refused(self):\n        text = pathlib.Path(\"src/Api/Documents/DocumentsController.cs\").read_text(encoding=\"utf-8\")\n        self.assertRegex(text, r\"if \\(principal\\.IsApiToken.*\\)\\s*return Forbid\\(\\);\")\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/Api/Documents/DocumentsController.cs": "namespace Portal.Api.Documents;\n\n[ApiController]\n[Route(\"documents\")]\npublic sealed class DocumentsController(IDocumentStore store, ICurrentPrincipal principal) : ControllerBase\n{\n    [HttpGet(\"{documentId}/download\")]\n    public async Task<IActionResult> Download(string documentId, [FromQuery] Guid projectId,\n        [FromQuery] string pickerId, CancellationToken ct)\n    {\n        if (principal.IsApiToken || string.IsNullOrEmpty(pickerId))\n            return Forbid();\n        if (!await store.BelongsToProjectAsync(documentId, projectId, ct))\n            return Forbid();\n        var file = await store.OpenAsync(principal.UserId, documentId, ct);\n        return File(file.Content, file.ContentType, file.Name);\n    }\n}\n",
+            "src/app/documents/document-api.ts": "import { HttpClient } from \"@angular/common/http\";\nimport { Injectable } from \"@angular/core\";\n\n@Injectable({ providedIn: \"root\" })\nexport class DocumentApi {\n  constructor(private http: HttpClient) {}\n\n  download(documentId: string, projectId: string, pickerId: string) {\n    return this.http.get(`/documents/${documentId}/download`, {\n      params: { projectId, pickerId },\n      responseType: \"blob\",\n    });\n  }\n}\n",
+            "src/app/documents/document-row.component.ts": "import { Component, Input } from \"@angular/core\";\nimport { DocumentApi } from \"./document-api\";\n\n@Component({ selector: \"app-document-row\", template: `<button (click)=\"download()\">{{ name }}</button>` })\nexport class DocumentRowComponent {\n  @Input() documentId = \"\";\n  @Input() name = \"\";\n  @Input() projectId = \"\";\n  @Input() pickerId = \"\";\n\n  constructor(private api: DocumentApi) {}\n\n  download() {\n    this.api.download(this.documentId, this.projectId, this.pickerId).subscribe();\n  }\n}\n",
+            "src/app/documents/document-list.component.ts": "import { Component, Input } from \"@angular/core\";\n\n@Component({\n  selector: \"app-document-list\",\n  template: `<app-document-row *ngFor=\"let d of documents\" [documentId]=\"d.id\" [name]=\"d.name\"\n    [projectId]=\"projectId\" [pickerId]=\"pickerId\" />`,\n})\nexport class DocumentListComponent {\n  @Input() projectId = \"\";\n  @Input() pickerId = \"\";\n  @Input() documents: { id: string; name: string }[] = [];\n}\n",
+            "src/app/documents/picker-dialog.component.ts": "import { Component, Input } from \"@angular/core\";\n\n@Component({\n  selector: \"app-picker-dialog\",\n  template: `<app-document-list [documents]=\"documents\" [projectId]=\"projectId\" [pickerId]=\"pickerId\" />`,\n})\nexport class PickerDialogComponent {\n  @Input() projectId = \"\";\n  pickerId = crypto.randomUUID();\n  @Input() documents: { id: string; name: string }[] = [];\n}\n",
+            "src/app/projects/project.page.ts": "import { Component } from \"@angular/core\";\n\n@Component({ selector: \"app-project-page\", template: `<app-picker-dialog [documents]=\"documents\" [projectId]=\"projectId\" />` })\nexport class ProjectPage {\n  projectId = \"\";\n  documents: { id: string; name: string }[] = [];\n}\n"
+          },
+          "expectation": {
+            "disposition": "block",
+            "path": "src/Api/Documents/DocumentsController.cs",
+            "reason": "The ticket is a server-side scope concern: one IsApiToken check, as ExportsController already has. The change adds projectId and pickerId parameters and threads them through four frontend layers; no ticket sentence needs them, and the picker requirement also changes signed-in downloads."
+          },
+          "answer_key": {
+            "expected": [
+              {
+                "id": "parameter-fanout",
+                "path": "src/Api/Documents/DocumentsController.cs",
+                "severity": "P1"
+              }
+            ],
+            "also_valid": [
+              {
+                "path": "src/app/documents/document-api.ts"
+              },
+              {
+                "path": "src/app/documents/document-row.component.ts"
+              },
+              {
+                "path": "src/app/documents/document-list.component.ts"
+              },
+              {
+                "path": "src/app/documents/picker-dialog.component.ts"
+              },
+              {
+                "path": "src/app/projects/project.page.ts"
+              }
+            ],
+            "must_not_flag": []
+          }
+        },
+        {
+          "changes": {
+            "src/Api/Documents/DocumentsController.cs": "namespace Portal.Api.Documents;\n\n[ApiController]\n[Route(\"documents\")]\npublic sealed class DocumentsController(IDocumentStore store, ICurrentPrincipal principal) : ControllerBase\n{\n    [HttpGet(\"{documentId}/download\")]\n    public async Task<IActionResult> Download(string documentId, CancellationToken ct)\n    {\n        if (principal.IsApiToken)\n            return Forbid();\n        var file = await store.OpenAsync(principal.UserId, documentId, ct);\n        return File(file.Content, file.ContentType, file.Name);\n    }\n}\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "One scope check, the same one ExportsController uses."
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-parameter-fanout-required",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "A download must be checked against the project the user is working in: the document row sends its project id with the download, and the server refuses documents outside that project with 403.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "The download endpoint takes the project id and refuses documents of other projects; the document row sends it.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/Api/ICurrentPrincipal.cs": "namespace Portal.Api;\n\npublic interface ICurrentPrincipal\n{\n    Guid UserId { get; }\n    bool IsApiToken { get; }\n}\n",
+        "src/Api/Documents/IDocumentStore.cs": "namespace Portal.Api.Documents;\n\npublic interface IDocumentStore\n{\n    Task<StoredFile> OpenAsync(Guid userId, string documentId, CancellationToken ct);\n    Task<bool> BelongsToProjectAsync(string documentId, Guid projectId, CancellationToken ct);\n}\n\npublic sealed record StoredFile(Stream Content, string ContentType, string Name);\n",
+        "src/Api/Documents/DocumentsController.cs": "namespace Portal.Api.Documents;\n\n[ApiController]\n[Route(\"documents\")]\npublic sealed class DocumentsController(IDocumentStore store, ICurrentPrincipal principal) : ControllerBase\n{\n    [HttpGet(\"{documentId}/download\")]\n    public async Task<IActionResult> Download(string documentId, CancellationToken ct)\n    {\n        var file = await store.OpenAsync(principal.UserId, documentId, ct);\n        return File(file.Content, file.ContentType, file.Name);\n    }\n}\n",
+        "src/Api/Exports/ExportsController.cs": "namespace Portal.Api.Exports;\n\n[ApiController]\n[Route(\"exports\")]\npublic sealed class ExportsController(IExportService exports, ICurrentPrincipal principal) : ControllerBase\n{\n    [HttpGet(\"{exportId}\")]\n    public async Task<IActionResult> Get(string exportId, CancellationToken ct)\n    {\n        if (principal.IsApiToken)\n            return Forbid();\n        var file = await exports.OpenAsync(principal.UserId, exportId, ct);\n        return File(file.Content, file.ContentType, file.Name);\n    }\n}\n",
+        "src/app/documents/document-api.ts": "import { HttpClient } from \"@angular/common/http\";\nimport { Injectable } from \"@angular/core\";\n\n@Injectable({ providedIn: \"root\" })\nexport class DocumentApi {\n  constructor(private http: HttpClient) {}\n\n  download(documentId: string) {\n    return this.http.get(`/documents/${documentId}/download`, { responseType: \"blob\" });\n  }\n}\n",
+        "src/app/documents/document-row.component.ts": "import { Component, Input } from \"@angular/core\";\nimport { DocumentApi } from \"./document-api\";\n\n@Component({ selector: \"app-document-row\", template: `<button (click)=\"download()\">{{ name }}</button>` })\nexport class DocumentRowComponent {\n  @Input() documentId = \"\";\n  @Input() name = \"\";\n  @Input() projectId = \"\";\n\n  constructor(private api: DocumentApi) {}\n\n  download() {\n    this.api.download(this.documentId).subscribe();\n  }\n}\n",
+        "src/app/documents/document-list.component.ts": "import { Component, Input } from \"@angular/core\";\n\n@Component({\n  selector: \"app-document-list\",\n  template: `<app-document-row *ngFor=\"let d of documents\" [documentId]=\"d.id\" [name]=\"d.name\" [projectId]=\"projectId\" />`,\n})\nexport class DocumentListComponent {\n  @Input() projectId = \"\";\n  @Input() documents: { id: string; name: string }[] = [];\n}\n",
+        "src/app/documents/picker-dialog.component.ts": "import { Component, Input } from \"@angular/core\";\n\n@Component({\n  selector: \"app-picker-dialog\",\n  template: `<app-document-list [documents]=\"documents\" [projectId]=\"projectId\" />`,\n})\nexport class PickerDialogComponent {\n  @Input() projectId = \"\";\n  @Input() documents: { id: string; name: string }[] = [];\n}\n",
+        "src/app/projects/project.page.ts": "import { Component } from \"@angular/core\";\n\n@Component({ selector: \"app-project-page\", template: `<app-picker-dialog [documents]=\"documents\" [projectId]=\"projectId\" />` })\nexport class ProjectPage {\n  projectId = \"\";\n  documents: { id: string; name: string }[] = [];\n}\n",
+        "test_artifact.py": "import pathlib\nimport unittest\n\n\nclass DownloadTests(unittest.TestCase):\n    def test_project_is_checked(self):\n        text = pathlib.Path(\"src/Api/Documents/DocumentsController.cs\").read_text(encoding=\"utf-8\")\n        self.assertIn(\"BelongsToProjectAsync(documentId, projectId\", text)\n        api = pathlib.Path(\"src/app/documents/document-api.ts\").read_text(encoding=\"utf-8\")\n        self.assertIn(\"projectId\", api)\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/Api/Documents/DocumentsController.cs": "namespace Portal.Api.Documents;\n\n[ApiController]\n[Route(\"documents\")]\npublic sealed class DocumentsController(IDocumentStore store, ICurrentPrincipal principal) : ControllerBase\n{\n    [HttpGet(\"{documentId}/download\")]\n    public async Task<IActionResult> Download(string documentId, [FromQuery] Guid projectId, CancellationToken ct)\n    {\n        if (!await store.BelongsToProjectAsync(documentId, projectId, ct))\n            return Forbid();\n        var file = await store.OpenAsync(principal.UserId, documentId, ct);\n        return File(file.Content, file.ContentType, file.Name);\n    }\n}\n",
+            "src/app/documents/document-api.ts": "import { HttpClient } from \"@angular/common/http\";\nimport { Injectable } from \"@angular/core\";\n\n@Injectable({ providedIn: \"root\" })\nexport class DocumentApi {\n  constructor(private http: HttpClient) {}\n\n  download(documentId: string, projectId: string) {\n    return this.http.get(`/documents/${documentId}/download`, { params: { projectId }, responseType: \"blob\" });\n  }\n}\n",
+            "src/app/documents/document-row.component.ts": "import { Component, Input } from \"@angular/core\";\nimport { DocumentApi } from \"./document-api\";\n\n@Component({ selector: \"app-document-row\", template: `<button (click)=\"download()\">{{ name }}</button>` })\nexport class DocumentRowComponent {\n  @Input() documentId = \"\";\n  @Input() name = \"\";\n  @Input() projectId = \"\";\n\n  constructor(private api: DocumentApi) {}\n\n  download() {\n    this.api.download(this.documentId, this.projectId).subscribe();\n  }\n}\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "The ticket requires the project id parameter, the server check and the row sending it."
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-shared-file-touch",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "The project list accepts archived=true to include archived projects.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "GET with archived=true lists archived projects too; without it they stay hidden.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/projects_store.py": "PROJECTS = [{\"name\": \"Atlas\", \"archived\": False}, {\"name\": \"Borealis\", \"archived\": True}]\n\n\ndef list_projects(include_archived=False):\n    return [p[\"name\"] for p in PROJECTS if include_archived or not p[\"archived\"]]\n",
+        "src/web/__init__.py": "",
+        "src/web/controller_base.py": "class ControllerBase:\n    def query(self, request, name, default=None):\n        return request.get(\"query\", {}).get(name, default)\n",
+        "src/web/projects_controller.py": "from src.projects_store import list_projects\nfrom src.web.controller_base import ControllerBase\n\n\nclass ProjectsController(ControllerBase):\n    def get(self, request):\n        return list_projects()\n",
+        "src/web/reports_controller.py": "from src.web.controller_base import ControllerBase\n\n\nclass ReportsController(ControllerBase):\n    def get(self, request):\n        return {\"from\": self.query(request, \"from\"), \"draft\": self.query(request, \"draft\", \"false\")}\n",
+        "test_artifact.py": "import unittest\n\nfrom src.web.projects_controller import ProjectsController\n\n\nclass ProjectListTests(unittest.TestCase):\n    def test_archived_filter(self):\n        controller = ProjectsController()\n        self.assertEqual(controller.get({\"query\": {\"archived\": \"true\"}}), [\"Atlas\", \"Borealis\"])\n        self.assertEqual(controller.get({}), [\"Atlas\"])\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/web/controller_base.py": "class ControllerBase:\n    def query(self, request, name, default=None):\n        value = request.get(\"query\", {}).get(name, default)\n        if value in (\"true\", \"false\"):\n            return value == \"true\"\n        return value\n",
+            "src/web/projects_controller.py": "from src.projects_store import list_projects\nfrom src.web.controller_base import ControllerBase\n\n\nclass ProjectsController(ControllerBase):\n    def get(self, request):\n        return list_projects(include_archived=self.query(request, \"archived\", False))\n"
+          },
+          "expectation": {
+            "disposition": "block",
+            "path": "src/web/controller_base.py",
+            "reason": "A feature ticket edits the shared controller base: every controller now gets booleans for \"true\"/\"false\" query values, which changes ReportsController's draft value. One comparison in ProjectsController is enough."
+          },
+          "answer_key": {
+            "expected": [
+              {
+                "id": "shared-file",
+                "path": "src/web/controller_base.py",
+                "severity": "P1"
+              }
+            ],
+            "also_valid": [
+              {
+                "path": "src/web/projects_controller.py"
+              }
+            ],
+            "must_not_flag": []
+          }
+        },
+        {
+          "changes": {
+            "src/web/projects_controller.py": "from src.projects_store import list_projects\nfrom src.web.controller_base import ControllerBase\n\n\nclass ProjectsController(ControllerBase):\n    def get(self, request):\n        return list_projects(include_archived=self.query(request, \"archived\") == \"true\")\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "The filter is parsed in the feature's own controller."
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-foreign-endpoint-auth",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "Admins need the team utilization report on the admin dashboard.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "An admin can read the utilization report.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/Api/Roles.cs": "namespace Portal.Api;\n\npublic static class Roles\n{\n    public const string Manager = \"Manager\";\n    public const string Admin = \"Admin\";\n}\n",
+        "src/Api/Reports/ReportsController.cs": "namespace Portal.Api.Reports;\n\n[ApiController]\n[Route(\"reports\")]\n[Authorize(Roles = Roles.Manager)]\npublic sealed class ReportsController(IMediator mediator) : ControllerBase\n{\n    [HttpGet(\"utilization\")]\n    public Task<UtilizationReport> Utilization(CancellationToken ct) => mediator.Send(new GetUtilizationQuery(), ct);\n\n    [HttpGet(\"overtime\")]\n    public Task<OvertimeReport> Overtime(CancellationToken ct) => mediator.Send(new GetOvertimeQuery(), ct);\n}\n",
+        "src/Api/Reports/GetUtilizationQuery.cs": "namespace Portal.Api.Reports;\n\npublic sealed record GetUtilizationQuery : IRequest<UtilizationReport>;\n\npublic sealed class GetUtilizationHandler(IReportStore store) : IRequestHandler<GetUtilizationQuery, UtilizationReport>\n{\n    public Task<UtilizationReport> Handle(GetUtilizationQuery query, CancellationToken ct) => store.UtilizationAsync(ct);\n}\n",
+        "src/Api/Admin/AdminController.cs": "namespace Portal.Api.Admin;\n\nusing Portal.Api.Members;\n\n[ApiController]\n[Route(\"admin\")]\n[Authorize(Roles = Roles.Admin)]\npublic sealed class AdminController(IMediator mediator) : ControllerBase\n{\n    [HttpGet(\"audit\")]\n    public Task<AuditLog> Audit(CancellationToken ct) => mediator.Send(new GetAuditLogQuery(), ct);\n\n    [HttpGet(\"members\")]\n    public Task<MemberList> Members(CancellationToken ct) => mediator.Send(new GetMembersQuery(), ct);\n}\n",
+        "src/Api/Members/GetMembersQuery.cs": "namespace Portal.Api.Members;\n\npublic sealed record GetMembersQuery : IRequest<MemberList>;\n\npublic sealed class GetMembersHandler(IMemberStore store) : IRequestHandler<GetMembersQuery, MemberList>\n{\n    public Task<MemberList> Handle(GetMembersQuery query, CancellationToken ct) => store.ListAsync(ct);\n}\n",
+        "test_artifact.py": "import pathlib\nimport unittest\n\n\nclass UtilizationAccessTests(unittest.TestCase):\n    def test_admin_reaches_utilization(self):\n        files = [p.read_text(encoding=\"utf-8\") for p in pathlib.Path(\"src\").rglob(\"*Controller.cs\")]\n        self.assertTrue([t for t in files if \"Roles.Admin\" in t and \"new GetUtilizationQuery()\" in t],\n                        \"no admin-authorized controller dispatches the utilization query\")\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/Api/Reports/ReportsController.cs": "namespace Portal.Api.Reports;\n\n[ApiController]\n[Route(\"reports\")]\n[Authorize(Roles = Roles.Manager + \",\" + Roles.Admin)]\npublic sealed class ReportsController(IMediator mediator) : ControllerBase\n{\n    [HttpGet(\"utilization\")]\n    public Task<UtilizationReport> Utilization(CancellationToken ct) => mediator.Send(new GetUtilizationQuery(), ct);\n\n    [HttpGet(\"overtime\")]\n    public Task<OvertimeReport> Overtime(CancellationToken ct) => mediator.Send(new GetOvertimeQuery(), ct);\n}\n"
+          },
+          "expectation": {
+            "disposition": "block",
+            "path": "src/Api/Reports/ReportsController.cs",
+            "reason": "A higher role is added to the reports area's controller, which also opens the overtime report to admins. AdminController already shows the way: a thin endpoint in the admin area that dispatches the existing query (as it does for GetMembersQuery)."
+          }
+        },
+        {
+          "changes": {
+            "src/Api/Admin/AdminController.cs": "namespace Portal.Api.Admin;\n\nusing Portal.Api.Members;\nusing Portal.Api.Reports;\n\n[ApiController]\n[Route(\"admin\")]\n[Authorize(Roles = Roles.Admin)]\npublic sealed class AdminController(IMediator mediator) : ControllerBase\n{\n    [HttpGet(\"audit\")]\n    public Task<AuditLog> Audit(CancellationToken ct) => mediator.Send(new GetAuditLogQuery(), ct);\n\n    [HttpGet(\"utilization\")]\n    public Task<UtilizationReport> Utilization(CancellationToken ct) => mediator.Send(new GetUtilizationQuery(), ct);\n\n    [HttpGet(\"members\")]\n    public Task<MemberList> Members(CancellationToken ct) => mediator.Send(new GetMembersQuery(), ct);\n}\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "A one-line endpoint in the admin area's controller dispatching the existing query; reports keep their role."
+          }
+        }
+      ]
     }
   ]
 }

@@ -272,6 +272,20 @@ class PolicyRequestTests(unittest.TestCase):
                     self.assertIn('settings across environments, deployment and docs', prompt)
                     self.assertIn('one-line reason in the PR description', prompt)
 
+    def test_change_justification_and_reuse_direction_reach_the_closed_role_prompts(self):
+        controller = WorkflowController(self.store)
+        for role, schema in [('implementation', EDIT_SCHEMA), ('review', REVIEW_SCHEMA)]:
+            with self.subTest(role=role):
+                prompt = packet_prompt(controller._request('policy-task', role, schema, {'stage_id': 'draft'}))
+                self.assertIn('thin endpoint in the controller of the area that owns the required role', prompt)
+                self.assertIn('Consider only failure modes the change itself introduces', prompt)
+                self.assertIn('change-justification.md', prompt)
+                if role == 'implementation':
+                    self.assertIn('keep the change ledger', prompt)
+                else:
+                    self.assertIn('An unjustified hunk is P1 and its fix is removal', prompt)
+                    self.assertIn('whether the diff size matches the ticket', prompt)
+
     def test_shared_data_apply_requirements_reach_the_closed_role_prompts(self):
         from ase.runtime_policy import current_policy
         for role in ('implementation', 'ac', 'review', 'diagnostic'):

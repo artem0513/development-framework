@@ -199,6 +199,11 @@ class UniversalCLITests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("2000", run.stdout)
 
+    def intent_file(self):
+        path = self.root.parent / "intent.json"
+        path.write_text(json.dumps({'problem': 'Fixture problem: a user sees the old behaviour through the tested entry point.', 'requirements': [{'id': 'R1', 'text': 'Fixture requirement.'}], 'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files']}), encoding="utf-8")
+        return str(path)
+
     def test_quick_lane_approval_answers_with_the_remaining_steps(self):
         (self.root / "src").mkdir()
         (self.root / "src" / "x.py").write_text("X = 1\n", encoding="utf-8")
@@ -206,7 +211,8 @@ class UniversalCLITests(unittest.TestCase):
         for argv in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "base"]):
             subprocess.run(git + argv, cwd=self.root, check=True, capture_output=True)
         quick = self.cli("task", "quick", "--id", "q", "--request", "X must be 2", "--resource", "src",
-                         "--test", "pytest", "--summary", "Set X to 2", "--user-message-ref", "chat:owner-1")
+                         "--test", "pytest", "--summary", "Set X to 2", "--user-message-ref", "chat:owner-1",
+                         "--intent", self.intent_file())
         approved = self.cli("task", "approve", "q", "--proposal-hash", quick["proposal_hash"], "--stage", "implement",
                             "--user-message-ref", "chat:owner-plan-ok")
         self.assertEqual(approved["state"], "READY")
@@ -215,7 +221,8 @@ class UniversalCLITests(unittest.TestCase):
     def test_quick_lane_approval_outside_git_names_the_baseline_error(self):
         (self.root / "src").mkdir()
         quick = self.cli("task", "quick", "--id", "q", "--request", "X must be 2", "--resource", "src",
-                         "--test", "pytest", "--summary", "Set X to 2", "--user-message-ref", "chat:owner-1")
+                         "--test", "pytest", "--summary", "Set X to 2", "--user-message-ref", "chat:owner-1",
+                         "--intent", self.intent_file())
         approved = self.cli("task", "approve", "q", "--proposal-hash", quick["proposal_hash"], "--stage", "implement",
                             "--user-message-ref", "chat:owner-plan-ok")
         self.assertEqual(approved["state"], "READY")

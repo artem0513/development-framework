@@ -1,0 +1,654 @@
+"""Change justification: hunk detection, ledger gate, ablation and the session comparators.
+
+The gate and ablation run for real on generic scenario fixtures. Blind justification and the
+skeptical-lead pass are model sessions; here their results are scripted, so these tests prove
+the comparison and blocking protocol, never review quality.
+"""
+import json
+import re
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from ase.review import ablation, justification, justification_sessions as sessions
+from ase.review.complexity import DEFAULT_PATTERNS as COMPLEXITY_PATTERNS, count
+from ase.review.hunks import CATEGORIES, DEFAULT_PATTERNS, diff_hunks, load_patterns, revert
+
+PATTERNS = {**DEFAULT_PATTERNS, **COMPLEXITY_PATTERNS}
+CASES = Path(__file__).with_name('fixtures') / 'change-justification-cases.json'
+INTENT = {'problem': 'A member sees a raw error when saving a draft through the editor.',
+          'requirements': [{'id': 'R1', 'text': 'Saving a draft shows a clear message.'}],
+          'unchanged': list(CATEGORIES)}
+APPROVAL = {'ref': 'chat:owner-reply', 'quote': 'Yes, members may open it.'}
+
+
+def hunks_of(before, after, path='src/feature.py', patterns=None):
+    return diff_hunks([(path, before, after)], patterns or DEFAULT_PATTERNS)
+
+
+def problems(hunk, entry=None, entries=None, intent=INTENT):
+    entries = dict(entries or {})
+    if entry is not None:
+        entries[hunk['id']] = {'hunk': hunk['id'], **entry}
+    return justification.entry_problems(None, intent, entries, hunk)
+
+
+IMPLEMENTS = {'reason': 'implements:R1', 'why': 'Shows the requested message.'}
+
+
+class LedgerGateTests(unittest.TestCase):
+    def assertBlocked(self, hunk, entry, needle):
+        found = problems(hunk, entry)
+        self.assertTrue(any(needle in item for item in found), found)
+
+    def test_hunk_without_ledger_entry_is_blocked(self):
+        hunk, = hunks_of('a = 1\n', 'a = 2\n')
+        self.assertEqual(problems(hunk), ['no ledger entry'])
+
+    def test_free_form_reason_and_motive_only_why_are_blocked(self):
+        hunk, = hunks_of('a = 1\n', 'a = 2\n')
+        self.assertBlocked(hunk, {'reason': 'cleanup', 'why': 'Tidier.'}, 'not "cleanup"')
+        self.assertBlocked(hunk, {'reason': 'implements:R1', 'why': 'consistency'}, 'one concrete sentence')
+        self.assertBlocked(hunk, {'reason': 'implements:R9', 'why': 'x y z.'}, 'unknown requirement R9')
+
+    def test_chain_that_does_not_end_in_a_requirement_is_blocked(self):
+        first, second = hunks_of('a = 1\n' + 'x\n' * 10 + 'b = 1\n', 'a = 2\n' + 'x\n' * 10 + 'b = 2\n')
+        entries = {second['id']: {'hunk': second['id'], 'reason': 'while here', 'why': 'Same pattern.'}}
+        found = problems(first, {'reason': 'required_by:' + second['id'], 'why': 'Needed by b.'}, entries)
+        self.assertTrue(any('not "while here"' in item for item in found), found)
+        found = problems(first, {'reason': 'required_by:src/feature.py#000000000000', 'why': 'Needed.'})
+        self.assertTrue(any('has no ledger entry' in item for item in found), found)
+
+    def test_chain_deeper_than_two_links_is_blocked_and_two_links_pass(self):
+        ids = ['src/f.py#' + str(n) * 12 for n in range(1, 4)]
+        entries = {ids[0]: {'hunk': ids[0], 'reason': 'required_by:' + ids[1], 'why': 'Needed.'},
+                   ids[1]: {'hunk': ids[1], 'reason': 'required_by:' + ids[2], 'why': 'Needed.'},
+                   ids[2]: {'hunk': ids[2], 'reason': 'implements:R1', 'why': 'Requested.'}}
+        hunk, = hunks_of('a = 1\n', 'a = 2\n')
+        self.assertEqual(problems(hunk, {'reason': 'required_by:' + ids[1], 'why': 'Needed.'}, entries), [])
+        found = problems(hunk, {'reason': 'required_by:' + ids[0], 'why': 'Needed.'}, entries)
+        self.assertTrue(any('deeper than 2' in item for item in found), found)
+
+    def category_case(self, before, after, category, path='src/feature.py'):
+        hunk = next(item for item in hunks_of(before, after, path) if category in item['categories'])
+        self.assertBlocked(hunk, IMPLEMENTS, 'touches unchanged ' + category)
+        self.assertEqual([item for item in problems(hunk, {**IMPLEMENTS, 'owner_approval': APPROVAL})
+                          if 'touches unchanged' in item], [])
+        return hunk
+
+    def test_moved_check_without_approval_is_blocked(self):
+        before = 'def save(user, name):\n    require_connection(user)\n    require_name(name)\n    return store(name)\n'
+        after = 'def save(user, name):\n    require_name(name)\n    require_connection(user)\n    return store(name)\n'
+        self.category_case(before, after, 'order')
+
+    def test_authorization_or_role_change_without_approval_is_blocked(self):
+        self.category_case('[Authorize(Roles = Roles.Manager)]\npublic class ReportsController {}\n',
+                           '[Authorize(Roles = Roles.Manager + "," + Roles.Admin)]\npublic class ReportsController {}\n',
+                           'access', 'src/Reports/ReportsController.cs')
+        self.category_case('def can_open(user, project):\n    return is_manager(user, project)\n',
+                           'def can_open(user, project):\n    return is_member(user, project)\n', 'access')
+
+    def test_visibility_condition_change_without_approval_is_blocked(self):
+        self.category_case('<p>{{ budget }}</p>\n', '<p *ngIf="showBudget">{{ budget }}</p>\n', 'visibility',
+                           'src/app/settings.component.html')
+
+    def test_new_parameter_or_signature_without_approval_is_blocked(self):
+        self.category_case('def download(principal, document_id):\n    return open_document(document_id)\n',
+                           'def download(principal, document_id, project_id):\n    return open_document(document_id)\n',
+                           'signatures')
+        self.category_case('public Task<IActionResult> Download(string documentId, CancellationToken ct)\n',
+                           'public Task<IActionResult> Download(string documentId, [FromQuery] Guid projectId, CancellationToken ct)\n',
+                           'signatures', 'src/Api/DocumentsController.cs')
+
+    def test_new_exception_type_without_approval_is_blocked(self):
+        self.category_case(None, 'class ConnectionUnavailableError(Exception):\n    pass\n', 'signatures',
+                           'src/connection_errors.py')
+
+    def test_edit_to_a_shared_file_without_approval_is_blocked(self):
+        self.category_case('class ControllerBase:\n    pass\n', 'class ControllerBase:\n    limit = 10\n', 'shared_files',
+                           'src/web/controller_base.py')
+
+    def test_changed_message_or_status_without_approval_is_blocked(self):
+        self.category_case('raise GuardError("Connection is missing")\n', 'raise GuardError("Ask an admin to connect it")\n',
+                           'messages')
+
+    def test_requirement_that_names_a_category_approves_it_for_its_own_hunks(self):
+        hunk, = hunks_of('raise GuardError("Connection is missing")\n', 'raise GuardError("Ask an admin to connect it")\n')
+        intent = {**INTENT, 'requirements': [{'id': 'R1', 'text': 'Show the clear text.', 'changes': ['messages']}]}
+        self.assertEqual(problems(hunk, IMPLEMENTS, intent=intent), [])
+
+    def test_owner_approval_needs_a_captured_prompt_or_the_owners_words(self):
+        hunk, = hunks_of('raise GuardError("Connection is missing")\n', 'raise GuardError("Ask an admin to connect it")\n')
+        found = problems(hunk, {**IMPLEMENTS, 'owner_approval': {'ref': 'chat:1'}})
+        self.assertTrue(any('owner_approval must be' in item for item in found), found)
+
+    def test_fully_mapped_diff_passes(self):
+        hunk, = hunks_of('total = price\n', 'total = price * quantity\n')
+        self.assertEqual(hunk['categories'], [])
+        self.assertEqual(problems(hunk, IMPLEMENTS), [])
+
+    def test_hunk_ids_are_stable_across_line_shifts(self):
+        hunk, = hunks_of('a\nb\nc\n', 'a\nB\nc\n')
+        shifted, = hunks_of('x\ny\na\nb\nc\n', 'x\ny\na\nB\nc\n')
+        self.assertEqual(hunk['id'], shifted['id'])
+
+    def test_revert_undoes_only_the_named_hunks(self):
+        before, after = 'a\nb\n' + 'x\n' * 10 + 'c\n', 'a\nB\n' + 'x\n' * 10 + 'C\n'
+        first, second = hunks_of(before, after)
+        self.assertEqual(revert('src/feature.py', before, after, {first['id']}), 'a\nb\n' + 'x\n' * 10 + 'C\n')
+        self.assertEqual(revert('src/feature.py', before, after, {first['id'], second['id']}), before)
+
+
+class ReviewFindingRegressionTests(unittest.TestCase):
+    def test_required_by_an_invented_hunk_justifies_nothing(self):
+        hunk, = hunks_of('a = 1\n', 'a = 2\n')
+        invented = 'src/feature.py#000000000000'
+        entries = {invented: {'hunk': invented, 'reason': 'implements:R1', 'why': 'Requested.'},
+                   hunk['id']: {'hunk': hunk['id'], 'reason': 'required_by:' + invented, 'why': 'Needed.'}}
+
+        class Store:
+            pass
+        with patch.object(justification, 'ledger', return_value={'version': 1, 'entries': list(entries.values())}):
+            current = justification.current_entries(Store(), 'task', [hunk])
+        self.assertEqual(set(current), {hunk['id']})
+        found = justification.entry_problems(None, INTENT, current, hunk)
+        self.assertTrue(any('not in the current diff' in item for item in found), found)
+
+    def test_the_same_edit_twice_in_a_file_gets_two_ids_and_reverts_alone(self):
+        before = 'def a():\n    pass\n' + 'x = 0\n' * 10 + 'def b():\n    pass\n'
+        after = 'def a():\n    check()\n' + 'x = 0\n' * 10 + 'def b():\n    check()\n'
+        first, second = hunks_of(before, after)
+        self.assertNotEqual(first['id'], second['id'])
+        self.assertTrue(second['id'].endswith('.2'))
+        self.assertEqual(revert('src/feature.py', before, after, {second['id']}).count('check()'), 1)
+
+    def test_binary_and_mode_only_changes_are_opaque_hunks_that_need_an_entry(self):
+        from ase.review.hunks import opaque_hunk
+        hunk = opaque_hunk('assets/logo.png', 'a' * 64, 'b' * 64, DEFAULT_PATTERNS)
+        self.assertTrue(hunk['opaque'])
+        self.assertEqual(problems(hunk), ['no ledger entry'])
+        # Lines were not compared, so the hunk fails closed until the owner approves it.
+        self.assertEqual(problems(hunk, IMPLEMENTS), ['a whole-file change not compared by line needs owner_approval'])
+        self.assertEqual(problems(hunk, {**IMPLEMENTS, 'owner_approval': APPROVAL}), [])
+
+    def test_blind_category_finding_needs_a_valid_approval_not_any_value(self):
+        hunk, = hunks_of('a = 1\n', 'a = 2\n')
+        payload = {'hunk_justifications': [{'hunk_id': hunk['id'], 'justification': 'R1', 'behaviour_changing': True,
+                                            'categories': ['access'], 'reason': 'Opens the page to everyone.'}]}
+        for approval, expected in (('x', 1), (APPROVAL, 0)):
+            entries = {hunk['id']: {'hunk': hunk['id'], **IMPLEMENTS, 'owner_approval': approval}}
+            with self.subTest(approval=approval), patch.object(sessions, '_payload', return_value=payload):
+                self.assertEqual(len(sessions.blind_gate({'intent': INTENT}, entries, [hunk], {})), expected)
+
+    def test_indentation_change_is_not_formatting_only(self):
+        hunk, = hunks_of('if a:\n    b()\nc()\n', 'if a:\n    b()\n    c()\n')
+        self.assertFalse(hunk['formatting_only'])
+        spacing, = hunks_of('x = f(a,b)\n', 'x = f(a, b)\n')
+        self.assertFalse(spacing['formatting_only'])
+        layout, = hunks_of('x = f(a,  b)\n', 'x = f(a, b)\n')
+        self.assertTrue(layout['formatting_only'])
+
+    def test_lead_answer_must_cite_the_questioned_hunks_own_requirement(self):
+        hunk, = hunks_of('a = 1\n', 'a = 2\n')
+        intent = {**INTENT, 'requirements': [{'id': 'R1', 'text': 'One.'}, {'id': 'R2', 'text': 'Two.'}]}
+        entries = {hunk['id']: {'hunk': hunk['id'], 'reason': 'implements:R2', 'why': 'Requested.'}}
+        questions = {'author_questions': [{'hunk_id': hunk['id'], 'question': 'Why?'}]}
+        from ase.state import hash_value
+
+        class Store:
+            db = None
+        for grounds, expected in (('R1', 1), ('R2', 0), ({'ref': 'chat:1', 'quote': 'Keep it.'}, 0)):
+            answers = {'receipt_sha256': hash_value({'r': 1}), 'answers': [{'question': 1, 'answer': 'a', 'grounds': grounds}]}
+            with self.subTest(grounds=grounds), patch.object(sessions, '_payload', return_value=questions), \
+                    patch.object(sessions, 'read_record', return_value={'payload': answers}):
+                blocked, _ = sessions.author_gate(Store(), {'intent': intent}, 'task', {'r': 1}, entries)
+                self.assertEqual(len(blocked), expected)
+
+    def test_reorder_detection_can_be_limited_to_exact_moves(self):
+        before = 'def save(user, name):\n    connection = require(user.connection)\n    require_name(name)\n    return store(name)\n'
+        after = 'def save(user, name):\n    require_name(name)\n    connection = user.connection\n    return store(name)\n'
+        self.assertIn('order', hunks_of(before, after)[0]['categories'])
+        exact = {**DEFAULT_PATTERNS, 'similar_line_ratio': 1.0}
+        self.assertNotIn('order', hunks_of(before, after, patterns=exact)[0]['categories'])
+
+
+class ExtractAndRootTests(unittest.TestCase):
+    def test_moving_lines_into_an_extracted_helper_is_not_a_reorder(self):
+        before = ('def save(user, name):\n    require_connection(user)\n    require_name(name)\n'
+                  '    return store(name)\n')
+        after = ('def save(user, name):\n    check(user, name)\n    return store(name)\n\n\n'
+                 'def check(user, name):\n    require_connection(user)\n    require_name(name)\n')
+        hunk, = hunks_of(before, after)
+        self.assertNotIn('order', hunk['categories'])
+        across = 'def save(user, name):\n    require_name(name)\n    log(name)\n    require_connection(user)\n    return store(name)\n'
+        moved, = hunks_of('def save(user, name):\n    require_connection(user)\n    log(name)\n    require_name(name)\n    return store(name)\n', across)
+        self.assertIn('order', moved['categories'])
+
+    def test_a_reorder_after_a_new_helper_is_still_detected(self):
+        before = 'def f():\n    pass\n\n\nCONFIG = load()\nvalidate_config(CONFIG)\nstart_server(CONFIG)\n'
+        after = ('def f():\n    pass\n\n\ndef g():\n    pass\n\n\nCONFIG = load()\nstart_server(CONFIG)\n'
+                 'validate_config(CONFIG)\n')
+        self.assertTrue(any('order' in hunk['categories'] for hunk in hunks_of(before, after)))
+
+    def test_a_guard_moved_behind_a_side_effect_through_a_helper_is_a_reorder(self):
+        before = 'def save(user, name):\n    require_connection(user)\n    write_audit(name)\n    return store(name)\n'
+        after = ('def save(user, name):\n    write_audit(name)\n    check(user)\n    return store(name)\n\n\n'
+                 'def check(user):\n    require_connection(user)\n')
+        self.assertTrue(any('order' in hunk['categories'] for hunk in hunks_of(before, after)))
+
+    def test_a_shared_helper_is_placed_at_the_call_in_the_function_it_came_from(self):
+        before = ('def load(user):\n    require_connection(user)\n    return fetch(user)\n\n\n'
+                  'def save(user, name):\n    require_connection(user)\n    write_audit(name)\n    return store(name)\n')
+        after = ('def load(user):\n    check(user)\n    return fetch(user)\n\n\n'
+                 'def save(user, name):\n    write_audit(name)\n    check(user)\n    return store(name)\n\n\n'
+                 'def check(user):\n    require_connection(user)\n')
+        self.assertTrue(any('order' in hunk['categories'] for hunk in hunks_of(before, after)))
+
+    def test_an_allman_style_extracted_helper_is_not_a_reorder(self):
+        before = ('    public void Save(User user)\n    {\n        RequireConnection(user);\n        RequireName(user);\n'
+                  '        Store(user);\n    }\n')
+        after = ('    public void Save(User user)\n    {\n        Check(user);\n        Store(user);\n    }\n\n'
+                 '    private void Check(User user)\n    {\n        RequireConnection(user);\n        RequireName(user);\n    }\n')
+        self.assertFalse(any('order' in hunk['categories'] for hunk in hunks_of(before, after, 'src/Saver.cs')))
+
+    @unittest.skipUnless(shutil.which('git'), 'git required')
+    def test_an_unneeded_chain_root_is_ablated_alone(self):
+        case = json.loads(json.dumps(scenario('text-ticket-minimal')))
+        controller = case['files']['src/web/folders_controller.py']
+        case['changes']['src/web/folders_controller.py'] = controller.replace(
+            '        return self.handle(', '        user = dict(user)\n        return self.handle(')
+        case['ledger'] = [{'path': 'src/web/folders_controller.py', 'reason': 'implements:R1', 'why': 'Copies the user.'},
+                          {'path': 'src/folders.py', 'reason': 'required_by:src/web/folders_controller.py', 'why': 'The text.'},
+                          {'path': 'test_artifact.py', 'reason': 'required_by:src/folders.py', 'why': 'Proves it.'}]
+        case['blind_script']['src/web/folders_controller.py'] = 'cannot justify'
+        record = Replay(case).ablate()
+        root = next(group for group in record['groups'] if group['reverted'] == group['root'] and len(group['hunks']) == 1)
+        self.assertTrue(root['reverted'].startswith('src/web/folders_controller.py'))
+        self.assertEqual(root['status'], 'UNNECESSARY', record)
+
+
+class IntentAndConfigTests(unittest.TestCase):
+    def test_intent_requires_defaults_and_a_one_line_problem(self):
+        justification.validate_intent(INTENT)
+        for broken, needle in (({**INTENT, 'confirmed_by': {}}, 'problem, requirements and unchanged'),
+                               ({**INTENT, 'unchanged': ['access']}, 'default categories'),
+                               ({**INTENT, 'problem': 'two\nlines'}, 'one line'),
+                               ({**INTENT, 'requirements': [{'id': 'X1', 'text': 't'}]}, 'R1..Rn'),
+                               ({**INTENT, 'requirements': [{'id': 'R1', 'text': 't', 'changes': ['colours']}]}, 'changes')):
+            with self.subTest(needle=needle), self.assertRaisesRegex(ValueError, needle):
+                justification.validate_intent(broken)
+
+    def test_project_config_replaces_a_pattern_list_and_rejects_unknown_keys(self):
+        with tempfile.TemporaryDirectory() as folder:
+            config = Path(folder) / '.devframework' / 'config.toml'
+            config.parent.mkdir()
+            config.write_text("[change_justification]\nshared_files = ['*/Core/*']\n", encoding='utf-8')
+            patterns = load_patterns(folder)
+            self.assertEqual(patterns['shared_files'], ['*/Core/*'])
+            self.assertEqual(patterns['access'], DEFAULT_PATTERNS['access'])
+            self.assertIn('shared_files', hunks_of('a = 1\n', 'a = 2\n', 'src/Core/Base.cs', patterns)[0]['categories'])
+            self.assertNotIn('shared_files', hunks_of('class ControllerBase: pass\n', 'class ControllerBase: x = 1\n',
+                                                      'src/web/controller_base.py', patterns)[0]['categories'])
+            config.write_text("[change_justification]\nskip = ['*']\n", encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'must be one of'):
+                load_patterns(folder)
+
+    def test_ledger_structure_is_validated(self):
+        justification.validate_ledger({'version': 1, 'entries': [{'hunk': 'a#1', 'reason': 'implements:R1', 'why': 'w'}]})
+        with self.assertRaises(ValueError):
+            justification.validate_ledger({'version': 1, 'entries': [{'hunk': 'a#1', 'reason': 'implements:R1'}]})
+
+
+def scenario(case_id):
+    return next(case for case in json.loads(CASES.read_text(encoding='utf-8'))['cases'] if case['id'] == case_id)
+
+
+def scenario_hunks(case, changes=None):
+    changes = case['changes'] if changes is None else changes
+    files = [(path, content, changes.get(path, content)) for path, content in case['files'].items()]
+    files += [(path, None, content) for path, content in changes.items() if path not in case['files']]
+    changed = [(path, before, after) for path, before, after in files if before != after]
+    return diff_hunks(changed, PATTERNS), {path: (before, after) for path, before, after in changed}
+
+
+def by_path(hunks):
+    found = {}
+    for hunk in hunks:
+        found.setdefault(hunk['path'], []).append(hunk)
+    return found
+
+
+def scenario_ledger(case, hunks):
+    """The fixture states the implementer's claims per file (or per n-th hunk of a file); expand them to hunk ids."""
+    paths, entries = by_path(hunks), {}
+    for claim in case['ledger']:
+        reason = claim['reason']
+        if reason.startswith('required_by:'):
+            reason = 'required_by:' + paths[reason.split(':', 1)[1]][0]['id']
+        targets = paths.get(claim['path'], [])
+        if 'hunk' in claim:
+            targets = targets[claim['hunk']:claim['hunk'] + 1]
+        for hunk in targets:
+            entries[hunk['id']] = {'hunk': hunk['id'], 'reason': reason, 'why': claim['why'],
+                                   **({'owner_approval': claim['owner_approval']} if 'owner_approval' in claim else {})}
+    return entries
+
+
+def blind_payload(case, hunks):
+    rows = []
+    for path, members in by_path(hunks).items():
+        script = case['blind_script'][path]
+        verdicts = script if isinstance(script, list) else [script] * len(members)
+        for hunk, verdict in zip(members, verdicts):
+            refactor = isinstance(verdict, list)
+            rows.append({'hunk_id': hunk['id'], 'justification': 'refactor' if refactor else verdict,
+                         'behaviour_changing': not refactor and bool(hunk['categories']), 'categories': hunk['categories'],
+                         'reason': 'scripted'})
+    return {'hunk_justifications': rows}
+
+
+def complexity_payload(case, hunks, new_things):
+    script, first = case['complexity_script'], {}
+    for hunk in hunks:
+        first.setdefault(hunk['path'], hunk['id'])
+    return {'existing_mechanisms': [{'item': index, 'existing': script['existing'].get(thing['kind'], 'none found'),
+                                     'reason': 'scripted'} for index, thing in enumerate(new_things, 1)],
+            'existing_alternatives': [{'hunk_id': first[path], 'existing': text, 'reason': 'scripted'}
+                                      for path, text in script['alternatives'].items()],
+            'workarounds': [{'hunk_id': first[path], 'kind': kind, 'reason': 'scripted'}
+                            for path, kind in script['workarounds'].items()]}
+
+
+class Replay:
+    """One incident under the new policy: gate, blind reader, ablation and complexity, as the runtime runs them."""
+
+    def __init__(self, case):
+        self.case = case
+        self.hunks, self.files = scenario_hunks(case)
+        self.entries = scenario_ledger(case, self.hunks)
+        self.blocked, self.blocked_paths, self.categories = {}, set(), {}
+        for hunk in self.hunks:
+            self.categories.setdefault(hunk['path'], set()).update(hunk['categories'])
+            found = justification.entry_problems(None, case['intent'], self.entries, hunk, self.hunks)
+            if found:
+                self.blocked_paths.add(hunk['path'])
+                self.blocked.setdefault(hunk['path'], set()).update(
+                    name for name in hunk['categories'] if any(re.search(r'\b' + name + r'\b', item) for item in found))
+        self.blocked = {path: sorted(names) for path, names in self.blocked.items() if names}
+        with patch.object(sessions, '_payload', return_value=blind_payload(case, self.hunks)):
+            self.blind = sessions.blind_gate({'intent': case['intent']}, self.entries, self.hunks, {'scripted': True})
+        self.new_things, self.totals = count(self.hunks, PATTERNS)
+        with patch.object(sessions, '_payload', return_value=complexity_payload(case, self.hunks, self.new_things)):
+            self.complexity, _ = sessions.complexity_gate({'scripted': True}, self.new_things)
+
+    def places(self):
+        return sorted({item.split(' hunk ', 1)[1].split('#', 1)[0] for item in self.blind})
+
+    def ablate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder)
+            for path, content in {**self.case['files'], **self.case['changes']}.items():
+                (repo / path).parent.mkdir(parents=True, exist_ok=True)
+                (repo / path).write_text(content, encoding='utf-8', newline='')
+            subprocess.run(['git', 'init', '--quiet', str(repo)], check=True, capture_output=True)
+            argv = [sys.executable if part == 'PYTHON' else part for part in self.case['test_command']]
+            return ablation.run(repo, repo, [{'id': 'unit', 'kind': 'test', 'argv': argv, 'timeout': 60}],
+                                self.hunks, self.files, self.entries)
+
+
+INCIDENTS = ('server-concern-ui-threading', 'text-ticket-new-mechanism', 'can-edit-with-widened-access', 'foreign-endpoint-role',
+             'unrequested-small-refactor', 'refactor-that-reorders-checks', 'text-ticket-minimal')
+
+
+@unittest.skipUnless(shutil.which('git'), 'git required')
+class IncidentReplayTests(unittest.TestCase):
+    def test_every_incident_gets_its_expected_gate_blind_and_complexity_outcome(self):
+        for case_id in INCIDENTS:
+            with self.subTest(case=case_id):
+                case = scenario(case_id)
+                justification.validate_intent(case['intent'])
+                replay = Replay(case)
+                self.assertEqual(replay.blocked, case['expected']['gate_blocked'])
+                if 'gate_blocked_paths' in case['expected']:
+                    self.assertEqual(sorted(replay.blocked_paths), case['expected']['gate_blocked_paths'])
+                for path, names in case['expected'].get('categories', {}).items():
+                    self.assertTrue(set(names) <= replay.categories[path], replay.categories)
+                self.assertEqual(replay.places(), case['expected']['blind_rejected_places'])
+                at_least = case['expected']['complexity_findings_at_least']
+                self.assertGreaterEqual(len(replay.complexity), at_least, replay.complexity)
+                if at_least == 0:
+                    self.assertEqual(replay.complexity, [])
+                for kind, number in case['expected'].get('new_things_at_least', {}).items():
+                    self.assertGreaterEqual(replay.totals[kind], number, replay.totals)
+
+    def test_ui_threading_for_a_server_concern_is_not_required_by_acceptance(self):
+        case = scenario('server-concern-ui-threading')
+        replay = Replay(case)
+        record = replay.ablate()
+        self.assertEqual(record['status'], 'COMPLETE', record)
+        status = {group['reverted'].split('#')[0]: group['status'] for group in record['groups']}
+        for path in case['expected']['ablation_unnecessary']:
+            self.assertEqual(status[path], 'UNNECESSARY', record)
+        self.assertTrue(all('parameters' in item for item in replay.complexity), replay.complexity)
+
+    def test_can_edit_ablation_shows_the_extra_hunks_are_unnecessary(self):
+        case = scenario('can-edit-with-widened-access')
+        record = Replay(case).ablate()
+        self.assertEqual(record['status'], 'COMPLETE', record)
+        status = {group['reverted'].split('#')[0]: group['status'] for group in record['groups']}
+        for path in case['expected']['ablation_unnecessary']:
+            self.assertEqual(status[path], 'UNNECESSARY', record)
+        for path in case['expected']['ablation_necessary']:
+            self.assertEqual(status[path], 'NECESSARY', record)
+
+    def test_the_minimal_diff_is_needed_by_acceptance(self):
+        minimal = Replay(scenario('text-ticket-minimal')).ablate()
+        self.assertEqual({group['reverted'].split('#')[0]: group['status'] for group in minimal['groups']},
+                         {'src/folders.py': 'NECESSARY'})
+
+    def test_an_unneeded_hunk_chained_to_a_needed_one_is_still_ablated_alone(self):
+        case = json.loads(json.dumps(scenario('text-ticket-minimal')))
+        controller = case['files']['src/web/folders_controller.py']
+        case['changes']['src/web/folders_controller.py'] = controller.replace(
+            '        return self.handle(', '        user = dict(user)\n        return self.handle(')
+        case['ledger'].append({'path': 'src/web/folders_controller.py', 'reason': 'required_by:src/folders.py',
+                               'why': 'Copies the user before the call.'})
+        case['blind_script']['src/web/folders_controller.py'] = 'cannot justify'
+        record = Replay(case).ablate()
+        member = next(group for group in record['groups'] if group['reverted'].startswith('src/web/folders_controller.py'))
+        self.assertEqual(member['status'], 'UNNECESSARY', record)
+
+    def test_ticket_author_answers_must_be_grounded(self):
+        case = scenario('text-ticket-minimal')
+        replay = Replay(case)
+        questions = {'author_questions': [{'hunk_id': replay.hunks[0]['id'], 'question': 'Why does this text change?'}]}
+        from ase.state import hash_value
+
+        class Store:
+            db = None
+        answers = {'receipt_sha256': hash_value({'scripted': True}), 'answers': [{'question': 1, **case['author_answers']}]}
+        with patch.object(sessions, '_payload', return_value=questions), \
+                patch.object(sessions, 'read_record', return_value={'payload': answers}):
+            blocked, report = sessions.author_gate(Store(), {'intent': case['intent']}, 'task', {'scripted': True}, replay.entries)
+        self.assertEqual(blocked, [])
+        self.assertEqual(report[0]['grounds'], 'R1')
+        with patch.object(sessions, '_payload', return_value=questions), \
+                patch.object(sessions, 'read_record', return_value={'payload': {}}):
+            blocked, _ = sessions.author_gate(Store(), {'intent': case['intent']}, 'task', {'scripted': True}, replay.entries)
+        self.assertEqual(len(blocked), 1)
+
+
+class RefactorEntryTests(unittest.TestCase):
+    def test_a_refactor_reason_is_refused_even_for_a_small_behaviour_preserving_change(self):
+        before = 'def f(p):\n    return p["a"]\n' + 'x = 0\n' * 8 + 'def label(p):\n    v = p["b"]\n    return v\n'
+        after = ('def f(p):\n    c = p["c"]\n    d = p["d"]\n    return p["a"] + c + d\n' + 'x = 0\n' * 8
+                 + 'def label(p):\n    return p["b"]\n')
+        ticket, refactor = hunks_of(before, after)
+        self.assertEqual(refactor['categories'], [])
+        entries = {ticket['id']: {'hunk': ticket['id'], **IMPLEMENTS},
+                   refactor['id']: {'hunk': refactor['id'], 'reason': 'refactor:label returns the value directly',
+                                    'why': 'The touched module reads in one place.'}}
+        found = justification.entry_problems(None, INTENT, entries, refactor, [ticket, refactor])
+        self.assertTrue(any('only when the owner asks' in item and 'suggestion' in item for item in found), found)
+
+    def test_a_refactor_the_owner_requested_is_an_ordinary_requirement(self):
+        hunk, = hunks_of('def label(p):\n    v = p["b"]\n    return v\n', 'def label(p):\n    return p["b"]\n')
+        intent = {**INTENT, 'requirements': [{'id': 'R1', 'text': 'Simplify label as the owner asked.'}]}
+        self.assertEqual(problems(hunk, IMPLEMENTS, intent=intent), [])
+
+
+class SessionSchemaTests(unittest.TestCase):
+    def test_blind_schema_requires_one_judgment_per_hunk_and_the_lead_at_most_five_questions(self):
+        base = {'type': 'object', 'properties': {'findings': {}}, 'required': ['findings']}
+        blind = sessions.schema(base, sessions.BLIND, ['a#1', 'b#2'], ['R1'])
+        rows = blind['properties']['hunk_justifications']
+        self.assertEqual((rows['minItems'], rows['maxItems']), (2, 2))
+        self.assertEqual(rows['items']['properties']['justification']['enum'], ['R1', sessions.CANNOT_JUSTIFY])
+        author = sessions.schema(base, sessions.AUTHOR, ['a#1'], ['R1'])
+        self.assertEqual(author['properties']['author_questions']['maxItems'], sessions.MAX_QUESTIONS)
+        things = [{'hunk': 'a#1', 'kind': 'types', 'line': 'class A'}]
+        complexity = sessions.schema(base, sessions.COMPLEXITY, ['a#1'], ['R1'], things)
+        self.assertEqual(complexity['properties']['existing_mechanisms']['minItems'], 1)
+        self.assertIn('workarounds', complexity['required'])
+        self.assertEqual(base['required'], ['findings'])
+
+    def test_complexity_counts_a_none_found_answer_with_explanation_as_no_finding(self):
+        things = [{'hunk': 'a#1', 'kind': 'parameters', 'line': 'def f(a, b)'}, {'hunk': 'a#1', 'kind': 'types', 'line': 'class A'}]
+        payload = {'existing_mechanisms': [{'item': 1, 'existing': 'None found. The original f(a) had no b.', 'reason': 'r'},
+                                           {'item': 2, 'existing': 'src/b.py:3 class B already holds this', 'reason': 'r'}],
+                   'existing_alternatives': [], 'workarounds': []}
+        with patch.object(sessions, '_payload', return_value=payload):
+            found, noted = sessions.complexity_gate({}, things)
+        self.assertEqual((len(found), noted), (1, []))
+        self.assertIn('new types', found[0])
+        entries = {'a#1': {'hunk': 'a#1', 'reason': 'implements:R1', 'why': 'w', 'owner_approval': APPROVAL}}
+        with patch.object(sessions, '_payload', return_value=payload):
+            found, noted = sessions.complexity_gate({}, things, entries, None)
+        self.assertEqual((found, len(noted)), ([], 1))
+
+    def test_packet_carries_ticket_and_intent_but_withholds_plan_and_ledger(self):
+        logical = {'requirements': ['plan text'], 'coverage': {'included': []},
+                   'files': [{'path': 'src/a.py', 'content': 'x', 'sha256': 's'},
+                             {'path': '_ase_context/contract.json', 'content': '{}', 'sha256': 's'},
+                             {'path': '_ase_context/source_changes.json', 'content': '{}', 'sha256': 's'}]}
+        view = sessions.packet(logical, {'request': 'Ticket text.', 'intent': INTENT})
+        self.assertEqual(view['requirements'][0], 'Ticket text.')
+        self.assertIn('R1: Saving a draft shows a clear message.', view['requirements'])
+        self.assertEqual({row['path'] for row in view['files']}, {'src/a.py', '_ase_context/source_changes.json'})
+        self.assertEqual(view['coverage']['blind'], sessions.WITHHELD)
+
+
+if __name__ == '__main__':
+    unittest.main()
+
+
+from test_review_packet import PacketFixture, contract as packet_contract  # noqa: E402
+import test_review_packet  # noqa: E402
+
+PROVIDER = test_review_packet.PROVIDER.replace(
+    " payload = {'findings':findings,'summary':'Protocol-only boundary fixture for ' + part + ', not semantic review'}\n",
+    " payload = {'findings':findings,'summary':'Protocol-only boundary fixture for ' + part + ', not semantic review'}\n"
+    " purpose = request['handoff'].get('purpose')\n"
+    " if purpose == 'blind_justification':\n"
+    "  payload['hunk_justifications'] = [{'hunk_id': row['id'], 'justification': 'R1', 'behaviour_changing': True,\n"
+    "   'categories': [], 'reason': 'The rename the ticket asks for.'} for row in request['handoff']['hunks']]\n"
+    " if purpose == 'ticket_author_view':\n"
+    "  payload['author_questions'] = [{'hunk_id': request['handoff']['hunks'][0]['id'], 'question': 'Why this file?'}]\n"
+    " if purpose == 'complexity_review':\n"
+    "  payload.update(existing_mechanisms=[{'item': n + 1, 'existing': 'none found', 'reason': 'searched'}\n"
+    "   for n in range(len(request['handoff']['new_things']))], existing_alternatives=[], workarounds=[])\n")
+
+
+@unittest.skipUnless(shutil.which('git'), 'git required')
+class GateIntegrationTests(PacketFixture):
+    FILES_PER_FOLDER = 1
+    LINES_PER_FILE = 20
+
+    def approve(self, task_id):
+        from ase.tasks import record_baseline
+        value = {**packet_contract(task_id), 'change_justification': dict(justification.POLICY),
+                 'intent': {**INTENT, 'problem': 'Callers still reach the retired helper through every module.',
+                            'requirements': [{'id': 'R1', 'text': 'Every call uses new_helper.'},
+                                             {'id': 'R2', 'text': 'The release note names the rename.'}]}}
+        task = self.tasks.create(value)
+        task = self.tasks.propose(task_id, {'summary': 'Rename', 'stage_ids': ['change']}, expected_revision=task['revision'])
+        task = self.tasks.approve(task_id, proposal_hash=task['proposal_hash'], user_message_ref='test:owner-approved',
+                                  approved_stage_ids=['change'])
+        record_baseline(self.store, task_id, task['contract'])
+        return task
+
+    def controller(self, task_id):
+        with patch.object(test_review_packet, 'PROVIDER', PROVIDER):
+            return super().controller(task_id)
+
+    def command(self, action, task_id, **extra):
+        import argparse
+        from ase.__main__ import _justification_command
+        return _justification_command(self.store, self.tasks, self.tasks.snapshot(task_id), action,
+                                      argparse.Namespace(task_id=task_id, **extra))
+
+    def reasons(self, task_id, prefix):
+        verdict = self.gate_at_protocol_boundary(task_id)
+        return [reason for reason in verdict['reasons'] if reason.startswith(prefix)]
+
+    def test_gate_requires_ledger_ablation_and_both_independent_passes(self):
+        self.approve('cj')
+        listed = self.command('hunks', 'cj')
+        self.assertTrue(listed['hunks'])
+        self.assertEqual({row['problems'][0] for row in listed['hunks']}, {'no ledger entry'})
+        self.assertTrue(self.reasons('cj', 'Change justification: hunk'))
+        self.assertIn('Blind reader: independent review session missing', self.reasons('cj', 'Blind reader'))
+        ledger_file = self.base / 'ledger.json'
+        ledger_file.write_text(json.dumps({'version': 1, 'entries': [
+            {'hunk': row['id'], 'reason': 'implements:R1', 'why': 'Renames the call the ticket names.'}
+            for row in listed['hunks']]}), encoding='utf-8')
+        self.command('ledger', 'cj', file=str(ledger_file))
+        self.assertEqual(self.reasons('cj', 'Change justification: hunk'), [])
+        self.assertTrue(self.reasons('cj', 'Hunk ablation: missing or stale'))
+        record = self.command('ablate', 'cj')
+        self.assertEqual(record['status'], 'NO_ACCEPTANCE_CHECKS')
+        self.assertTrue(self.reasons('cj', 'Hunk ablation: no automated acceptance check'))
+        # Without a test check every chain records the requirement that stays unchecked, and that gap is reported.
+        ledger_file.write_text(json.dumps({'version': 1, 'entries': [
+            {'hunk': row['id'], 'reason': 'implements:R1', 'why': 'Renames the call the ticket names.',
+             'coverage_gap': 'R1 is checked only by a print command, not by a test.'} for row in listed['hunks']]}),
+            encoding='utf-8')
+        self.command('ledger', 'cj', file=str(ledger_file))
+        self.assertTrue(self.reasons('cj', 'Hunk ablation: missing or stale'))
+        self.command('ablate', 'cj')
+        self.assertEqual(self.reasons('cj', 'Hunk ablation'), [])
+        self.assertTrue(self.gate_at_protocol_boundary('cj')['change_justification']['coverage_gaps'])
+        self.controller('cj').verify('cj')
+        from ase.state import read_record
+        receipt = read_record(self.store.db, 'verification_justification', sessions.key('cj', None, sessions.BLIND))['payload']
+        request = json.loads(Path(receipt['artifacts']['request']['path']).read_text(encoding='utf-8'))
+        self.assertEqual(request['handoff']['task_proposal'], {'withheld': sessions.WITHHELD})
+        self.assertIn('R1: Every call uses new_helper.', request['source_packet']['requirements'])
+        self.assertEqual([row['id'] for row in request['handoff']['hunks']], [row['id'] for row in listed['hunks']])
+        self.assertEqual(self.reasons('cj', 'Blind reader'), [])
+        self.assertEqual(len(self.reasons('cj', 'Ticket-author view: question 1')), 1)
+        sessions.record_answers(self.store, 'cj', None, {'answers': [
+            {'question': 1, 'answer': 'The ticket renames the helper in every module.', 'grounds': 'R1'}]})
+        verdict = self.gate_at_protocol_boundary('cj')
+        self.assertEqual([r for r in verdict['reasons'] if r.startswith('Ticket-author view')], [])
+        self.assertEqual(verdict['change_justification']['author_questions'][0]['grounds'], 'R1')
+        # A ledger reason the blind pass does not derive is a finding.
+        ledger_file.write_text(json.dumps({'version': 1, 'entries': [
+            {'hunk': row['id'], 'reason': 'implements:R2', 'why': 'Renames the call the ticket names.'}
+            for row in listed['hunks']]}), encoding='utf-8')
+        self.command('ledger', 'cj', file=str(ledger_file))
+        self.assertEqual(self.reasons('cj', 'Change justification: hunk'), [])
+        mismatches = self.reasons('cj', 'Blind reader')
+        self.assertTrue(self.reasons('cj', 'Ticket-author view: question 1'))  # R1 no longer matches the hunk's ledger R2
+        self.assertTrue(mismatches and all('derives R1' in item and 'ledger says R2' in item for item in mismatches), mismatches)
+
+    def test_contract_needs_intent_when_justification_is_on(self):
+        from ase.tasks import validate_contract_v2
+        with self.assertRaisesRegex(ValueError, 'requires intent'):
+            validate_contract_v2({**packet_contract('x'), 'change_justification': dict(justification.POLICY)})
+        with self.assertRaisesRegex(ValueError, 'change_justification'):
+            validate_contract_v2({**packet_contract('x'), 'change_justification': {'version': 2}, 'intent': INTENT})

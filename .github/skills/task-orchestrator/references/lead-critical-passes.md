@@ -67,7 +67,7 @@ deferred obligation in the handoff.
 Zero findings is legitimate. A finding identifies a requirement, concrete
 violation/counterexample, source and executed evidence. Investigate suspicions;
 do not mutate for speculative defects, preferences or invented requirements. A
-newly found risk without a category (a) counterexample ([risk triage](solution-design.md#2-triage-every-risk-only-required-risks-become-code))
+newly found risk without a category (a) counterexample ([risk triage](solution-design.md#2-failure-modes-are-considerations-not-triggers))
 goes under "Not handled".
 Where useful, check that tests detect a relevant deliberately broken behavior;
 passing counts alone do not establish fault detection.
