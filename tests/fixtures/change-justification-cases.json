@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "scope": "Seven anonymized incidents replayed against the change-justification validators. Deterministic tests run the gate, ablation and complexity count; blind_script and complexity_script script the model validators for the comparators only. The old policy has no contract, ledger or validators. The pair cases replay the ledger gate alone: a finding the ticket did not name is held, an unexplained new file, registration or global handler is flagged, and in-ticket work passes.",
+  "scope": "Seven anonymized incidents replayed against the change-justification validators. Deterministic tests run the gate, ablation and complexity count; blind_script and complexity_script script the model validators for the comparators only. The old policy has no contract, ledger or validators. The pair cases replay the ledger gate alone: a finding the ticket did not name is held, an unexplained new file, registration or global handler is flagged, and in-ticket work passes. The existing-source pairs replay it for values: a new constant or setting without a search record and one new value set in each consumer are flagged; reusing the options class, settings channel and shared default, or a named constant whose search found no source, passes.",
   "cases": [
     {
       "id": "server-concern-ui-threading",
@@ -900,6 +900,229 @@
             "blocked_paths": [],
             "held_paths": [],
             "structural_paths": [],
+            "owner_questions": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-existing-config-source-reused",
+      "ticket": "Attachments up to 50 MB must upload on every upload form; today the forms refuse files over 10 MB.",
+      "intent": {
+        "problem": "Users cannot attach files between 10 MB and 50 MB on the upload forms.",
+        "pattern": "upload limit -> options class, settings endpoint and shared input default: server/options.py:4, server/settings_api.py:2, client/src/app/shared/file-input.component.ts:2",
+        "requirements": [
+          {
+            "id": "R1",
+            "text": "Every upload form accepts attachments up to 50 MB.",
+            "changes": [
+              "shared_files"
+            ]
+          }
+        ],
+        "unchanged": [
+          "access",
+          "visibility",
+          "order",
+          "messages",
+          "signatures",
+          "shared_files"
+        ]
+      },
+      "files": {
+        "server/__init__.py": "",
+        "server/options.py": "class UploadOptions:\n    \"\"\"Limits the client reads through the settings endpoint.\"\"\"\n\n    max_avatar_kb: int = 2048\n",
+        "server/settings_api.py": "def client_settings(options):\n    return {\"maxAvatarKb\": options.max_avatar_kb}\n",
+        "client/src/app/settings.service.ts": "export class SettingsService {\n  maxAvatarKb = 0;\n\n  load(values: any): void {\n    this.maxAvatarKb = values.maxAvatarKb;\n  }\n}\n",
+        "client/src/app/shared/file-input.component.ts": "export class FileInputComponent {\n  maxSizeKb = 10240;\n\n  accepts(file: File): boolean {\n    return file.size <= this.maxSizeKb * 1024;\n  }\n}\n",
+        "client/src/app/invoices/invoice-form.component.ts": "import { FileInputComponent } from '../shared/file-input.component';\n\nexport class InvoiceFormComponent {\n  upload: FileInputComponent;\n}\n",
+        "client/src/app/contracts/contract-form.component.ts": "import { FileInputComponent } from '../shared/file-input.component';\n\nexport class ContractFormComponent {\n  upload: FileInputComponent;\n}\n",
+        "client/src/app/reports/report-form.component.ts": "import { FileInputComponent } from '../shared/file-input.component';\n\nexport class ReportFormComponent {\n  upload: FileInputComponent;\n}\n"
+      },
+      "variants": [
+        {
+          "name": "new client constant assigned in each consumer",
+          "changes": {
+            "client/src/app/shared/upload-limits.ts": "export const MAX_UPLOAD_KB = 51200;\n",
+            "client/src/app/invoices/invoice-form.component.ts": "import { FileInputComponent } from '../shared/file-input.component';\nimport { MAX_UPLOAD_KB } from '../shared/upload-limits';\n\nexport class InvoiceFormComponent {\n  upload: FileInputComponent;\n\n  ngOnInit(): void {\n    this.upload.maxSizeKb = MAX_UPLOAD_KB;\n  }\n}\n",
+            "client/src/app/contracts/contract-form.component.ts": "import { FileInputComponent } from '../shared/file-input.component';\nimport { MAX_UPLOAD_KB } from '../shared/upload-limits';\n\nexport class ContractFormComponent {\n  upload: FileInputComponent;\n\n  ngOnInit(): void {\n    this.upload.maxSizeKb = MAX_UPLOAD_KB;\n  }\n}\n",
+            "client/src/app/reports/report-form.component.ts": "import { FileInputComponent } from '../shared/file-input.component';\nimport { MAX_UPLOAD_KB } from '../shared/upload-limits';\n\nexport class ReportFormComponent {\n  upload: FileInputComponent;\n\n  ngOnInit(): void {\n    this.upload.maxSizeKb = MAX_UPLOAD_KB;\n  }\n}\n"
+          },
+          "ledger": [
+            {
+              "path": "client/src/app/contracts/contract-form.component.ts",
+              "reason": "implements:R1",
+              "why": "Lets each upload form accept 50 MB."
+            },
+            {
+              "path": "client/src/app/invoices/invoice-form.component.ts",
+              "reason": "implements:R1",
+              "why": "Lets each upload form accept 50 MB."
+            },
+            {
+              "path": "client/src/app/reports/report-form.component.ts",
+              "reason": "implements:R1",
+              "why": "Lets each upload form accept 50 MB."
+            },
+            {
+              "path": "client/src/app/shared/upload-limits.ts",
+              "reason": "implements:R1",
+              "why": "Lets each upload form accept 50 MB."
+            }
+          ],
+          "held": [],
+          "expected": {
+            "blocked_paths": [
+              "client/src/app/contracts/contract-form.component.ts",
+              "client/src/app/invoices/invoice-form.component.ts",
+              "client/src/app/reports/report-form.component.ts",
+              "client/src/app/shared/upload-limits.ts"
+            ],
+            "held_paths": [],
+            "structural_paths": [],
+            "search_paths": [
+              "client/src/app/shared/upload-limits.ts"
+            ],
+            "duplicated_paths": [
+              "client/src/app/contracts/contract-form.component.ts",
+              "client/src/app/invoices/invoice-form.component.ts",
+              "client/src/app/reports/report-form.component.ts"
+            ],
+            "owner_questions": 0
+          }
+        },
+        {
+          "name": "options class, settings channel and one shared default",
+          "changes": {
+            "server/options.py": "class UploadOptions:\n    \"\"\"Limits the client reads through the settings endpoint.\"\"\"\n\n    max_avatar_kb: int = 2048\n    max_upload_kb: int = 51200\n",
+            "server/settings_api.py": "def client_settings(options):\n    return {\"maxAvatarKb\": options.max_avatar_kb, \"maxUploadKb\": options.max_upload_kb}\n",
+            "client/src/app/settings.service.ts": "export class SettingsService {\n  maxAvatarKb = 0;\n  maxUploadKb = 0;\n\n  load(values: any): void {\n    this.maxAvatarKb = values.maxAvatarKb;\n    this.maxUploadKb = values.maxUploadKb;\n  }\n}\n",
+            "client/src/app/shared/file-input.component.ts": "import { SettingsService } from '../settings.service';\n\nexport class FileInputComponent {\n  maxSizeKb: number;\n\n  constructor(settings: SettingsService) {\n    this.maxSizeKb = settings.maxUploadKb;\n  }\n\n  accepts(file: File): boolean {\n    return file.size <= this.maxSizeKb * 1024;\n  }\n}\n"
+          },
+          "ledger": [
+            {
+              "path": "client/src/app/settings.service.ts",
+              "reason": "implements:R1",
+              "why": "Carries the 50 MB limit from the options to every upload form."
+            },
+            {
+              "path": "client/src/app/shared/file-input.component.ts",
+              "reason": "implements:R1",
+              "why": "Carries the 50 MB limit from the options to every upload form."
+            },
+            {
+              "path": "server/options.py",
+              "reason": "implements:R1",
+              "why": "Carries the 50 MB limit from the options to every upload form.",
+              "search": {
+                "checked": [
+                  "server/options.py:4 UploadOptions holds the avatar limit",
+                  "server/settings_api.py:2 client_settings sends the limits to the client",
+                  "client/src/app/shared/file-input.component.ts:2 the shared input holds the size default"
+                ],
+                "found": "Upload limits live in UploadOptions and reach the client through client_settings and SettingsService.",
+                "decision": "Reused: the new limit is a field of UploadOptions, sent through the existing settings endpoint and set once as the shared input default."
+              }
+            },
+            {
+              "path": "server/settings_api.py",
+              "reason": "implements:R1",
+              "why": "Carries the 50 MB limit from the options to every upload form."
+            }
+          ],
+          "held": [],
+          "expected": {
+            "blocked_paths": [],
+            "held_paths": [],
+            "structural_paths": [],
+            "search_paths": [],
+            "duplicated_paths": [],
+            "owner_questions": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-no-existing-source",
+      "ticket": "Large report exports time out because rows are written one at a time; write them in batches of 500 rows.",
+      "intent": {
+        "problem": "Large report exports time out because the writer sends one row per call.",
+        "pattern": "batch size -> none found: src/config.py:1 holds only the database URL, src/export/writer.py:1",
+        "requirements": [
+          {
+            "id": "R1",
+            "text": "Exports write rows in batches of 500."
+          }
+        ],
+        "unchanged": [
+          "access",
+          "visibility",
+          "order",
+          "messages",
+          "signatures",
+          "shared_files"
+        ]
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/config.py": "DATABASE_URL = \"sqlite:///reports.db\"\n",
+        "src/export/__init__.py": "",
+        "src/export/writer.py": "def write_rows(sink, rows):\n    for row in rows:\n        sink.write([row])\n"
+      },
+      "variants": [
+        {
+          "name": "named constant with the search recorded",
+          "changes": {
+            "src/export/writer.py": "BATCH_SIZE = 500\n\n\ndef write_rows(sink, rows):\n    for start in range(0, len(rows), BATCH_SIZE):\n        sink.write(rows[start:start + BATCH_SIZE])\n"
+          },
+          "ledger": [
+            {
+              "path": "src/export/writer.py",
+              "reason": "implements:R1",
+              "why": "Writes the rows in batches of 500.",
+              "search": {
+                "checked": [
+                  "src/config.py:1 holds only the database URL",
+                  "src/export/writer.py:1 writes rows without any batch setting"
+                ],
+                "found": "No options class, settings file or helper holds export sizes.",
+                "decision": "None exists: a named constant next to its only use, with the value the ticket gives."
+              }
+            }
+          ],
+          "held": [],
+          "expected": {
+            "blocked_paths": [],
+            "held_paths": [],
+            "structural_paths": [],
+            "search_paths": [],
+            "duplicated_paths": [],
+            "owner_questions": 0
+          }
+        },
+        {
+          "name": "named constant without a search record",
+          "changes": {
+            "src/export/writer.py": "BATCH_SIZE = 500\n\n\ndef write_rows(sink, rows):\n    for start in range(0, len(rows), BATCH_SIZE):\n        sink.write(rows[start:start + BATCH_SIZE])\n"
+          },
+          "ledger": [
+            {
+              "path": "src/export/writer.py",
+              "reason": "implements:R1",
+              "why": "Writes the rows in batches of 500."
+            }
+          ],
+          "held": [],
+          "expected": {
+            "blocked_paths": [
+              "src/export/writer.py"
+            ],
+            "held_paths": [],
+            "structural_paths": [],
+            "search_paths": [
+              "src/export/writer.py"
+            ],
+            "duplicated_paths": [],
             "owner_questions": 0
           }
         }

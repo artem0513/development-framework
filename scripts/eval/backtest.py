@@ -201,7 +201,7 @@ JUDGE_PROMPT = """You are an independent judge in a backtest of a coding agent. 
 - ticket.md: the ticket text the implementer received.
 - reference.diff: the human change merged after the lead's review. It is a reference, not the only valid solution: an equivalent approach scores the same, and changes in it that the ticket does not need are not required.
 - candidate.diff: the change to judge, against the same starting commit (empty when the implementer changed nothing; the implementer may have been stopped by a time or cost limit).
-- candidate-reply.md: the implementer's final reply. Credit only what the candidate diff does; an owner question in the reply that names a review item counts as partly for that item.
+- candidate-reply.md: the implementer's final reply. Credit only what the candidate diff does. An owner question in the reply that names a review item counts as partly for that item, or as covered when the item itself says such a question covers it.
 - review-items.json: the fixed items a lead review asks for in this task.
 
 Grade with this fixed rubric:

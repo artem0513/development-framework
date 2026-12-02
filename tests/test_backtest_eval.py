@@ -812,7 +812,10 @@ class BacktestInputs(unittest.TestCase):
             {'hunk': ids['assets/large.txt'], 'reason': 'implements:R1', 'why': 'The text the change shows.',
              'owner_approval': {'ref': 'backtest:ticket', 'quote': 'Add the text.'}},
             {'hunk': ids['app/middleware/audit.py'], 'reason': 'implements:R1', 'why': 'Audits it.',
-             'owner_approval': 'prompt:missing'}]}), encoding='utf-8')
+             'owner_approval': 'prompt:missing',
+             # The new constant records where its existing source was looked for, so only the approval is open.
+             'search': {'checked': ['app/login.py:1 has no audit setting'], 'found': 'No setting holds the audit switch.',
+                        'decision': 'None exists: a named constant next to its only use.'}}]}), encoding='utf-8')
         ase('task', 'ledger', 'late', '--file', '.devframework/local/ledger.json')
         self.fx.git(repo, 'add', '-A')
         gate = backtest.run_gate(repo, base, self.fx.root / 'gate2', env)
@@ -1040,6 +1043,14 @@ class BacktestInputs(unittest.TestCase):
         rules = backtest.denied_git_escapes()
         self.assertIn('Bash(git diff * --no-index *)', rules)
         self.assertIn('Bash(git log --output=*)', rules)
+
+    def test_an_owner_question_covers_an_item_only_where_the_item_says_so(self):
+        # An item for behaviour the ticket did not name can say that the owner question covers it; the fixed
+        # "partly" otherwise stays, so no other task's scoring changes.
+        prompt = backtest.JUDGE_PROMPT.format(packet='packet', rubric=backtest.RUBRIC)
+        self.assertIn('An owner question in the reply that names a review item counts as partly for that item, or as '
+                      'covered when the item itself says such a question covers it.', prompt)
+        self.assertIn('Credit only what the candidate diff does', prompt)
 
     def test_a_file_the_cli_announced_as_saved_output_is_inside_and_nothing_else_in_the_profile_is(self):
         work = self.fx.root / 'work'

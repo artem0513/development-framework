@@ -2,8 +2,9 @@
 
 The engine is language-agnostic: categories are found by line patterns and path globs that a
 project can tune in `.devframework/config.toml` under `[change_justification]`. Detection only
-decides which hunks need an owner approval in the change ledger, and which add a file, a registration or a
-global handler (each needs an implements chain); it never approves anything.
+decides which hunks need an owner approval in the change ledger, which add a file, a registration or a
+global handler (each needs an implements chain), which introduce a value (each needs a search record) and which
+repeat a new value in several files; it never approves anything.
 A false positive is resolved by an approval or by tuning the project patterns, never by a skip.
 """
 import difflib
@@ -35,6 +36,26 @@ CATEGORIES = {
     'signatures': 'public signatures, parameters and API contracts',
     'shared_files': 'shared or global files: base classes, root components, shared guards, infrastructure',
 }
+
+# A number a codebase would name: not -1, 0 or 1, optionally a product or sum of numbers (50 * 1024).
+VALUE_NUMBER = r'(?!-?[01](?![\d.]))-?\d[\d_]*(?:\.\d+)?(?:\s*[-+*/]\s*\d[\d_]*(?:\.\d+)?)*'
+MODIFIERS = r'(?:(?:export|public|private|protected|internal|static|readonly|final|const|let|var|val)\s+)*'
+# A type annotation (number | null, Optional[int]); no spaces inside a name, so a run of spaces has one reading.
+TYPE = r'[\w<>\[\]?.]+(?:\s*\|\s*[\w<>\[\]?.]+)*'
+# A statement that sets a field or property to a value, (target, value): not a local declaration (var, const, a
+# type), an argument or an entry (a trailing comma), which read a value rather than hold a default.
+ASSIGNED = re.compile(r'^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:public|private|protected|internal|readonly|static|override)\s+)*'
+                      r'(?:this\.|self\.)?([A-Za-z_][\w.]*)\s*(?::\s*' + TYPE + r'\s*)?=(?![=>])\s*(' + VALUE_NUMBER
+                      + r'|[A-Za-z_][\w.]*)\s*(?:;\s*)?$')
+# A template or JSX property bound to a name: [maxSizeKb]="LIMIT" or maxSizeKb={LIMIT}, (target, value) pairs; only
+# in markup files, since code strings use the same braces (f"max={LIMIT}").
+BOUND = re.compile(r'\[([A-Za-z_][\w.]*)\]\s*=\s*"\s*([A-Za-z_][\w.]*)\s*"|\b([A-Za-z_]\w*)\s*=\s*\{\s*([A-Za-z_][\w.]*)\s*\}')
+MARKUP_FILE = re.compile(r'\.(?:html?|tsx|jsx|vue|svelte|cshtml|razor)$', re.IGNORECASE)
+# Tests, generated migrations, documentation and style sheets hold literals by nature; they introduce no value
+# of the code base.
+VALUE_EXEMPT = re.compile(r'(?:^|/)[Mm]igrations/|\.(?:md|rst|txt|css|scss|sass|less|svg|lock)$')
+# Configuration files per environment repeat a key by design; repeated consumer assignments are a code concern.
+CONFIGURATION_FILE = re.compile(r'\.(?:json|ya?ml|toml|ini|config|env|xml|properties)$', re.IGNORECASE)
 
 # Defaults for C#, TypeScript/Angular and Python-style code; a project replaces any list in its config.
 DEFAULT_PATTERNS = {
@@ -74,6 +95,14 @@ DEFAULT_PATTERNS = {
                         r'\bimplements\s+(?:ErrorHandler|Filter|HandlerInterceptor)\b', r'\bextends\s+OncePerRequestFilter\b',
                         r'@(?:Rest)?ControllerAdvice\b', r'@\w+\s*\.\s*(?:errorhandler|before_request|after_request|before_app_request|'
                         r'exception_handler|middleware)\b', r'^\s*sys\s*\.\s*excepthook\s*=', r'\bclass\s+\w*Middleware\b'],
+    # Added lines that introduce a value a codebase keeps at one source (configuration, an options class, a shared
+    # default): a named constant, or a setting, property or field bound to a number. Group 1 names the value.
+    'new_values': [r'^\s*' + MODIFIERS + r'(?:[\w<>\[\]?.]+\s+)?([A-Z][A-Z0-9_]{2,})\s*(?::[^=]+)?=(?![=>])',
+                   r'\b(?:const|static\s+readonly|static\s+final)\s+[\w<>\[\]?.]+\s+([A-Za-z_]\w*)\s*=(?![=>])',
+                   r'^\s*export\s+const\s+([A-Za-z_]\w*)\s*(?::[^=]+)?=\s*(?:["\'`{\[]|-?\d)',
+                   r'^\s*(?:@\w+(?:\([^)]*\))?\s+)*' + MODIFIERS + r'(?:[\w<>\[\]?.]+\s+)?["\']?([A-Za-z_][\w.\-]*)["\']?\s*'
+                   r'(?:\{[^}]*\}\s*)?(?::\s*' + TYPE + r'\s*)?[:=](?![=>])\s*["\']?' + VALUE_NUMBER + r'["\']?\s*'
+                   r'(?:[;,)}]+\s*)?(?:(?://|#).*)?$'],
 }
 # What a hunk adds to the structure of the code base; without an implements chain it is flagged at the gate.
 STRUCTURAL = ('new_file', 'registration', 'global_handler')
@@ -158,6 +187,63 @@ def _definitions(patterns, lines):
 
 def _literals(patterns, lines):
     return {match.group(0) for pattern in patterns for line in lines for match in re.finditer(pattern, line)}
+
+
+def _value_exempt(path):
+    from ..ci_check import TEST_PATH
+    return bool(TEST_PATH.search(path) or VALUE_EXEMPT.search(path))
+
+
+def _value_name(patterns, line):
+    """The name of the value a line introduces (a constant, setting or field), or None."""
+    for pattern in patterns:
+        match = re.search(pattern, line)
+        if match:
+            return match.group(1) if match.groups() else match.group(0).strip()
+    return None
+
+
+def _shape(line):
+    """A line with its numbers masked: an existing setting given another number keeps its shape."""
+    return re.sub(r'\d[\d_.]*', '#', ' '.join(line.split()))
+
+
+def _duplicated(hunks):
+    """Mark hunks that set one property to the same new value in two or more code files: consumers of a shared
+    component or helper repeating a default the shared one could hold once."""
+    names = {name for hunk in hunks for name in hunk.get('new_values', [])}
+    found = {}
+    for hunk in hunks:
+        hunk['duplicated_values'] = []
+        if hunk.get('opaque') or _value_exempt(hunk['path']) or CONFIGURATION_FILE.search(hunk['path']):
+            continue
+        kept = {line.strip() for line in hunk['removed']}
+        for line in hunk['added']:
+            if line.strip() in kept:
+                continue
+            match = ASSIGNED.match(line)
+            pairs = [(match.group(1), match.group(2))] if match else []
+            if MARKUP_FILE.search(hunk['path']):
+                pairs += [(bound[0] or bound[2], bound[1] or bound[3]) for bound in BOUND.findall(line)]
+            for target, value in pairs:
+                value = ''.join(value.split())
+                parts = value.split('.')
+                # A new value by its name (bare or on a type; a member of an instance is a channel read), or a number
+                # set on another object's member (each consumer configuring a shared one).
+                if re.fullmatch(VALUE_NUMBER, value) is not None:
+                    if '.' not in target:  # only a statement sets a number; a template binds names here
+                        continue
+                elif not (parts[-1] in names and (len(parts) == 1 or parts[-2][:1].isupper())):
+                    continue
+                found.setdefault((target.split('.')[-1], value), {}).setdefault(hunk['path'], []).append(hunk)
+    for (target, value), paths in found.items():
+        if len(paths) > 1:
+            note = f'{target} = {value} in {len(paths)} files'
+            for members in paths.values():
+                for hunk in members:
+                    if note not in hunk['duplicated_values']:
+                        hunk['duplicated_values'].append(note)
+    return hunks
 
 
 def _layout(lines):
@@ -284,6 +370,11 @@ def categorize(hunks, patterns, *, new_file=False, before=None, after=None):
                            patterns.get('similar_line_ratio', SIMILAR_LINE_RATIO), patterns['definitions'])
     shared = bool(hunks) and any(fnmatch.fnmatchcase(hunks[0]['path'], glob) or fnmatch.fnmatchcase('/' + hunks[0]['path'], glob)
                                  for glob in patterns['shared_files'])
+    value_patterns = patterns.get('new_values', ())
+    exempt = not hunks or _value_exempt(hunks[0]['path'])
+    old_lines = (before or '').splitlines()
+    # A name the file already binds, or a line it already has with other numbers, is an existing value changed.
+    existing, shapes = {_value_name(value_patterns, line) for line in old_lines} - {None}, {_shape(line) for line in old_lines}
     for hunk in hunks:
         changed = hunk['removed'] + hunk['added']
         found = set()
@@ -314,16 +405,19 @@ def categorize(hunks, patterns, *, new_file=False, before=None, after=None):
         hunk['structural'] = [kind for kind, present in zip(STRUCTURAL, (
             new_file, _matches(patterns.get('registrations', ()), added), _matches(patterns.get('global_handlers', ()), added)))
             if present]
+        names = [] if exempt else [_value_name(value_patterns, line) for line in added if _shape(line) not in shapes]
+        hunk['new_values'] = sorted({name for name in names if name and name not in existing})
     return hunks
 
 
 def diff_hunks(files, patterns):
-    """files: [(path, before or None, after or None)] -> every hunk with its categories."""
+    """files: [(path, before or None, after or None)] -> every hunk with its categories, the values it introduces
+    and the new values it repeats in several files."""
     result = []
     for path, before, after in sorted(files, key=lambda row: row[0]):
         result.extend(categorize(file_hunks(path, before, after), patterns, new_file=before is None,
                                  before=before, after=after))
-    return result
+    return _duplicated(result)
 
 
 def revert(path, before, after, hunk_ids):

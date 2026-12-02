@@ -338,7 +338,7 @@ def scenario_ledger(case, hunks):
             targets = targets[claim['hunk']:claim['hunk'] + 1]
         for hunk in targets:
             entries[hunk['id']] = {'hunk': hunk['id'], 'reason': reason, 'why': claim['why'],
-                                   **({'owner_approval': claim['owner_approval']} if 'owner_approval' in claim else {})}
+                                   **{key: claim[key] for key in ('owner_approval', 'search') if key in claim}}
     return entries
 
 
@@ -505,11 +505,12 @@ class RefactorEntryTests(unittest.TestCase):
         self.assertEqual(problems(hunk, IMPLEMENTS, intent=intent), [])
 
 
-PAIRS = ('pair-discovered-edge-case-held', 'pair-in-ticket-ambiguity-implemented')
+PAIRS = ('pair-discovered-edge-case-held', 'pair-in-ticket-ambiguity-implemented', 'pair-existing-config-source-reused',
+         'pair-no-existing-source')
 
 
 def gate_paths(case, variant):
-    """(blocked, held, structural) paths and the recorded ledger of one pair variant under the ledger gate."""
+    """(blocked, held, structural, search, duplicated) paths and the recorded ledger of one pair variant."""
     hunks, _ = scenario_hunks(case, variant['changes'])
     entries = scenario_ledger({'ledger': variant['ledger']}, hunks)
     recorded = justification.validate_ledger({'version': 1, 'entries': list(entries.values()), 'held': variant['held']})
@@ -519,7 +520,9 @@ def gate_paths(case, variant):
     def paths(test):
         return sorted(path for path, items in found.items() if any(map(test, items)))
     return (paths(bool), paths(lambda item: item.startswith('held:')),
-            paths(lambda item: 'without an implements chain' in item), recorded)
+            paths(lambda item: 'without an implements chain' in item),
+            paths(lambda item: 'without a valid search record' in item),
+            paths(lambda item: 'repeats a new value' in item), recorded)
 
 
 class HeldFindingTests(unittest.TestCase):
@@ -529,11 +532,13 @@ class HeldFindingTests(unittest.TestCase):
             justification.validate_intent(case['intent'])
             for variant in case['variants']:
                 with self.subTest(case=case_id, variant=variant['name']):
-                    blocked, held, structural, recorded = gate_paths(case, variant)
+                    blocked, held, structural, searched, duplicated, recorded = gate_paths(case, variant)
                     expected = variant['expected']
                     self.assertEqual(blocked, expected['blocked_paths'])
                     self.assertEqual(held, expected['held_paths'])
                     self.assertEqual(structural, expected['structural_paths'])
+                    self.assertEqual(searched, expected.get('search_paths', []))
+                    self.assertEqual(duplicated, expected.get('duplicated_paths', []))
                     self.assertEqual(len(recorded.get('held', [])), expected['owner_questions'])
 
     def test_a_finding_reason_is_held_even_with_an_owner_approval_until_it_is_a_requirement(self):
@@ -599,6 +604,125 @@ class HeldFindingTests(unittest.TestCase):
             self.assertEqual(hunk['structural'], ['registration'])
             middleware, = hunks_of('x = 1\n', 'x = 1\nclass AuditMiddleware:\n    pass\n', patterns=patterns)
             self.assertEqual(middleware['structural'], [])
+
+
+SEARCH = {'checked': ['src/config.py:1 holds the limits'], 'found': 'The limits live in the config module.',
+          'decision': 'Reused: the value is a key of the existing config.'}
+
+
+class ExistingSourceTests(unittest.TestCase):
+    def test_new_constants_and_settings_need_a_search_record_and_a_changed_or_trivial_value_does_not(self):
+        for before, after, path, names in (
+                (None, 'export const MaxUploadSize = 50 * 1024 * 1024;\n', 'web/limits.ts', ['MaxUploadSize']),
+                ('x = 1\n', 'x = 1\nPAGE_SIZE = 25\n', 'src/paging.py', ['PAGE_SIZE']),
+                ('class A {\n}\n', 'class A {\n    private const string Lookup = "Domains";\n}\n', 'src/A.cs', ['Lookup']),
+                ('class O {\n}\n', 'class O {\n    public int MaxFileSizeKb { get; set; } = 51200;\n}\n', 'src/O.cs',
+                 ['MaxFileSizeKb']),
+                ('{\n  "Name": "app"\n}\n', '{\n  "Name": "app",\n  "MaxUploadKb": 51200\n}\n', 'appsettings.json',
+                 ['MaxUploadKb']),
+                ('LIMIT = 10\n', 'LIMIT = 50\n', 'src/limits.py', []),  # an existing value changed at its source
+                ('MAX_ITEMS = 10\n', 'MAX_ITEMS = SETTINGS["max_items"]\n', 'src/limits.py', []),
+                ('def f(items):\n    return items\n', 'def f(items):\n    count = 0\n    return items\n', 'src/f.py', []),
+                (None, 'PAGE_SIZE = 25\n', 'tests/test_paging.py', []), (None, 'width: 100;\n', 'web/app.css', [])):
+            with self.subTest(after=after):
+                hunk, = hunks_of(before, after, path, PATTERNS)
+                self.assertEqual(hunk['new_values'], names)
+                found = problems(hunk, IMPLEMENTS)
+                self.assertEqual(any('without a valid search record' in item for item in found), bool(names), found)
+                if names:
+                    self.assertEqual(problems(hunk, {**IMPLEMENTS, 'search': SEARCH}), [])
+
+    def test_the_search_record_names_the_places_checked_what_was_found_and_the_decision(self):
+        entry = {'hunk': 'a#1', **IMPLEMENTS}
+        justification.validate_ledger({'version': 1, 'entries': [{**entry, 'search': SEARCH}]})
+        for broken, needle in (({**SEARCH, 'checked': ['the config module']}, 'path:line'),
+                               ({**SEARCH, 'checked': []}, 'path:line'),
+                               ({key: value for key, value in SEARCH.items() if key != 'decision'}, 'decision'),
+                               ({**SEARCH, 'found': ' '}, 'search found')):
+            with self.subTest(needle=needle), self.assertRaisesRegex(ValueError, needle):
+                justification.validate_ledger({'version': 1, 'entries': [{**entry, 'search': broken}]})
+        hunk, = hunks_of('x = 1\n', 'x = 1\nPAGE_SIZE = 25\n', 'src/paging.py', PATTERNS)
+        found = problems(hunk, {**IMPLEMENTS, 'search': {**SEARCH, 'checked': ['nowhere']}})
+        self.assertTrue(any('path:line' in item for item in found), found)
+
+    def test_one_new_value_set_in_several_consumers_is_flagged_until_one_source_holds_it(self):
+        consumer = 'export class {0} {{\n  upload: FileInput;\n}}\n'
+        set_limit = 'export class {0} {{\n  upload: FileInput;\n\n  init(): void {{\n    this.upload.maxKb = {1};\n  }}\n}}\n'
+        def diff(value, constant='export const MAX_KB = 51200;\n', paths=('a/a.ts', 'b/b.ts')):
+            files = [(path, consumer.format('C' + str(n)), set_limit.format('C' + str(n), value))
+                     for n, path in enumerate(paths)]
+            return diff_hunks(files + ([('shared/limits.ts', None, constant)] if constant else []), PATTERNS)
+        hunks = diff('MAX_KB')
+        flagged = [hunk['path'] for hunk in hunks if hunk['duplicated_values']]
+        self.assertEqual(flagged, ['a/a.ts', 'b/b.ts'])
+        self.assertEqual(hunks[0]['duplicated_values'], ['maxKb = MAX_KB in 2 files'])
+        entries = {hunk['id']: {'hunk': hunk['id'], **IMPLEMENTS, 'search': SEARCH} for hunk in hunks}
+        found = justification.entry_problems(None, INTENT, entries, hunks[0], hunks)
+        self.assertTrue(any('repeats a new value' in item and 'shared component' in item for item in found), found)
+        entries[hunks[0]['id']]['owner_approval'] = APPROVAL
+        self.assertEqual(justification.entry_problems(None, INTENT, entries, hunks[0], hunks), [])
+        for case, hunks in (('a literal', diff('51200', None)), ('a type member', diff('Limits.MAX_KB'))):
+            with self.subTest(case=case):
+                self.assertEqual([hunk['path'] for hunk in hunks if hunk['duplicated_values']], ['a/a.ts', 'b/b.ts'])
+        for case, hunks in (('one consumer', diff('MAX_KB', paths=('a/a.ts',))),
+                            ('a settings read', diff('this.settings.maxKb', None)),
+                            ('an existing name', diff('DEFAULT_KB', None)),
+                            ('tests', diff('MAX_KB', paths=('tests/a.spec.ts', 'tests/b.spec.ts')))):
+            with self.subTest(case=case):
+                self.assertEqual([hunk['path'] for hunk in hunks if hunk['duplicated_values']], [])
+        environments = diff_hunks([(name, '{\n  "Name": "app"\n}\n', '{\n  "Name": "app",\n  "MaxKb": 51200\n}\n')
+                                   for name in ('appsettings.json', 'appsettings.Production.json')], PATTERNS)
+        self.assertEqual([hunk['duplicated_values'] for hunk in environments], [[], []])
+
+    def test_reading_one_new_value_in_several_places_is_not_a_repeated_default(self):
+        constant = ('src/limits.py', None, 'HTTP_TIMEOUT = 30\n')
+        def twice(before, after, names=('src/a.py', 'src/b.py'), extra=(constant,)):
+            return [hunk['path'] for hunk in diff_hunks([(name, before, after) for name in names] + list(extra), PATTERNS)
+                    if hunk['duplicated_values']]
+        cases = {'enum members': ('class State(Enum):\n    OPEN = 1\n', 'class State(Enum):\n    OPEN = 1\n    PENDING = 2\n'),
+                 'enum members with commas': ('enum State {\n    Open = 1,\n}\n', 'enum State {\n    Open = 1,\n    Pending = 2,\n}\n'),
+                 'keyword arguments': ('def f(client):\n    return client.get(\n        "/x",\n    )\n',
+                                       'def f(client):\n    return client.get(\n        "/x",\n        timeout=HTTP_TIMEOUT,\n    )\n'),
+                 'locals': ('void F() {\n}\n', 'void F() {\n    var limit = Limits.HTTP_TIMEOUT;\n}\n'),
+                 'typed locals': ('void F() {\n}\n', 'void F() {\n    int limit = HTTP_TIMEOUT;\n}\n'),
+                 'object entries': ('const a = {\n};\n', 'const a = {\n  timeout: HTTP_TIMEOUT,\n};\n')}
+        for case, (before, after) in cases.items():
+            with self.subTest(case=case):
+                self.assertEqual(twice(before, after), [])
+        for case, markup in (('a template binding', '<app-file-input [maxKb]="MAX_KB"></app-file-input>\n'),
+                             ('a JSX property', '<FileInput maxKb={MAX_KB} />\n')):
+            with self.subTest(case=case):
+                self.assertEqual(twice('<p>Upload</p>\n', '<p>Upload</p>\n' + markup, ('a/a.html', 'b/b.html'),
+                                       [('shared/limits.ts', None, 'export const MAX_KB = 51200;\n')]),
+                                 ['a/a.html', 'b/b.html'])
+        self.assertEqual(twice('<p>Upload</p>\n', '<p>Upload</p>\n<Grid xs={12} />\n', ('a/a.tsx', 'b/b.tsx'), ()), [])
+        # Braces in a code string are no binding: the same message naming the new value in two files is fine.
+        self.assertEqual(twice('def f(size):\n    return size\n',
+                               'def f(size):\n    raise ValueError(f"file too large: max={HTTP_TIMEOUT}")\n'), [])
+
+    def test_generated_migrations_are_exempt_and_long_lines_do_not_stall_the_patterns(self):
+        hunk, = hunks_of(None, 'max_length = 255\n', 'app/migrations/0002_size.py', PATTERNS)
+        self.assertEqual(hunk['new_values'], [])
+        hunk, = hunks_of(None, 'MaxLength = 256;\n', 'src/Data/Migrations/20250101_Size.cs', PATTERNS)
+        self.assertEqual(hunk['new_values'], [])
+        import time
+        from ase.review.hunks import ASSIGNED, BOUND, _value_name
+        lines = ['a:' + ' ' * 50000 + 'x', 'x = 5' + ' ' * 50000 + 'y', 'a: b' + ' |' * 20000 + ' x',
+                 'self.a = b' + ' ' * 50000 + ';x', '"' + 'a' * 50000 + '": 5' + ' ' * 50000 + 'x',
+                 'MAX_A' + ' ' * 50000 + 'x', '@a(' * 20000, 'a=' + '{' * 50000]
+        started = time.perf_counter()
+        for line in lines:
+            _value_name(PATTERNS['new_values'], line), ASSIGNED.match(line), BOUND.findall(line)
+        self.assertLess(time.perf_counter() - started, 2)
+
+    def test_project_config_can_replace_the_value_patterns(self):
+        with tempfile.TemporaryDirectory() as folder:
+            config = Path(folder) / '.devframework' / 'config.toml'
+            config.parent.mkdir()
+            config.write_text("[change_justification]\nnew_values = ['^\\s*limit\\((\\w+)']\n", encoding='utf-8')
+            patterns = load_patterns(folder)
+            hunk, = hunks_of('x = 1\n', 'x = 1\nlimit(uploads)\nPAGE_SIZE = 25\n', patterns=patterns)
+            self.assertEqual(hunk['new_values'], ['uploads'])
 
 
 class SessionSchemaTests(unittest.TestCase):

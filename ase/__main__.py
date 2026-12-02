@@ -614,7 +614,8 @@ def _justification_command(store, tasks, task, action, args):
     intent = task["contract"].get("intent") or {"requirements": []}
     entries = justification.current_entries(store, task_id, hunks)
     rows = [{"id": hunk["id"], "header": hunk["header"], "categories": hunk["categories"],
-             "structural": hunk.get("structural", []),
+             "structural": hunk.get("structural", []), "new_values": hunk.get("new_values", []),
+             "duplicated_values": hunk.get("duplicated_values", []),
              "removed": hunk["removed"][:20], "added": hunk["added"][:20],
              "ledger": entries.get(hunk["id"]),
              "problems": justification.entry_problems(store, intent, entries, hunk, hunks) if "intent" in task["contract"] else []}

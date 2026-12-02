@@ -9,7 +9,9 @@ hunk without a valid entry, and a hunk that touches an unchanged category withou
 approval. A finding the ticket did not name (`finding:` reason) is held: its hunk is blocked until
 reverted, and the ledger's `held` list carries it to the owner as a question with evidence and a
 recommendation. A new file, registration or global handler without an implements chain is named
-as such. Independent blind justification, hunk ablation and the skeptical-lead pass add
+as such. A hunk that introduces a value (a constant, a setting) records in its `search` where it looked for
+the value's existing source; the same new value set in several consumers is blocked until it is set once in the
+shared component or helper, or the owner approves. Independent blind justification, hunk ablation and the skeptical-lead pass add
 their own verdicts (see review/justification_sessions.py and review/ablation.py).
 Opt in with `change_justification: {"version": 1}`; new CLI tasks set it.
 """
@@ -36,6 +38,11 @@ HELD_FIELDS = ('finding', 'evidence', 'question', 'recommendation')
 # Held findings are owner questions for one task; more than this is a task to split, not a list to read.
 MAX_HELD = 20
 STRUCTURAL_NAMES = dict(zip(STRUCTURAL, ('a new file', 'a new registration', 'a new global handler')))
+# Where a hunk that introduces a value looked for its existing source: the places checked, what was found, and why
+# that source is reused or why there is none.
+SEARCH_FIELDS = ('checked', 'found', 'decision')
+# A search names the few places a reader checks; a longer list is a scan, not a decision.
+MAX_SEARCHED = 10
 # required_by links from a hunk to the hunk that implements a requirement; deeper chains hide scope growth.
 MAX_CHAIN_LINKS = 2
 # A `why` that only names a motive of its own is not a reason a lead can check against the ticket.
@@ -117,7 +124,7 @@ def validate_ledger(value):
         raise ValueError('Ledger entries must be a list of at most ' + str(MAX_ENTRIES))
     seen = set()
     for row in entries:
-        if (not isinstance(row, dict) or set(row) - {'hunk', 'reason', 'why', 'owner_approval', 'coverage_gap'}
+        if (not isinstance(row, dict) or set(row) - {'hunk', 'reason', 'why', 'owner_approval', 'coverage_gap', 'search'}
                 or not {'hunk', 'reason', 'why'} <= set(row) or not isinstance(row['hunk'], str) or row['hunk'] in seen):
             raise ValueError('Each ledger entry needs a unique hunk, a reason and why')
         seen.add(row['hunk'])
@@ -125,6 +132,8 @@ def validate_ledger(value):
             text(row[field], 'ledger ' + field, limit=MAX_TEXT_CHARACTERS)
         if 'coverage_gap' in row:
             text(row['coverage_gap'], 'ledger coverage_gap', limit=MAX_TEXT_CHARACTERS)
+        if 'search' in row:
+            validate_search(row['search'])
     held = value.get('held', [])
     if not isinstance(held, list) or len(held) > MAX_HELD:
         raise ValueError('Ledger held must be a list of at most ' + str(MAX_HELD) + ' findings')
@@ -143,6 +152,38 @@ def validate_ledger(value):
     return value
 
 
+def validate_search(value):
+    """A hunk's search for the existing source of a value it introduces."""
+    if not isinstance(value, dict) or set(value) != set(SEARCH_FIELDS):
+        raise ValueError('search holds checked (the places looked at, each path:line), found and decision')
+    checked = value['checked']
+    if (not isinstance(checked, list) or not 1 <= len(checked) <= MAX_SEARCHED
+            or not all(isinstance(item, str) and PATTERN_CITATION.search(item) for item in checked)):
+        raise ValueError('search checked lists 1 to ' + str(MAX_SEARCHED) + ' places, each citing path:line')
+    for field in ('found', 'decision'):
+        text(value[field], 'search ' + field, limit=MAX_TEXT_CHARACTERS)
+    return value
+
+
+def _values(store, hunk, entry):
+    """Problems of a hunk that introduces a value without a search record, or repeats a new value per consumer."""
+    problems = []
+    if hunk.get('new_values'):
+        try:
+            validate_search(entry.get('search'))
+        except ValueError as error:
+            problems.append('adds the value ' + ', '.join(hunk['new_values']) + ' without a valid search record (' + str(error)
+                            + '): before adding a value, look for its existing source (options or configuration classes, '
+                            'settings endpoints and services, shared components or helpers; a settings channel or options '
+                            'class that already carries values of this kind is that source, even before it carries this '
+                            'one) and record in the entry\'s search where you looked, what you found and why that source '
+                            'is reused or why there is none')
+    if hunk.get('duplicated_values') and _approval_problem(store, entry.get('owner_approval')) is not None:
+        problems.append('repeats a new value in several consumers (' + '; '.join(hunk['duplicated_values']) + '): set it '
+                        'once in the shared component or helper they use, or get owner_approval')
+    return problems
+
+
 def _structural(hunk):
     """The problem of a hunk that adds a file, registration or global handler without an implements chain."""
     kinds = [STRUCTURAL_NAMES[kind] for kind in hunk.get('structural') or [] if kind in STRUCTURAL_NAMES]
@@ -156,7 +197,7 @@ def entry_problems(store, intent, entries, hunk, hunks=None):
     """Why this hunk's ledger entry does not justify it ([] when it does). hunks: the whole current diff."""
     entry = entries.get(hunk['id'])
     if entry is None:
-        return ['no ledger entry'] + _structural(hunk)
+        return ['no ledger entry'] + _structural(hunk) + _values(store, hunk, {})
     problems = []
     why = entry['why'].strip()
     if len(why) > MAX_WHY_CHARACTERS or FREE_FORM_WHY.fullmatch(why):
@@ -165,6 +206,7 @@ def entry_problems(store, intent, entries, hunk, hunks=None):
         return problems + ['refactoring is done only when the owner asks for it (record that request as a requirement); revert this hunk and name the place as a suggestion in the report']
     if FINDING.match(entry['reason'].strip()):
         return problems + [HELD]
+    problems += _values(store, hunk, entry)
     requirements = {row['id']: row for row in intent['requirements']}
     reason, chain, implemented = entry['reason'].strip(), [hunk['id']], None
     while True:

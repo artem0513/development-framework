@@ -83,6 +83,17 @@ outside the repository or in an ignored folder (it is not part of the diff):
 ]}
 ```
 
+- A hunk that introduces a value (a named constant, or a setting, property or configuration key
+  bound to a number; `task hunks` lists them as `new_values`) records where you looked for the
+  value's existing source before adding it:
+  `"search": {"checked": ["src/Options/UploadOptions.cs:12 options class", "..."], "found": "...", "decision": "..."}`.
+  `checked` names the options or configuration classes, settings endpoints and services, and shared
+  components or helpers you read (each `path:line`); `found` says what holds such values today;
+  `decision` says why that source is reused or why there is none (a settings channel or options
+  class that already carries values of this kind is a source; only without one is a named
+  constant fine).
+  One new value set in each consumer of a shared component or helper (`duplicated_values`) is
+  blocked: set the default once in the shared one, or get `owner_approval`.
 - `implements:Rk`, or `required_by:<hunk>` with a chain that ends in `implements` within two
   links, through hunks of the current diff. Restructuring that a requirement's change needs is
   `required_by` the hunk it serves. A statement moved into a helper the diff extracts is not a
@@ -97,7 +108,12 @@ outside the repository or in an ignored folder (it is not part of the diff):
   ledger's `"held"` list as `{"finding", "evidence" (path:line), "question", "recommendation"}`.
   `ase task finish` puts it to the owner; record their reply as `owner_answer`, and a yes returns
   as a requirement. A defect the change introduces, an edge case the ticket names and tests of the
-  ticket's behaviour (`required_by` the hunk they test) stay in scope.
+  ticket's behaviour (`required_by` the hunk they test) stay in scope. Carrying a value the ticket
+  changes through the existing configuration or settings channel (options class, settings endpoint
+  and service, shared default) is ordinary in-ticket work, not a finding. Where such a channel or
+  options class already carries values of this kind, adding this value to it reuses that source,
+  even before it carries this one: it is neither a new mechanism nor "no source". Enforcement the
+  ticket did not name and the code did not have stays an owner question.
 - A hunk touching an unchanged category its requirement does not name needs `owner_approval`:
   `prompt:<id>` or `{"ref": "...", "quote": "the owner's exact words"}` (reported as not verified).
   A binary or otherwise unreadable whole-file change always needs one.
@@ -109,10 +125,11 @@ outside the repository or in an ignored folder (it is not part of the diff):
    entry; hunks in unchanged categories carry an approval. Heuristics: authorization attributes
    and role checks, visibility conditions, moved statements, signature and parameter changes,
    new exception types, shared-file globs; a new file, registration or global handler without an
-   implements chain is named as such. Tuned per project in `.devframework/config.toml`
+   implements chain is named as such; a new value without a search record, and one new value set
+   in several consumers, are blocked. Tuned per project in `.devframework/config.toml`
    under `[change_justification]`; never skipped. Keys (regular expressions unless noted):
    `access`, `access_predicates`, `conditions`, `visibility`, `signatures`, `definitions`,
-   `error_types`, `messages`, `statuses`, `registrations`, `global_handlers`; `shared_files` and
+   `error_types`, `messages`, `statuses`, `registrations`, `global_handlers`, `new_values`; `shared_files` and
    `ablation_links` (globs and folders);
    `similar_line_ratio` (0.5-1; 1 means only exact moves count as reordering); and the complexity
    counters `new_types`, `new_flags`, `new_conditions`, `new_endpoints`, `new_extension_points`.
