@@ -92,6 +92,12 @@ outside the repository or in an ignored folder (it is not part of the diff):
   is refused.
 - Rejected: "cleanup", "consistency", "while here", "improve", and anything that exists only to
   support another unrequested change.
+- A finding the ticket did not name (a new edge case, a defect, a broader mechanism) is held, not
+  implemented: a `finding:` reason is refused, the hunk is reverted and the finding goes into the
+  ledger's `"held"` list as `{"finding", "evidence" (path:line), "question", "recommendation"}`.
+  `ase task finish` puts it to the owner; record their reply as `owner_answer`, and a yes returns
+  as a requirement. A defect the change introduces, an edge case the ticket names and tests of the
+  ticket's behaviour (`required_by` the hunk they test) stay in scope.
 - A hunk touching an unchanged category its requirement does not name needs `owner_approval`:
   `prompt:<id>` or `{"ref": "...", "quote": "the owner's exact words"}` (reported as not verified).
   A binary or otherwise unreadable whole-file change always needs one.
@@ -102,10 +108,12 @@ outside the repository or in an ignored folder (it is not part of the diff):
 1. **Deterministic gate** (`ase` script, part of the whole-task gate): every hunk has a valid
    entry; hunks in unchanged categories carry an approval. Heuristics: authorization attributes
    and role checks, visibility conditions, moved statements, signature and parameter changes,
-   new exception types, shared-file globs. Tuned per project in `.devframework/config.toml`
+   new exception types, shared-file globs; a new file, registration or global handler without an
+   implements chain is named as such. Tuned per project in `.devframework/config.toml`
    under `[change_justification]`; never skipped. Keys (regular expressions unless noted):
    `access`, `access_predicates`, `conditions`, `visibility`, `signatures`, `definitions`,
-   `error_types`, `messages`, `statuses`; `shared_files` and `ablation_links` (globs and folders);
+   `error_types`, `messages`, `statuses`, `registrations`, `global_handlers`; `shared_files` and
+   `ablation_links` (globs and folders);
    `similar_line_ratio` (0.5-1; 1 means only exact moves count as reordering); and the complexity
    counters `new_types`, `new_flags`, `new_conditions`, `new_endpoints`, `new_extension_points`.
 2. **Blind reader** (session): explains each hunk from the ticket alone. `cannot justify`

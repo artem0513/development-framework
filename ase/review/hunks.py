@@ -2,7 +2,8 @@
 
 The engine is language-agnostic: categories are found by line patterns and path globs that a
 project can tune in `.devframework/config.toml` under `[change_justification]`. Detection only
-decides which hunks need an owner approval in the change ledger; it never approves anything.
+decides which hunks need an owner approval in the change ledger, and which add a file, a registration or a
+global handler (each needs an implements chain); it never approves anything.
 A false positive is resolved by an approval or by tuning the project patterns, never by a skip.
 """
 import difflib
@@ -60,7 +61,22 @@ DEFAULT_PATTERNS = {
     'shared_files': ['*ControllerBase*', '*BaseController*', '*controller_base*', '*base_controller*', '*/shared/*',
                      '*.guard.ts', '*/guards/*', '*/middleware/*', '*/Middleware/*', '*app.component.*', '*app.module.*',
                      '*app.config.*', '*app.routes.*'],
+    # Added lines that register something for the whole application: services, middleware, filters, providers.
+    'registrations': [r'\b[Ss]ervices\s*\.\s*Add\w*\s*[<(]', r'\.\s*Add(?:Scoped|Singleton|Transient|HostedService|DbContext)\w*\s*[<(]',
+                      r'\bapp\s*\.\s*[Uu]se\w*\s*[<(]', r'\.\s*Filters\s*\.\s*Add\w*\s*[<(]', r'\bbuilder\s*\.\s*Register\w*\s*[<(]',
+                      r'\bprovide[A-Z]\w*\s*\(', r'\{\s*provide\s*:', r'\.(?:register_blueprint|add_middleware|include_router)\s*\(',
+                      r'\badmin\s*\.\s*site\s*\.\s*register\s*\(', r'^\s*(?:MIDDLEWARE|INSTALLED_APPS)\s*\+?=', r'@receiver\s*\(',
+                      r'@Bean\b', r'\badd(?:Interceptors|Filters)\s*\('],
+    # Added lines that define or switch on a handler every request, query or error passes through.
+    'global_handlers': [r'\bI(?:Async)?(?:Action|Authorization|Exception|Resource|Result|Page)Filter\b',
+                        r'\b(?:Action|Exception|Result)FilterAttribute\b', r'\bI(?:Middleware|ExceptionHandler|StartupFilter)\b',
+                        r'\bHasQueryFilter\s*\(', r'\bHttpInterceptor(?:Fn)?\b', r'\bwithInterceptors\s*\(',
+                        r'\bimplements\s+(?:ErrorHandler|Filter|HandlerInterceptor)\b', r'\bextends\s+OncePerRequestFilter\b',
+                        r'@(?:Rest)?ControllerAdvice\b', r'@\w+\s*\.\s*(?:errorhandler|before_request|after_request|before_app_request|'
+                        r'exception_handler|middleware)\b', r'^\s*sys\s*\.\s*excepthook\s*=', r'\bclass\s+\w*Middleware\b'],
 }
+# What a hunk adds to the structure of the code base; without an implements chain it is flagged at the gate.
+STRUCTURAL = ('new_file', 'registration', 'global_handler')
 # Keywords that a definition pattern may capture as a name but that never name a function.
 NOT_NAMES = {'if', 'for', 'while', 'switch', 'catch', 'return', 'using', 'lock', 'foreach', 'with', 'elif', 'new'}
 
@@ -105,7 +121,7 @@ def opaque_hunk(path, before_hash, after_hash, patterns):
     shared = any(fnmatch.fnmatchcase(path, glob) or fnmatch.fnmatchcase('/' + path, glob) for glob in patterns['shared_files'])
     return {'id': path + '#' + digest[:HUNK_ID_DIGITS], 'path': path, 'header': '@@ whole file, not compared by line @@',
             'removed': [], 'added': [], 'opcodes': [], 'opaque': True, 'formatting_only': False,
-            'categories': ['shared_files'] if shared else []}
+            'categories': ['shared_files'] if shared else [], 'structural': ['new_file'] if before_hash is None else []}
 
 
 def file_hunks(path, before, after):
@@ -293,6 +309,11 @@ def categorize(hunks, patterns, *, new_file=False, before=None, after=None):
             found.add('shared_files')
         hunk['categories'] = sorted(found)
         hunk['formatting_only'] = not found and _layout(hunk['removed']) == _layout(hunk['added'])
+        kept = {line.strip() for line in hunk['removed']}
+        added = [line for line in hunk['added'] if line.strip() and line.strip() not in kept]
+        hunk['structural'] = [kind for kind, present in zip(STRUCTURAL, (
+            new_file, _matches(patterns.get('registrations', ()), added), _matches(patterns.get('global_handlers', ()), added)))
+            if present]
     return hunks
 
 

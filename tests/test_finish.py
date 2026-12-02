@@ -206,6 +206,20 @@ class FinishTests(unittest.TestCase):
                 self.assertEqual(bool(result['needs_owner_review']), not verified)
                 self.assertEqual('**Needs owner review**' in result['pr_body'], not verified)
 
+    def test_a_held_finding_is_put_to_the_owner_until_answered(self):
+        held = {'finding': 'A missing profile fails the handlers.', 'evidence': 'src/profile.py:2',
+                'question': 'Refuse such requests?', 'recommendation': 'A separate ticket.', 'answered': False}
+        answered = {**held, 'answered': True, 'verified': False, 'owner_answer': {'ref': 'chat:9', 'quote': 'Later.'}}
+        for row, status in ((held, 'REVIEW'), (answered, 'READY')):
+            gate = {'status': 'APPROVED', 'reasons': [], 'change_justification': {'held': [row]}}
+            with self.subTest(answered=row['answered']), patch('ase.finish.GateService.gate', return_value=gate):
+                result = finish(self.store, 't', 'main')
+                self.assertEqual(result['status'], status)
+                self.assertEqual(any('Refuse such requests?' in item and 'src/profile.py:2' in item
+                                     for item in result['needs_owner_review']), not row['answered'])
+                self.assertEqual(any('chat:9, owner-asserted, not verified' in item for item in result['owner_asserted']),
+                                 row['answered'])
+
     def test_asserted_plan_approval_is_surfaced(self):
         from ase.state import write_record
         binding = {key: self.task[key] for key in ('contract_hash', 'proposal_hash')}

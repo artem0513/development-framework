@@ -98,7 +98,20 @@ first parent), the lead's `review_items` and `allowed_commands` (Bash permission
   judging starts. Git options that read or write outside the copy are denied, and a post-run
   audit of the tool calls leaves out any run that reached a protected folder (the repositories,
   the output folder or another run). This is CLI permissions plus an audit, not a sandbox.
-  `check` and `run` refuse a ticket that quotes a merged line.
+  `check` and `run` refuse a ticket that quotes a merged line. The prompt says to implement the
+  recommended reading of an ambiguous ticket and write the question, and to report anything the
+  ticket does not ask for (a new edge case, a defect, a broader mechanism) without implementing it.
+- Real gate: the installed `ase` runtime runs its deterministic commands in the copy (`task quick`,
+  `create`, `discover`, `propose`, `revise`, `approve`, `status`, `gate`, `hunks`, `ledger`); those
+  that run commands or sessions (`task run`, `verify`, `ablate`, `finish`, lead reviews) do not, so the
+  harness records an approved task's baseline the way `task run` would. After the session the
+  version's own runtime runs its justification gate on the final diff (intent contract, ledger and
+  hunks, checked on the whole final diff, so edits made before the task was approved count as
+  unjustified) into `gate.json`. Each run says `gate: ran` or `gate: unavailable` (no runtime in that
+  commit, or a runtime that failed, listed in the report); reviewer sessions and ablation are recorded
+  as unavailable. A task whose runs differ in gate status, or where a gate failed, is "not comparable"
+  and left out of the overall verdict. A finding labelled with a requirement it does not implement
+  passes every deterministic check; only the blind reader, which does not run here, catches it.
 - Blind judge: a separate Claude session reads the ticket, the merged human diff, one candidate
   diff with the implementer's reply (its folder name removed) and a plain parent checkout, never
   the version. It scores solves, pattern, scope and regressions 0-2 each and grades fixed review

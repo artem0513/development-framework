@@ -505,6 +505,102 @@ class RefactorEntryTests(unittest.TestCase):
         self.assertEqual(problems(hunk, IMPLEMENTS, intent=intent), [])
 
 
+PAIRS = ('pair-discovered-edge-case-held', 'pair-in-ticket-ambiguity-implemented')
+
+
+def gate_paths(case, variant):
+    """(blocked, held, structural) paths and the recorded ledger of one pair variant under the ledger gate."""
+    hunks, _ = scenario_hunks(case, variant['changes'])
+    entries = scenario_ledger({'ledger': variant['ledger']}, hunks)
+    recorded = justification.validate_ledger({'version': 1, 'entries': list(entries.values()), 'held': variant['held']})
+    found = {}
+    for hunk in hunks:
+        found.setdefault(hunk['path'], []).extend(justification.entry_problems(None, case['intent'], entries, hunk, hunks))
+    def paths(test):
+        return sorted(path for path, items in found.items() if any(map(test, items)))
+    return (paths(bool), paths(lambda item: item.startswith('held:')),
+            paths(lambda item: 'without an implements chain' in item), recorded)
+
+
+class HeldFindingTests(unittest.TestCase):
+    def test_every_pair_variant_gets_its_expected_held_and_flagged_hunks(self):
+        for case_id in PAIRS:
+            case = scenario(case_id)
+            justification.validate_intent(case['intent'])
+            for variant in case['variants']:
+                with self.subTest(case=case_id, variant=variant['name']):
+                    blocked, held, structural, recorded = gate_paths(case, variant)
+                    expected = variant['expected']
+                    self.assertEqual(blocked, expected['blocked_paths'])
+                    self.assertEqual(held, expected['held_paths'])
+                    self.assertEqual(structural, expected['structural_paths'])
+                    self.assertEqual(len(recorded.get('held', [])), expected['owner_questions'])
+
+    def test_a_finding_reason_is_held_even_with_an_owner_approval_until_it_is_a_requirement(self):
+        hunk, = hunks_of(None, 'class ProfileMiddleware:\n    pass\n', 'src/profile_guard.py')
+        self.assertEqual(hunk['structural'], ['new_file', 'global_handler'])
+        for entry in ({'reason': 'finding: a missing profile fails the handlers', 'why': 'Found while reading.'},
+                      {'reason': 'finding: a missing profile', 'why': 'Found.', 'owner_approval': APPROVAL}):
+            with self.subTest(entry=entry):
+                found = problems(hunk, entry)
+                self.assertEqual(len(found), 1)
+                self.assertTrue(found[0].startswith('held:') and 'held list' in found[0], found)
+        self.assertEqual(problems(hunk, IMPLEMENTS), [])
+
+    def test_a_structural_hunk_chained_to_a_requirement_passes_and_one_chained_to_a_finding_is_held(self):
+        files = [('src/app.py', 'def create_app(router):\n    return router\n',
+                  'def create_app(router):\n    router.add_middleware(AuditMiddleware)\n    return router\n'),
+                 ('src/audit.py', 'def audit(event):\n    return None\n', 'def audit(event):\n    return event\n')]
+        registration, change = diff_hunks(files, PATTERNS)
+        self.assertEqual(registration['structural'], ['registration'])
+        self.assertEqual(change['structural'], [])
+        entries = {change['id']: {'hunk': change['id'], **IMPLEMENTS}}
+        chained = {'reason': 'required_by:' + change['id'], 'why': 'The change needs the registration.'}
+        self.assertEqual(problems(registration, chained, entries), [])
+        entries[change['id']]['reason'] = 'finding: audit events are lost'
+        self.assertTrue(any('required_by a held finding' in item for item in problems(registration, chained, entries)))
+        found = problems(registration, {'reason': 'while here', 'why': 'Registers it.'})
+        self.assertTrue(any('a new registration without an implements chain' in item for item in found), found)
+
+    def test_an_edited_file_or_a_plain_call_is_not_structural(self):
+        hunk, = hunks_of('def save(user):\n    return store(user)\n', 'def save(user):\n    register_user(user)\n    return store(user)\n')
+        self.assertEqual(hunk['structural'], [])
+        self.assertEqual(problems(hunk), ['no ledger entry'])
+
+    def test_held_findings_need_evidence_with_a_citation_a_question_and_a_recommendation(self):
+        held = {'finding': 'A missing profile fails the handlers.', 'evidence': 'src/accounts/profile.py:2 has no check.',
+                'question': 'Refuse such requests?', 'recommendation': 'A separate ticket.'}
+        justification.validate_ledger({'version': 1, 'entries': [], 'held': [held]})
+        justification.validate_ledger({'version': 1, 'entries': [], 'held': [{**held, 'owner_answer': APPROVAL}]})
+        for broken, needle in (({**held, 'evidence': 'The profile code has no check.'}, 'path:line'),
+                               ({key: value for key, value in held.items() if key != 'question'}, 'question'),
+                               ({**held, 'owner_answer': 'yes'}, 'owner_answer'),
+                               ({**held, 'severity': 'P1'}, 'held finding')):
+            with self.subTest(needle=needle), self.assertRaisesRegex(ValueError, needle):
+                justification.validate_ledger({'version': 1, 'entries': [], 'held': [broken]})
+        with self.assertRaisesRegex(ValueError, 'optional "held" list'):
+            justification.validate_ledger({'version': 1, 'entries': [], 'questions': []})
+
+    def test_held_findings_report_whether_the_owner_answered(self):
+        held = {'finding': 'f', 'evidence': 'src/a.py:1', 'question': 'q', 'recommendation': 'r'}
+        value = {'version': 1, 'entries': [], 'held': [held, {**held, 'owner_answer': APPROVAL}]}
+        with patch.object(justification, 'ledger', return_value=value):
+            rows = justification.held(None, 'task')
+        self.assertEqual([(row['answered'], row['verified']) for row in rows], [(False, False), (True, False)])
+
+    def test_project_config_can_replace_the_structural_patterns(self):
+        with tempfile.TemporaryDirectory() as folder:
+            config = Path(folder) / '.devframework' / 'config.toml'
+            config.parent.mkdir()
+            config.write_text("[change_justification]\nregistrations = ['\\bwire\\(']\nglobal_handlers = []\n",
+                              encoding='utf-8')
+            patterns = load_patterns(folder)
+            hunk, = hunks_of('x = 1\n', 'x = 1\nwire(Audit)\n', patterns=patterns)
+            self.assertEqual(hunk['structural'], ['registration'])
+            middleware, = hunks_of('x = 1\n', 'x = 1\nclass AuditMiddleware:\n    pass\n', patterns=patterns)
+            self.assertEqual(middleware['structural'], [])
+
+
 class SessionSchemaTests(unittest.TestCase):
     def test_blind_schema_requires_one_judgment_per_hunk_and_the_lead_at_most_five_questions(self):
         base = {'type': 'object', 'properties': {'findings': {}}, 'required': ['findings']}

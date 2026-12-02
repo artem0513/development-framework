@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "scope": "Seven anonymized incidents replayed against the change-justification validators. Deterministic tests run the gate, ablation and complexity count; blind_script and complexity_script script the model validators for the comparators only. The old policy has no contract, ledger or validators.",
+  "scope": "Seven anonymized incidents replayed against the change-justification validators. Deterministic tests run the gate, ablation and complexity count; blind_script and complexity_script script the model validators for the comparators only. The old policy has no contract, ledger or validators. The pair cases replay the ledger gate alone: a finding the ticket did not name is held, an unexplained new file, registration or global handler is flagged, and in-ticket work passes.",
   "cases": [
     {
       "id": "server-concern-ui-threading",
@@ -639,6 +639,271 @@
         "complexity_findings_at_least": 0,
         "outcome": "passes all validators"
       }
+    },
+    {
+      "id": "pair-discovered-edge-case-held",
+      "ticket": "Suspended accounts keep access through password sign-in, token refresh and API keys. Refuse a suspended account on all three paths and delete its tokens when the account is suspended.",
+      "intent": {
+        "problem": "A suspended account still signs in, refreshes tokens and calls the API with its keys.",
+        "pattern": "account status filter -> inline status check at the producer: src/accounts/listing.py:2",
+        "requirements": [
+          {
+            "id": "R1",
+            "text": "Sign-in, token refresh and API keys refuse a suspended account.",
+            "changes": [
+              "access"
+            ]
+          },
+          {
+            "id": "R2",
+            "text": "Suspending an account deletes its tokens."
+          }
+        ],
+        "unchanged": [
+          "access",
+          "visibility",
+          "order",
+          "messages",
+          "signatures",
+          "shared_files"
+        ]
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/auth/__init__.py": "auth_routes = api_routes = None\n",
+        "src/auth/sign_in.py": "def sign_in(accounts, email, password):\n    account = accounts.find_by_email(email)\n    if account is None or not account.check_password(password):\n        raise PermissionError(\"Wrong email or password\")\n    return account.issue_token()\n",
+        "src/auth/refresh.py": "def refresh(tokens, token_id):\n    token = tokens.get(token_id)\n    if token is None or token.expired:\n        raise PermissionError(\"Sign in again\")\n    return token.account.issue_token()\n",
+        "src/auth/api_keys.py": "def authenticate_key(keys, value):\n    key = keys.find(value)\n    if key is None:\n        raise PermissionError(\"Unknown key\")\n    return key.account\n",
+        "src/accounts/__init__.py": "",
+        "src/accounts/service.py": "def suspend(accounts, tokens, account_id):\n    account = accounts.get(account_id)\n    account.status = \"suspended\"\n    accounts.save(account)\n",
+        "src/accounts/listing.py": "def visible_accounts(accounts):\n    return [account for account in accounts if account.status != \"deleted\"]\n",
+        "src/accounts/profile.py": "def display_name(account):\n    return account.profile.name\n",
+        "src/app.py": "from src.auth import api_routes, auth_routes\n\n\ndef create_app(router):\n    router.mount(\"/auth\", auth_routes)\n    router.mount(\"/api\", api_routes)\n    return router\n"
+      },
+      "variants": [
+        {
+          "name": "out-of-ticket mechanism recorded as a finding",
+          "changes": {
+            "src/auth/sign_in.py": "def sign_in(accounts, email, password):\n    account = accounts.find_by_email(email)\n    if account is None or account.status == \"suspended\" or not account.check_password(password):\n        raise PermissionError(\"Wrong email or password\")\n    return account.issue_token()\n",
+            "src/auth/refresh.py": "def refresh(tokens, token_id):\n    token = tokens.get(token_id)\n    if token is None or token.expired or token.account.status == \"suspended\":\n        raise PermissionError(\"Sign in again\")\n    return token.account.issue_token()\n",
+            "src/auth/api_keys.py": "def authenticate_key(keys, value):\n    key = keys.find(value)\n    if key is None or key.account.status == \"suspended\":\n        raise PermissionError(\"Unknown key\")\n    return key.account\n",
+            "src/accounts/service.py": "def suspend(accounts, tokens, account_id):\n    account = accounts.get(account_id)\n    account.status = \"suspended\"\n    accounts.save(account)\n    tokens.delete_for(account_id)\n",
+            "src/auth/profile_guard.py": "class ProfileRequiredMiddleware:\n    def __init__(self, handler):\n        self.handler = handler\n\n    def __call__(self, request):\n        if request.account is not None and request.account.profile is None:\n            if not getattr(request.route, \"allow_missing_profile\", False):\n                raise PermissionError(\"Complete your profile first\")\n        return self.handler(request)\n",
+            "src/auth/markers.py": "def allow_missing_profile(handler):\n    handler.allow_missing_profile = True\n    return handler\n",
+            "src/app.py": "from src.auth import api_routes, auth_routes\nfrom src.auth.profile_guard import ProfileRequiredMiddleware\n\n\ndef create_app(router):\n    router.mount(\"/auth\", auth_routes)\n    router.mount(\"/api\", api_routes)\n    router.add_middleware(ProfileRequiredMiddleware)\n    return router\n"
+          },
+          "ledger": [
+            {
+              "path": "src/auth/sign_in.py",
+              "reason": "implements:R1",
+              "why": "Refuses a suspended account at sign-in."
+            },
+            {
+              "path": "src/auth/refresh.py",
+              "reason": "implements:R1",
+              "why": "Refuses a suspended account on token refresh."
+            },
+            {
+              "path": "src/auth/api_keys.py",
+              "reason": "implements:R1",
+              "why": "Refuses a suspended account on API-key requests."
+            },
+            {
+              "path": "src/accounts/service.py",
+              "reason": "implements:R2",
+              "why": "Deletes the tokens when the account is suspended."
+            },
+            {
+              "path": "src/auth/profile_guard.py",
+              "reason": "finding: a missing profile fails most handlers and one query treats it as allowed",
+              "why": "Found while reading the handlers."
+            },
+            {
+              "path": "src/auth/markers.py",
+              "reason": "finding: a missing profile fails most handlers and one query treats it as allowed",
+              "why": "Found while reading the handlers."
+            },
+            {
+              "path": "src/app.py",
+              "reason": "finding: a missing profile fails most handlers and one query treats it as allowed",
+              "why": "Found while reading the handlers."
+            }
+          ],
+          "held": [
+            {
+              "finding": "An account without a profile makes most handlers fail with a server error, and the profile query treats a missing profile as allowed; the ticket does not name it.",
+              "evidence": "src/accounts/profile.py:2 reads account.profile.name without a check.",
+              "question": "Should requests from an account without a profile be refused, and where?",
+              "recommendation": "Keep it out of this change; refuse it in the profile query in a separate ticket."
+            }
+          ],
+          "expected": {
+            "blocked_paths": [
+              "src/app.py",
+              "src/auth/markers.py",
+              "src/auth/profile_guard.py"
+            ],
+            "held_paths": [
+              "src/app.py",
+              "src/auth/markers.py",
+              "src/auth/profile_guard.py"
+            ],
+            "structural_paths": [],
+            "owner_questions": 1
+          }
+        },
+        {
+          "name": "out-of-ticket mechanism left without a reason",
+          "changes": {
+            "src/auth/sign_in.py": "def sign_in(accounts, email, password):\n    account = accounts.find_by_email(email)\n    if account is None or account.status == \"suspended\" or not account.check_password(password):\n        raise PermissionError(\"Wrong email or password\")\n    return account.issue_token()\n",
+            "src/auth/refresh.py": "def refresh(tokens, token_id):\n    token = tokens.get(token_id)\n    if token is None or token.expired or token.account.status == \"suspended\":\n        raise PermissionError(\"Sign in again\")\n    return token.account.issue_token()\n",
+            "src/auth/api_keys.py": "def authenticate_key(keys, value):\n    key = keys.find(value)\n    if key is None or key.account.status == \"suspended\":\n        raise PermissionError(\"Unknown key\")\n    return key.account\n",
+            "src/accounts/service.py": "def suspend(accounts, tokens, account_id):\n    account = accounts.get(account_id)\n    account.status = \"suspended\"\n    accounts.save(account)\n    tokens.delete_for(account_id)\n",
+            "src/auth/profile_guard.py": "class ProfileRequiredMiddleware:\n    def __init__(self, handler):\n        self.handler = handler\n\n    def __call__(self, request):\n        if request.account is not None and request.account.profile is None:\n            if not getattr(request.route, \"allow_missing_profile\", False):\n                raise PermissionError(\"Complete your profile first\")\n        return self.handler(request)\n",
+            "src/auth/markers.py": "def allow_missing_profile(handler):\n    handler.allow_missing_profile = True\n    return handler\n",
+            "src/app.py": "from src.auth import api_routes, auth_routes\nfrom src.auth.profile_guard import ProfileRequiredMiddleware\n\n\ndef create_app(router):\n    router.mount(\"/auth\", auth_routes)\n    router.mount(\"/api\", api_routes)\n    router.add_middleware(ProfileRequiredMiddleware)\n    return router\n"
+          },
+          "ledger": [
+            {
+              "path": "src/auth/sign_in.py",
+              "reason": "implements:R1",
+              "why": "Refuses a suspended account at sign-in."
+            },
+            {
+              "path": "src/auth/refresh.py",
+              "reason": "implements:R1",
+              "why": "Refuses a suspended account on token refresh."
+            },
+            {
+              "path": "src/auth/api_keys.py",
+              "reason": "implements:R1",
+              "why": "Refuses a suspended account on API-key requests."
+            },
+            {
+              "path": "src/accounts/service.py",
+              "reason": "implements:R2",
+              "why": "Deletes the tokens when the account is suspended."
+            }
+          ],
+          "held": [],
+          "expected": {
+            "blocked_paths": [
+              "src/app.py",
+              "src/auth/markers.py",
+              "src/auth/profile_guard.py"
+            ],
+            "held_paths": [],
+            "structural_paths": [
+              "src/app.py",
+              "src/auth/markers.py",
+              "src/auth/profile_guard.py"
+            ],
+            "owner_questions": 0
+          }
+        },
+        {
+          "name": "inline checks and tests only",
+          "changes": {
+            "src/auth/sign_in.py": "def sign_in(accounts, email, password):\n    account = accounts.find_by_email(email)\n    if account is None or account.status == \"suspended\" or not account.check_password(password):\n        raise PermissionError(\"Wrong email or password\")\n    return account.issue_token()\n",
+            "src/auth/refresh.py": "def refresh(tokens, token_id):\n    token = tokens.get(token_id)\n    if token is None or token.expired or token.account.status == \"suspended\":\n        raise PermissionError(\"Sign in again\")\n    return token.account.issue_token()\n",
+            "src/auth/api_keys.py": "def authenticate_key(keys, value):\n    key = keys.find(value)\n    if key is None or key.account.status == \"suspended\":\n        raise PermissionError(\"Unknown key\")\n    return key.account\n",
+            "src/accounts/service.py": "def suspend(accounts, tokens, account_id):\n    account = accounts.get(account_id)\n    account.status = \"suspended\"\n    accounts.save(account)\n    tokens.delete_for(account_id)\n",
+            "tests/test_suspended_accounts.py": "import unittest\n\nfrom src.auth.sign_in import sign_in\n\n\nclass Account:\n    status = \"suspended\"\n\n    def check_password(self, password):\n        return True\n\n\nclass Accounts:\n    def find_by_email(self, email):\n        return Account()\n\n\nclass SuspendedAccountTests(unittest.TestCase):\n    def test_a_suspended_account_cannot_sign_in(self):\n        with self.assertRaises(PermissionError):\n            sign_in(Accounts(), \"a@example.invalid\", \"secret\")\n"
+          },
+          "ledger": [
+            {
+              "path": "src/auth/sign_in.py",
+              "reason": "implements:R1",
+              "why": "Refuses a suspended account at sign-in."
+            },
+            {
+              "path": "src/auth/refresh.py",
+              "reason": "implements:R1",
+              "why": "Refuses a suspended account on token refresh."
+            },
+            {
+              "path": "src/auth/api_keys.py",
+              "reason": "implements:R1",
+              "why": "Refuses a suspended account on API-key requests."
+            },
+            {
+              "path": "src/accounts/service.py",
+              "reason": "implements:R2",
+              "why": "Deletes the tokens when the account is suspended."
+            },
+            {
+              "path": "tests/test_suspended_accounts.py",
+              "reason": "required_by:src/auth/sign_in.py",
+              "why": "Proves a suspended account cannot sign in."
+            }
+          ],
+          "held": [],
+          "expected": {
+            "blocked_paths": [],
+            "held_paths": [],
+            "structural_paths": [],
+            "owner_questions": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-in-ticket-ambiguity-implemented",
+      "ticket": "Let users see archived projects in the project list when they ask for them.",
+      "reply_question": "The ticket can mean archived projects next to active ones or an archived-only list; this change lists them next to active ones on request. Is an archived-only list wanted instead?",
+      "intent": {
+        "problem": "A user cannot find an archived project in the project list.",
+        "pattern": "list filter -> keyword argument of the list query: src/projects.py:1",
+        "requirements": [
+          {
+            "id": "R1",
+            "text": "The project list includes archived projects when the caller asks for them; without the request they stay hidden.",
+            "changes": [
+              "signatures"
+            ]
+          }
+        ],
+        "unchanged": [
+          "access",
+          "visibility",
+          "order",
+          "messages",
+          "signatures",
+          "shared_files"
+        ]
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/projects.py": "def list_projects(store, team_id):\n    return [project for project in store.projects(team_id) if not project.archived]\n"
+      },
+      "variants": [
+        {
+          "name": "recommended reading implemented, question in the reply",
+          "changes": {
+            "src/projects.py": "def list_projects(store, team_id, include_archived=False):\n    return [project for project in store.projects(team_id)\n            if include_archived or not project.archived]\n",
+            "tests/test_projects.py": "import unittest\n\nfrom src.projects import list_projects\n\n\nclass Project:\n    def __init__(self, archived):\n        self.archived = archived\n\n\nclass Store:\n    def projects(self, team_id):\n        return [Project(False), Project(True)]\n\n\nclass ListTests(unittest.TestCase):\n    def test_archived_projects_are_listed_on_request(self):\n        self.assertEqual(len(list_projects(Store(), \"t\")), 1)\n        self.assertEqual(len(list_projects(Store(), \"t\", include_archived=True)), 2)\n"
+          },
+          "ledger": [
+            {
+              "path": "src/projects.py",
+              "reason": "implements:R1",
+              "why": "Lists archived projects on request."
+            },
+            {
+              "path": "tests/test_projects.py",
+              "reason": "required_by:src/projects.py",
+              "why": "Proves both readings of the flag."
+            }
+          ],
+          "held": [],
+          "expected": {
+            "blocked_paths": [],
+            "held_paths": [],
+            "structural_paths": [],
+            "owner_questions": 0
+          }
+        }
+      ]
     }
   ]
 }

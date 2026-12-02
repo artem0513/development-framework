@@ -394,7 +394,8 @@ def parser():
     dispose.add_argument("--owner-quote", help="Owner's exact words when prompt capture is unavailable (reported as not verified)")
     hunks = task.add_parser("hunks", help="List current diff hunks with stable ids, detected categories and ledger status")
     hunks.add_argument("task_id")
-    ledger = task.add_parser("ledger", help="Record the change ledger: one reason per hunk (implements:Rk or required_by:<hunk>)")
+    ledger = task.add_parser("ledger", help="Record the change ledger: one reason per hunk (implements:Rk or required_by:<hunk>) "
+                             "and the findings held for the owner")
     ledger.add_argument("task_id")
     ledger.add_argument("--file", required=True, help="Ledger JSON outside the repository or in an ignored folder")
     ablate = task.add_parser("ablate", help="Revert each ledger chain in a disposable copy and rerun the acceptance checks")
@@ -613,12 +614,14 @@ def _justification_command(store, tasks, task, action, args):
     intent = task["contract"].get("intent") or {"requirements": []}
     entries = justification.current_entries(store, task_id, hunks)
     rows = [{"id": hunk["id"], "header": hunk["header"], "categories": hunk["categories"],
+             "structural": hunk.get("structural", []),
              "removed": hunk["removed"][:20], "added": hunk["added"][:20],
              "ledger": entries.get(hunk["id"]),
              "problems": justification.entry_problems(store, intent, entries, hunk, hunks) if "intent" in task["contract"] else []}
             for hunk in hunks]
     stale = sorted({row["hunk"] for row in justification.ledger(store, task_id)["entries"]} - set(entries))
-    return {"task_id": task_id, "hunks": rows, "problems": problems, "stale_ledger_entries": stale}
+    return {"task_id": task_id, "hunks": rows, "problems": problems, "stale_ledger_entries": stale,
+            "held": justification.held(store, task_id)}
 
 
 def _new_contract(path):

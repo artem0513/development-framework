@@ -236,6 +236,15 @@ def finish(store, task_id, base, *, allow_protected=False, allow_large=False, al
                           + override_owner['user_message_ref'] + '); confirm them')
     unverified = [approval['user_message_ref'] for approval in approvals if approval.get('provenance') != 'captured_prompt']
     asserted.extend('Plan approval by owner (' + ref + ', ' + _basis(False) + ')' for ref in unverified)
+    # Findings the ticket did not name stay out of the change until the owner answers them.
+    for row in (gate.get('change_justification') or {}).get('held') or []:
+        if row.get('answered'):
+            answer = row['owner_answer']
+            asserted.append('Held finding answered by owner (' + (answer if isinstance(answer, str) else answer['ref'])
+                            + ', ' + _basis(row.get('verified')) + '): ' + row['finding'])
+        else:
+            review.append('Held for your decision, not in this change: ' + row['finding'] + ' Question: ' + row['question']
+                          + ' Evidence: ' + row['evidence'] + ' Recommendation: ' + row['recommendation'])
     report = {'task': task, 'quality_gate': gate, 'usage': task_usage(store, task_id)}
     body = render(report)
     ci_line = f"ci-check against {base} (merge-base {fork[:12]}): {check['status']}"

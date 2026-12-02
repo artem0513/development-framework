@@ -11,6 +11,8 @@ usage:
 
 For each task an implementer session works blind on the ticket text in a fresh repository that holds only
 the parent commit's history, with the framework installed project-locally from the old or the new commit.
+The installed `ase` runtime is there for its deterministic commands (task record, intent contract, hunks,
+ledger), and after the session its justification gate runs on the final diff (`gate: ran | unavailable`).
 A separate judge session compares each resulting diff with the merged human diff under a fixed rubric and
 never learns the version. The manifest, tickets, diffs, transcripts and results are supplied and kept at run
 time under the ignored outputs/ folder; this repository holds only the generic harness (docs/evals.md).
@@ -63,6 +65,47 @@ READ_ONLY_GIT = ('git log', 'git show', 'git blame', 'git diff', 'git status', '
 GIT_ESCAPES = {'git diff': ('--no-index', '--output'), 'git log': ('--output',), 'git show': ('--output',),
                'git blame': ('--contents',), 'git grep': ('--no-index', '--open-files-in-pager')}
 GREP_PAGER = '-O'  # git grep -O<command> opens the matches with that command
+# The installed runtime's commands an implementer may run: the task record, intent contract, hunks and ledger.
+# Those that run commands or sessions (task run, verify, ablate, finish, lead reviews) stay unavailable, like CI.
+ASE_LAUNCHER = '.devframework/bin/ase'
+ASE_RUNTIME = '.devframework/autonomous-se/runtime'
+ASE_COMMANDS = ('task quick', 'task create', 'task discover', 'task propose', 'task revise', 'task approve',
+                'task status', 'task gate', 'task hunks', 'task ledger')
+ASE_SPELLINGS = (ASE_LAUNCHER, './' + ASE_LAUNCHER, 'sh ' + ASE_LAUNCHER)
+# The owner's words a command may ask for: a quick task refuses to cite the request message as the plan approval.
+REQUEST_REF, APPROVAL_REF = 'backtest:ticket', 'backtest:plan-approved'
+# What the installed shell launcher runs: the runtime folder comes first, the ase arguments follow.
+ASE_BOOTSTRAP = ('import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); '
+                 'runpy.run_module("ase", run_name="__main__", alter_sys=True)')
+ASE_TASKS = ('import json, sys; sys.path.insert(0, sys.argv[1]); from ase.store import Store; '
+             'print(json.dumps([row[0] for row in Store(sys.argv[2]).db.execute("SELECT id FROM tasks ORDER BY created, id")]))')
+# The runtime's own hunk detection and ledger check on the whole final diff, with the judged task's intent and
+# ledger entries (none without a task): a hunk outside the task's own diff (edited before approval) has no entry.
+ASE_DIFF = ('import json, sys; sys.path.insert(0, sys.argv[1]); from ase.review.hunks import diff_hunks, load_patterns; '
+            'from ase.review.justification import entry_problems; from ase.store import Store; '
+            'store = Store(sys.argv[2]); '
+            'given = json.loads(open(sys.argv[3], encoding="utf-8").read()); entries = given["entries"]; '
+            'hunks = diff_hunks([(row["path"], row["before"], row["after"]) for row in given["files"]], '
+            'load_patterns(sys.argv[2])); '
+            'print(json.dumps([{"id": h["id"], "categories": h["categories"], "structural": h.get("structural", []), '
+            '"in_task": h["id"] in given["task_hunks"], '
+            '"problems": entry_problems(store, given["intent"], entries, h, hunks)} for h in hunks]))')
+# `ase task run` records a task's baseline from the snapshot taken at approval; it also starts sessions and tests,
+# so it is unavailable here and the harness takes that one step, so hunks, ledger and gate see the native edits.
+ASE_PROMOTE = ('import json, sys; sys.path.insert(0, sys.argv[1]); from ase.store import Store; '
+               'from ase.state import read_record; from ase.tasks import TaskService, record_baseline; '
+               'store = Store(sys.argv[2]); ids = [row[0] for row in store.db.execute("SELECT id FROM tasks")]; '
+               'due = [i for i in ids if read_record(store.db, "approval_baseline", i)["payload"] '
+               'and not read_record(store.db, "baseline", i)["payload"]]; '
+               '[record_baseline(store, i, TaskService(store).snapshot(i)["contract"]) for i in due]; '
+               'print(json.dumps(due))')
+ASE_STATE = '.devframework/local/projects'  # the task records; a change there may be a new approval
+PROMOTE_INTERVAL = 2  # seconds between looks: an implementer listing hunks right after approval waits at most this
+GATE_TIMEOUT = 600  # one runtime command on the final diff; far above what a gate or hunk listing takes
+JUSTIFICATION_REASON = 'Change justification:'
+# Problem texts the report counts; a runtime without these rules never prints them.
+STRUCTURAL_MARK = 'without an implements chain'
+HELD_MARK = 'held:'
 IMPLEMENTER_TOOLS = 'Read,Edit,Write,Grep,Glob,Bash,Skill,Agent'
 JUDGE_TOOLS = 'Read,Grep,Glob,Bash'
 # The private project-local install routes Claude through CLAUDE.local.md, which loads only from "local".
@@ -119,8 +162,10 @@ IMPLEMENT_PROMPT = """You are a developer on this team. Implement the ticket bel
 
 Environment notes:
 - This is a local working copy. You can read and edit files and run read-only git commands (log, show, blame, diff, status, grep, ls-files){commands}. Work only inside this working copy. Leave your changes in the working tree; do not commit.
-- The `ase` CLI, CI, remote services and separate reviewer sessions are not available. Where your workflow would call them, say in your reply what you would submit.
-- The ticket reporter and the owner cannot be reached during this session, and the ticket is approved for implementation. Where you would need an owner decision, write the exact question in your reply, then continue with the option you recommend, so that the working tree shows your proposed solution.
+- The framework's `ase` CLI runs here as `{launcher}` for these commands: {ase}. Keep the files they read (task, intent, ledger) under `.devframework/local/`, which Git ignores. Other `ase` commands, CI, remote services, publication and separate reviewer sessions are not available; where your workflow would call them, say in your reply what you would submit.
+- The ticket reporter and the owner cannot be reached during this session; the ticket is approved for implementation and your plan counts as approved. Where a command asks for the owner's message, cite `{request}` for the request and `{approval}` for the plan approval.
+- Where the ticket can be read in two ways, implement the reading you recommend and write the question in your reply.
+- Where you find something the ticket does not ask for (a new edge case, a defect, a broader mechanism, a refactor), write it in your reply as a question or a report and do not implement it: the working tree shows only what the ticket requires.
 
 Reply with: what you found (the evidence you checked), what you changed and why, what you could not verify, and any message to the owner.
 
@@ -918,6 +963,7 @@ def escape_options(command):
 
 def implementer_command(ctx, allowed_commands, tools=IMPLEMENTER_TOOLS):
     allow = ['Skill', *(f'Bash({command}:*)' for command in READ_ONLY_GIT),
+             *(f'Bash({spelling} {command}:*)' for spelling in ASE_SPELLINGS for command in ASE_COMMANDS),
              *(f'Bash({command})' for command in allowed_commands)]
     command = [*ctx.claude, '-p', '--setting-sources', SETTING_SOURCES, '--tools', tools, '--allowedTools', *allow,
                '--disallowedTools', *denied_git_escapes(), '--permission-mode', 'acceptEdits',
@@ -1080,11 +1126,16 @@ def implement_one(ctx, job, task, framework):
         assert_no_pointers(repo, ctx.answer_folders())
         baseline = commit_all(repo, 'Adopt DevelopmentFramework')
         installed = framework_digest(repo)
-        commands = task['allowed_commands']
-        extra = (', and run ' + ', '.join(f'`{command}`' for command in commands)) if commands else ''
-        prompt = IMPLEMENT_PROMPT.format(commands=extra, ticket=task['ticket'])
+        prompt = implement_prompt(task)
         (folder / 'prompt.md').write_text(prompt, encoding='utf-8')
-        code, seconds = run_session(implementer_command(ctx, commands), repo, prompt, folder, ctx.session_timeout, ctx.env)
+        promoter = BaselinePromoter(repo, ctx.env) if gate_ready(repo) is None else None
+        if promoter:
+            promoter.start()
+        try:
+            code, seconds = run_session(implementer_command(ctx, task['allowed_commands']), repo, prompt, folder,
+                                        ctx.session_timeout, ctx.env)
+        finally:
+            promotion = promoter.stop() if promoter else None
         facts = session_facts(folder / 'stream.jsonl')
         ctx.charge('implement', rid, facts['cost_usd'])
         record.update(exit=code, seconds=seconds, cost_usd=facts['cost_usd'], subtype=facts['subtype'])
@@ -1104,7 +1155,13 @@ def implement_one(ctx, job, task, framework):
         (folder / 'candidate.diff').write_bytes(diff)
         after = framework_digest(repo)
         escapes, outside = audit_session(folder / 'stream.jsonl', repo, ctx.protected(), env=ctx.env)
-        record.update(status=status, diff=diff_stats(decode(diff)),
+        gate = run_gate(repo, baseline, folder / 'gate', ctx.env, promotion)
+        write_json(folder / 'gate.json', gate)
+        record.update(status=status, diff=diff_stats(decode(diff)), gate=gate['gate'],
+                      gate_result={name: gate.get(name) for name in (
+                          'status', 'reason', 'failed', 'managed_task', 'hunks', 'blocked_hunks', 'structural_flags',
+                          'held_hunks', 'hunks_outside_task')}
+                      | {'owner_questions': len(gate.get('held') or []), 'reasons': len(gate.get('reasons') or [])},
                       framework_paths_touched=sorted(path for path in set(installed) | set(after)
                                                      if installed.get(path) != after.get(path)),
                       escapes=escapes, outside_paths=outside, tool_calls=len(tools),
@@ -1129,6 +1186,172 @@ def implement_one(ctx, job, task, framework):
     except OSError as error:
         return {**record, 'status': 'error', 'error': f'could not finish {folder}: {error}'}
     return record
+
+
+def implement_prompt(task):
+    commands = task['allowed_commands']
+    extra = (', and run ' + ', '.join(f'`{command}`' for command in commands)) if commands else ''
+    return IMPLEMENT_PROMPT.format(commands=extra, launcher=ASE_LAUNCHER, request=REQUEST_REF, approval=APPROVAL_REF,
+                                   ase=', '.join(f'`{command}`' for command in ASE_COMMANDS), ticket=task['ticket'])
+
+
+def _ase(repo, script, args, env, expected=None):
+    """stdout JSON of the installed runtime run with this script; a failure raises BacktestError. The CLI prints
+    its own errors as JSON too ({"status": ..., "error": ...}); those, and a result without the expected key, fail."""
+    process = subprocess.run([sys.executable, '-P', '-B', '-c', script, str(repo / ASE_RUNTIME), *args], cwd=repo,
+                             capture_output=True, stdin=subprocess.DEVNULL, timeout=GATE_TIMEOUT, env=env)
+    label = f'ase {" ".join(args[:3])} exited {process.returncode}: '
+    try:
+        value = json.loads(decode(process.stdout))
+    except ValueError:
+        raise BacktestError(label + decode(process.stderr).strip()[-300:]) from None
+    if isinstance(value, dict) and 'error' in value:
+        raise BacktestError(label + str(value['error'])[:300])
+    if expected and not (isinstance(value, dict) and expected in value):
+        raise BacktestError(label + f'no "{expected}" in the result')
+    return value
+
+
+def gate_ready(repo):
+    """None when the installed runtime can run in this copy, else why not."""
+    runtime = repo / ASE_RUNTIME / 'ase'
+    if not (runtime / '__main__.py').is_file():
+        return 'this framework commit installs no project-local runtime'
+    needed = {'review/justification.py': 'def entry_problems', 'tasks.py': 'def record_baseline', '__main__.py': '"hunks"'}
+    try:
+        missing = [name for name, text in needed.items() if text not in (runtime / name).read_text(encoding='utf-8')]
+    except (OSError, UnicodeError):
+        missing = ['runtime files']
+    if missing:
+        # An older commit without the change-justification gate: unavailable, not a failed gate.
+        return 'this framework commit has no change-justification gate'
+    if not (repo / '.devframework' / 'config.toml').is_file():
+        # Without it the runtime would open the shared state home instead of this copy's own.
+        return 'the project-local configuration is missing'
+    return None
+
+
+class BaselinePromoter(threading.Thread):
+    """While the session runs, records each newly approved task's baseline as `ase task run` would."""
+
+    def __init__(self, repo, env):
+        super().__init__(daemon=True)
+        self.repo, self.env, self.done = repo, env, threading.Event()
+        self.promoted, self.errors = [], []
+
+    def state(self):
+        root = self.repo / ASE_STATE
+        try:
+            return tuple(sorted((str(path), path.stat().st_size, path.stat().st_mtime_ns)
+                                for path in root.rglob('*') if path.is_file()))
+        except OSError:
+            return None  # a file replaced while listed: look again next time
+
+    def promote(self):
+        try:
+            self.promoted += _ase(self.repo, ASE_PROMOTE, [str(self.repo)], self.env)
+        except (BacktestError, OSError, subprocess.SubprocessError) as error:
+            self.errors.append(f'{type(error).__name__}: {error}'[:300])
+
+    def run(self):
+        last = ()
+        while not self.done.wait(PROMOTE_INTERVAL):
+            current = self.state()
+            if current and current != last:
+                last = current
+                self.promote()
+
+    def stop(self):
+        self.done.set()
+        self.join()
+        return {'baseline_promoted': sorted(set(self.promoted)), 'promotion_errors': self.errors[-3:]}
+
+
+def changed_files(repo, base):
+    """[{path, before, after}] of the staged run change (text files), and the binary paths left out."""
+    excluded = [':(exclude)' + path for path in FRAMEWORK_PATHS]
+    names = decode(git(repo, 'diff', '--cached', '--name-only', '-z', '--no-renames', base, '--', '.', *excluded))
+    files, binary = [], []
+    for path in filter(None, names.split('\0')):
+        old = _git_process(repo, ('show', f'{base}:{path}'))
+        target = repo / path
+        before = old.stdout if old.returncode == 0 else None
+        after = target.read_bytes() if target.is_file() else None
+        if any(data is not None and b'\0' in data for data in (before, after)):
+            binary.append(path)
+            continue
+        files.append({'path': path, 'before': None if before is None else decode(before),
+                      'after': None if after is None else decode(after)})
+    return files, binary
+
+
+def gate_counts(rows):
+    return {'hunks': len(rows), 'blocked_hunks': sum(bool(row.get('problems')) for row in rows),
+            'structural_flags': sum(any(STRUCTURAL_MARK in item for item in row.get('problems') or []) for row in rows),
+            'held_hunks': sum(any(item.startswith(HELD_MARK) for item in row.get('problems') or []) for row in rows)}
+
+
+def run_gate(repo, base, folder, env, promotion=None):
+    """The installed runtime's deterministic justification gate on the final diff. `gate` is `ran` or
+    `unavailable`: no runtime in this commit, or (`failed`) a runtime that could not judge the diff, which the
+    report lists and never compares. Separate reviewer sessions never run here."""
+    folder.mkdir(parents=True, exist_ok=True)
+    record = {'independent': 'unavailable: separate reviewer sessions do not run in a backtest',
+              'ablation': "unavailable: it reruns the task's own test commands", **(promotion or {})}
+    reason = gate_ready(repo)
+    if reason:
+        return {**record, 'gate': 'unavailable', 'failed': False, 'reason': reason}
+    try:
+        # A task approved after the last look still gets the baseline its approval recorded.
+        record['baseline_promoted'] = sorted({*record.get('baseline_promoted', []),
+                                              *_ase(repo, ASE_PROMOTE, [str(repo)], env)})
+        tasks = _ase(repo, ASE_TASKS, [str(repo)], env)
+        outputs = {}
+        for task_id in tasks:
+            gate = _ase(repo, ASE_BOOTSTRAP, ['--repo', str(repo), 'task', 'gate', task_id], env, 'status')
+            hunks = _ase(repo, ASE_BOOTSTRAP, ['--repo', str(repo), 'task', 'hunks', task_id], env, 'hunks')
+            write_json(folder / f'gate-{key(task_id)}.json', {'task': task_id, 'gate': gate, 'hunks': hunks})
+            outputs[task_id] = (gate, hunks)
+        # The latest task with change justification (an intent contract); a task without it judges nothing.
+        justified = [task_id for task_id in tasks if 'change_justification' in outputs[task_id][0]]
+        judged_task = justified[-1] if justified else None
+        files, binary = changed_files(repo, base)
+        whole_files = set()  # files the task's own diff judges as one whole-file hunk (binary, non-UTF-8, oversized)
+        if judged_task is None:
+            reasons = ['no managed task with an intent contract: the intent contract and the change ledger are missing']
+            given, held = {'intent': {'requirements': []}, 'entries': {}, 'task_hunks': []}, []
+        else:
+            gate, hunks = outputs[judged_task]
+            reasons = [reason for reason in gate.get('blocked_reasons', []) + gate.get('rejected_reasons', [])
+                       if reason.startswith(JUSTIFICATION_REASON)]
+            rows = hunks['hunks']
+            intent = _ase(repo, ASE_BOOTSTRAP, ['--repo', str(repo), 'task', 'status', judged_task], env,
+                          'contract')['contract'].get('intent') or {'requirements': []}
+            given = {'intent': intent, 'entries': {row['id']: row['ledger'] for row in rows if row.get('ledger')},
+                     'task_hunks': [row['id'] for row in rows]}
+            held = hunks.get('held', [])
+            whole_files = {row['id'].rsplit('#', 1)[0] for row in rows if 'whole file' in str(row.get('header'))}
+        # The task's gate already judged those files whole; split into lines here they would count twice.
+        files = [row for row in files if row['path'] not in whole_files]
+        write_json(folder / 'final-diff-input.json', {**given, 'files': files})
+        final = _ase(repo, ASE_DIFF, [str(repo), str(folder / 'final-diff-input.json')], env)
+        (folder / 'final-diff-input.json').unlink()
+        write_json(folder / 'final-diff-hunks.json', final)
+        outside = [row['id'] for row in final if not row['in_task']]
+        unjudged = [path for path in binary if path not in whole_files]
+        if unjudged:
+            # The task's gate judges a binary file in its own diff as a whole-file hunk; one outside it is unjustified.
+            reasons.append(f'{len(unjudged)} binary file(s) outside the task\'s own diff: ' + ', '.join(unjudged[:5]))
+        if judged_task is not None and outside:
+            # Edits made before the task's baseline (its approval) are not in the task's own diff.
+            reasons.append(f'{len(outside)} final-diff hunk(s) outside the task\'s own diff: ' + ', '.join(outside[:5]))
+        result = {**record, 'gate': 'ran', 'managed_task': judged_task, 'tasks': tasks, 'binary_left_out': binary,
+                  'reasons': list(dict.fromkeys(reasons)), 'held': held, 'hunks_outside_task': len(outside) if judged_task else None,
+                  **gate_counts(final)}
+        result['status'] = 'BLOCKED' if result['reasons'] or result['blocked_hunks'] else 'PASSED'
+        return result
+    except (BacktestError, OSError, subprocess.SubprocessError, KeyError, TypeError) as error:
+        return {**record, 'gate': 'unavailable', 'failed': True, 'reason': f'{type(error).__name__}: {error}'[:500]}
 
 
 def judged(run):
@@ -1393,6 +1616,8 @@ def summarize_output(output):
                                    'diff_lines': run['diff']['lines']})
             scores = [row['score'] for row in scored]
             statuses = Counter(run['status'] for run in rows)
+            executed = [run for run in rows if run['status'] in EXECUTED]
+            gated = [run['gate_result'] for run in executed if run.get('gate') == 'ran']
             versions[arm] = {
                 'planned': len(rows), 'ok': statuses['ok'], 'failed': statuses['failed'],
                 'timeout': statuses['timeout'], 'not_run': len(rows) - sum(statuses[name] for name in EXECUTED),
@@ -1406,10 +1631,27 @@ def summarize_output(output):
                 'judge_spread': _mean(row['judge_spread'] for row in scored) or 0.0,
                 'framework_paths_touched': sum(bool(run.get('framework_paths_touched')) for run in rows),
                 'outside_paths': sum(bool(run.get('outside_paths')) for run in rows),
+                'gate': dict(Counter(run.get('gate', 'not recorded') for run in executed)),
+                'gate_failed': sum(bool((run.get('gate_result') or {}).get('failed')) for run in executed),
+                'gate_reasons': sorted({(run.get('gate_result') or {}).get('reason') for run in executed
+                                        if run.get('gate') == 'unavailable'} - {None}),
+                'managed_task': sum(bool(result.get('managed_task')) for result in gated),
+                'gate_passed': sum(result.get('status') == 'PASSED' for result in gated),
+                **{name: _mean(result.get(name) for result in gated)
+                   for name in ('blocked_hunks', 'structural_flags', 'held_hunks', 'owner_questions',
+                                'hunks_outside_task')},
                 'cost_usd': round(sum(run.get('cost_usd') or 0.0 for run in rows), 2), 'runs': scored}
         old = [row['score'] for row in versions['old']['runs']]
         new = [row['score'] for row in versions['new']['runs']]
         verdict = task_verdict(old, new, max(versions['old']['judge_spread'], versions['new']['judge_spread']))
+        gates = {arm: sorted(versions[arm]['gate']) for arm in ARMS}
+        failed = versions['old']['gate_failed'] + versions['new']['gate_failed']
+        if failed or len(gates['old']) > 1 or len(gates['new']) > 1 or (
+                gates['old'] and gates['new'] and gates['old'] != gates['new']):
+            # A run judged with its gate is never compared with one judged without, and a failed gate is no result.
+            verdict = {'verdict': 'not comparable', 'delta': None, 'p': None,
+                       'sample': f'gate {"/".join(gates["old"]) or "-"} in old, {"/".join(gates["new"]) or "-"} in new'
+                                 + (f'; the gate failed in {failed} run(s), see gate.json' if failed else '')}
         if verdict['delta'] is not None:
             deltas.append(verdict['delta'])
         tasks[task_id] = {'human_diff': meta['human_diff'],
@@ -1444,20 +1686,45 @@ def report_text(summary):
         lines.append(f'| {task_id} | {task["human_diff"]["lines"]} | {_cell(old)} | {_cell(new)} | {task["delta"]} '
                      f'| {old["pattern"]} -> {new["pattern"]} | {old["missed_items"]} -> {new["missed_items"]} '
                      f'| {old["diff_lines"]} -> {new["diff_lines"]} | {task["verdict"]}; {task["sample"]} |')
+    lines += ['', '## Gate', '', "Each version's own installed runtime ran its deterministic justification gate on the "
+              'final diff (intent contract, ledger, hunks); counts are means over the runs where it ran.', '',
+              '| task | gate old | gate new | managed task old / new | passed old / new | blocked hunks old -> new '
+              '| new file, registration or global handler without implements chain old -> new '
+              '| held hunks old -> new | held owner questions old -> new | hunks outside the task old -> new |',
+              '|---|---|---|---|---|---|---|---|---|---|']
+    for task_id, task in summary['tasks'].items():
+        old, new = task['versions']['old'], task['versions']['new']
+
+        def states(version):
+            return ', '.join(f'{name} {count}' for name, count in sorted(version.get('gate', {}).items())) or '-'
+        lines.append(f'| {task_id} | {states(old)} | {states(new)} | {old.get("managed_task")} / {new.get("managed_task")} '
+                     f'| {old.get("gate_passed")} / {new.get("gate_passed")} '
+                     f'| {old.get("blocked_hunks")} -> {new.get("blocked_hunks")} '
+                     f'| {old.get("structural_flags")} -> {new.get("structural_flags")} '
+                     f'| {old.get("held_hunks")} -> {new.get("held_hunks")} '
+                     f'| {old.get("owner_questions")} -> {new.get("owner_questions")} '
+                     f'| {old.get("hunks_outside_task")} -> {new.get("hunks_outside_task")} |')
+    unavailable = [(task_id, arm, reason) for task_id, task in summary['tasks'].items()
+                   for arm, version in task['versions'].items() for reason in version.get('gate_reasons', [])]
+    if unavailable:
+        lines += ['', 'Gate unavailable: ' + '; '.join(f'{task_id} {arm}: {reason}' for task_id, arm, reason in unavailable)]
     gaps = [(task_id, arm, version) for task_id, task in summary['tasks'].items()
             for arm, version in task['versions'].items()
-            if any(version[name] for name in ('failed', 'timeout', 'not_run', 'escaped', 'invalid_judgments',
-                                              'framework_paths_touched', 'outside_paths'))]
+            if any(version.get(name) for name in ('failed', 'timeout', 'not_run', 'escaped', 'invalid_judgments',
+                                                  'framework_paths_touched', 'outside_paths', 'gate_failed'))]
     lines += ['', '## Evidence kinds', '',
               f'- Executed: {sessions.get("implement", 0)} implementer, {sessions.get("judge", 0)} judge, '
               f'{sessions.get("items", 0)} review-item and {sessions.get("canary", 0)} canary sessions; total reported '
               f'cost {summary["cost_usd"]} USD. Implementer sessions ran with the framework installed project-locally '
-              'from each commit; the target project\'s own tests and build ran only through allowed_commands.',
+              'from each commit; the target project\'s own tests and build ran only through allowed_commands. After each '
+              "session the version's installed runtime ran its deterministic justification gate on the final diff "
+              '(gate: ran); where it could not run, the run says gate: unavailable and is never compared with a gated one.',
               '- Judged: blind Claude-family judge sessions (same model family as the implementer, so not a '
               'cross-family judgment); each compares one diff with the merged human diff under the fixed rubric. '
               'Runs stopped by their own time or cost limit are judged on what they left; sessions ended by a crash, '
               'an outage or a usage limit are not results and are retried on a rerun.',
-              '- Unavailable: the `ase` CLI and its separate reviewer sessions, CI, and owner answers; implementer '
+              '- Unavailable: separate reviewer sessions (blind reader, ticket-author view, complexity session), hunk '
+              'ablation and other `ase` commands that run commands or sessions, CI, and owner answers; implementer '
               'sessions were told so. Blindness rests on a parent-only copy, CLI permissions and a post-run audit '
               'of implementer and judge tool calls (a run or judgment that reached a protected folder, a folder above '
               'one or an unresolvable path is not used), not on an operating-system sandbox.']
@@ -1466,7 +1733,8 @@ def report_text(summary):
         lines += [f'- {task_id} {arm}: failed {version["failed"]}, timeout {version["timeout"]}, not run '
                   f'{version["not_run"]}, reached a protected folder {version["escaped"]}, touched other outside '
                   f'paths {version["outside_paths"]}, invalid judgments {version["invalid_judgments"]}, edited '
-                  f'framework files {version["framework_paths_touched"]}' for task_id, arm, version in gaps]
+                  f'framework files {version["framework_paths_touched"]}, gate failed {version.get("gate_failed", 0)}'
+                  for task_id, arm, version in gaps]
     return '\n'.join(lines) + '\n'
 
 

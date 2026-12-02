@@ -6,7 +6,10 @@ change; approval binds it like the rest of the contract. During
 implementation the change ledger maps each hunk id to `implements:Rk` or `required_by:<hunk>`
 with one sentence of why. The gate recomputes the hunks from the actual diff and blocks a
 hunk without a valid entry, and a hunk that touches an unchanged category without an owner
-approval. Independent blind justification, hunk ablation and the skeptical-lead pass add
+approval. A finding the ticket did not name (`finding:` reason) is held: its hunk is blocked until
+reverted, and the ledger's `held` list carries it to the owner as a question with evidence and a
+recommendation. A new file, registration or global handler without an implements chain is named
+as such. Independent blind justification, hunk ablation and the skeptical-lead pass add
 their own verdicts (see review/justification_sessions.py and review/ablation.py).
 Opt in with `change_justification: {"version": 1}`; new CLI tasks set it.
 """
@@ -14,7 +17,8 @@ import re
 
 from ..profiles import has_software
 from ..state import read_record, text
-from .hunks import CATEGORIES
+from .hunks import CATEGORIES, STRUCTURAL
+from .justification_sessions import PATTERN_CITATION
 
 POLICY = {'version': 1}
 LEDGER_KIND = 'justification_ledger'
@@ -23,6 +27,15 @@ IMPLEMENTS = re.compile(r'implements:(R[1-9]\d{0,2})')
 REQUIRED_BY = re.compile(r'required_by:(\S+#[0-9a-f]+(?:\.\d+)?)')
 # Refactoring happens only on the owner's request, recorded as a requirement; this reason is refused with that advice.
 REFACTOR = re.compile(r'refactor\b')
+# A finding the ticket did not name (a new edge case, a defect, a broader mechanism) goes to the owner as a question.
+FINDING = re.compile(r'finding\b')
+HELD = ('held: a finding the ticket did not name stays out of this diff; revert this hunk and record it in the ledger\'s '
+        'held list (finding, evidence with path:line, question, recommendation) for the owner; it returns only as a '
+        'requirement after the owner\'s recorded answer')
+HELD_FIELDS = ('finding', 'evidence', 'question', 'recommendation')
+# Held findings are owner questions for one task; more than this is a task to split, not a list to read.
+MAX_HELD = 20
+STRUCTURAL_NAMES = dict(zip(STRUCTURAL, ('a new file', 'a new registration', 'a new global handler')))
 # required_by links from a hunk to the hunk that implements a requirement; deeper chains hide scope growth.
 MAX_CHAIN_LINKS = 2
 # A `why` that only names a motive of its own is not a reason a lead can check against the ticket.
@@ -96,8 +109,9 @@ def _approval_problem(store, approval):
 
 def validate_ledger(value):
     """Structure only; reasons and chains are judged against the current diff by `ledger_gate`."""
-    if not isinstance(value, dict) or set(value) != {'version', 'entries'} or value['version'] != 1:
-        raise ValueError('The change ledger is {"version": 1, "entries": [...]}')
+    if (not isinstance(value, dict) or not {'version', 'entries'} <= set(value) <= {'version', 'entries', 'held'}
+            or value['version'] != 1):
+        raise ValueError('The change ledger is {"version": 1, "entries": [...]} with an optional "held" list')
     entries = value['entries']
     if not isinstance(entries, list) or len(entries) > MAX_ENTRIES:
         raise ValueError('Ledger entries must be a list of at most ' + str(MAX_ENTRIES))
@@ -111,20 +125,46 @@ def validate_ledger(value):
             text(row[field], 'ledger ' + field, limit=MAX_TEXT_CHARACTERS)
         if 'coverage_gap' in row:
             text(row['coverage_gap'], 'ledger coverage_gap', limit=MAX_TEXT_CHARACTERS)
+    held = value.get('held', [])
+    if not isinstance(held, list) or len(held) > MAX_HELD:
+        raise ValueError('Ledger held must be a list of at most ' + str(MAX_HELD) + ' findings')
+    for row in held:
+        if not isinstance(row, dict) or not set(HELD_FIELDS) <= set(row) <= {*HELD_FIELDS, 'owner_answer'}:
+            raise ValueError('Each held finding needs finding, evidence, question and recommendation '
+                             '(and owner_answer once the owner answered)')
+        for field in HELD_FIELDS:
+            text(row[field], 'held ' + field, limit=MAX_TEXT_CHARACTERS)
+        if not PATTERN_CITATION.search(row['evidence']):
+            raise ValueError('Held evidence cites the code it is about as path:line')
+        answer = row.get('owner_answer')
+        if answer is not None and not (isinstance(answer, str) and answer.startswith('prompt:')
+                                       or isinstance(answer, dict) and set(answer) == {'ref', 'quote'}):
+            raise ValueError('owner_answer must be prompt:<id> or {"ref": ..., "quote": the owner\'s exact words}')
     return value
+
+
+def _structural(hunk):
+    """The problem of a hunk that adds a file, registration or global handler without an implements chain."""
+    kinds = [STRUCTURAL_NAMES[kind] for kind in hunk.get('structural') or [] if kind in STRUCTURAL_NAMES]
+    if not kinds:
+        return []
+    return ['adds ' + ', '.join(kinds) + ' without an implements chain: trace it to the requirement it implements, or '
+            'if it handles something the ticket did not name, revert it and hold it as an owner question']
 
 
 def entry_problems(store, intent, entries, hunk, hunks=None):
     """Why this hunk's ledger entry does not justify it ([] when it does). hunks: the whole current diff."""
     entry = entries.get(hunk['id'])
     if entry is None:
-        return ['no ledger entry']
+        return ['no ledger entry'] + _structural(hunk)
     problems = []
     why = entry['why'].strip()
     if len(why) > MAX_WHY_CHARACTERS or FREE_FORM_WHY.fullmatch(why):
         problems.append('why must be one concrete sentence a lead can check against the ticket')
     if REFACTOR.match(entry['reason'].strip()):
         return problems + ['refactoring is done only when the owner asks for it (record that request as a requirement); revert this hunk and name the place as a suggestion in the report']
+    if FINDING.match(entry['reason'].strip()):
+        return problems + [HELD]
     requirements = {row['id']: row for row in intent['requirements']}
     reason, chain, implemented = entry['reason'].strip(), [hunk['id']], None
     while True:
@@ -136,6 +176,9 @@ def entry_problems(store, intent, entries, hunk, hunks=None):
                 implemented = None
             break
         match = REQUIRED_BY.fullmatch(reason)
+        if not match and FINDING.match(reason):
+            problems.append('required_by a held finding (' + chain[-1] + '): revert this hunk with it')
+            break
         if not match:
             problems.append('reason must be implements:Rk or required_by:<hunk id>, not "' + reason[:80] + '"')
             break
@@ -151,6 +194,8 @@ def entry_problems(store, intent, entries, hunk, hunks=None):
             problems.append('required_by names a hunk that is not in the current diff or has no ledger entry: ' + target)
             break
         reason = entries[target]['reason'].strip()
+    if implemented is None:
+        problems += _structural(hunk)
     allowed = set(requirements[implemented].get('changes', [])) if implemented else set()
     needing = [name for name in hunk['categories'] if name not in allowed]
     if hunk.get('opaque') and _approval_problem(store, entry.get('owner_approval')) is not None:
@@ -181,6 +226,16 @@ def chain_root(entries, hunk_id):
 
 def ledger(store, task_id):
     return (read_record(store.db, LEDGER_KIND, task_id)['payload'] or {}).get('ledger') or {'version': 1, 'entries': []}
+
+
+def held(store, task_id):
+    """The findings held for the owner, each with whether an owner answer is recorded and a captured prompt backs it."""
+    rows = []
+    for row in ledger(store, task_id).get('held') or []:
+        answer = row.get('owner_answer')
+        answered = answer is not None and _approval_problem(store, answer) is None
+        rows.append({**row, 'answered': answered, 'verified': answered and isinstance(answer, str)})
+    return rows
 
 
 def current_entries(store, task_id, hunks):
@@ -281,7 +336,7 @@ def justification_gate(store, contract, task_id, current, baseline, source):
     blocked += ablation_blocked
     rejected = []
     report = {'hunks': [hunk['id'] for hunk in hunks], 'coverage_gaps': gaps, 'author_questions': [],
-              'new_things': totals, 'approvals': approvals(store, hunks, entries),
+              'new_things': totals, 'approvals': approvals(store, hunks, entries), 'held': held(store, task_id),
               'note': 'Ablation is relative to the task\'s own tests; author answers and quote-only approvals are '
                       'implementer-recorded claims, reported for the human reviewer.'}
     keys = {purpose: sessions.key(task_id, None, purpose) for purpose in sessions.PURPOSES}

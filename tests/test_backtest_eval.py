@@ -1,13 +1,15 @@
 """The real-task backtest harness (scripts/eval/backtest.py) on synthetic repositories with a fake Claude CLI.
 
 No model is called: a stand-in CLI edits files and returns judge results, and a stand-in framework installs a
-marker. The tests check the blind setup (parent history only, no merged commit, no version in the judge
-packet), the install of each framework commit, diff collection, scoring, verdicts and the input checks."""
+marker (and, for a gated commit, a copy of this repository's runtime). The tests check the blind setup (parent
+history only, no merged commit, no version in the judge packet), the install of each framework commit, diff
+collection, the post-run gate, scoring, verdicts and the input checks."""
 import contextlib
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,7 +22,7 @@ sys.path.insert(0, str(ROOT / 'scripts' / 'eval'))
 import backtest  # noqa: E402
 
 INSTALLER = '''
-import argparse, json, pathlib
+import argparse, json, pathlib, shutil
 parser = argparse.ArgumentParser()
 parser.add_argument('--project'); parser.add_argument('--project-local', action='store_true')
 parser.add_argument('--target', action='append')
@@ -34,7 +36,16 @@ skill = root / '.claude' / 'skills' / 'demo' / 'SKILL.md'
 skill.parent.mkdir(parents=True, exist_ok=True)
 skill.write_text(version)
 with (root / '.git' / 'info' / 'exclude').open('a') as stream:
-    stream.write('/CLAUDE.local.md\\n/.claude/skills/demo/\\n')
+    stream.write('/CLAUDE.local.md\\n/.claude/skills/demo/\\n/.devframework/\\n')
+runtime = pathlib.Path(__file__).resolve().parents[1].joinpath('RUNTIME')
+if runtime.is_file():
+    # A gated commit installs a real runtime, its project-local configuration and the state ignore rule.
+    home = root / '.devframework'
+    shutil.copytree(runtime.read_text().strip(), home / 'autonomous-se' / 'runtime' / 'ase',
+                    ignore=shutil.ignore_patterns('__pycache__'))
+    (home / 'config.toml').write_text('schema_version = 1\\nmode = "project-local"\\ntargets = ["claude"]\\n'
+                                      'timezone = "local"\\nlog_retention_days = 30\\n')
+    (home / '.gitignore').write_text('/local/\\n')
 print(json.dumps({'targets': args.target, 'update_status': 'COMPLETE', 'doctor': {'failing': [], 'unavailable': []},
                   'instruction_files': {'claude': str(instructions)}}))
 '''
@@ -89,11 +100,47 @@ else:
               'parent_session_variable': 'CLAUDE_CODE_SESSION_ID' in os.environ,
               'auto_memory_disabled': os.environ.get('CLAUDE_CODE_DISABLE_AUTO_MEMORY') == '1'})
         target = pathlib.Path('app/limits.py')
+        runtime = pathlib.Path('.devframework/autonomous-se/runtime')
+        if os.environ.get('FAKE_ASE') and runtime.is_dir():
+            boot = ('import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); '
+                    'runpy.run_module("ase", run_name="__main__", alter_sys=True)')
+
+            def ase(*words):
+                done = subprocess.run([sys.executable, '-P', '-B', '-c', boot, str(runtime), *words],
+                                      capture_output=True, text=True)
+                return json.loads(done.stdout or 'null')
+            local = pathlib.Path('.devframework/local')
+            local.mkdir(parents=True, exist_ok=True)
+            (local / 'intent.json').write_text(json.dumps({
+                'problem': 'Users hit the item limit of 10 through every entry point.',
+                'requirements': [{'id': 'R1', 'text': 'The item limit is 50 everywhere.'}],
+                'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files']}))
+            quick = ase('task', 'quick', '--id', 'limit', '--request', 'Raise the item limit to 50.', '--resource', 'app',
+                        '--test', 'python -m unittest', '--summary', 'Read the limit from the settings.',
+                        '--user-message-ref', 'backtest:ticket', '--intent', '.devframework/local/intent.json')
+            ase('task', 'approve', 'limit', '--proposal-hash', quick['proposal_hash'], '--stage', 'implement',
+                '--user-message-ref', 'backtest:plan-approved')
         if version == 'new':
             target.write_text('from app.settings import SETTINGS\\nMAX_ITEMS = SETTINGS["max_items"]\\n')
             pathlib.Path('app/settings.py').write_text('SETTINGS = {"max_items": 50}\\n')
         else:
             target.write_text('MAX_ITEMS = 50\\n')
+        if os.environ.get('FAKE_ASE') and runtime.is_dir():
+            pathlib.Path('app/limit_middleware.py').write_text('class LimitMiddleware:\\n    pass\\n')
+            import time
+            for _ in range(200):  # the harness records the approved task's baseline within a moment
+                listed = ase('task', 'hunks', 'limit')
+                if listed and listed['hunks']:
+                    break
+                time.sleep(0.1)
+            ids = {row['id'].split('#')[0]: row['id'] for row in listed['hunks']}
+            (local / 'ledger.json').write_text(json.dumps({'version': 1, 'entries': [
+                {'hunk': ids['app/limits.py'], 'reason': 'implements:R1', 'why': 'Reads the limit from the settings.'},
+                {'hunk': ids['app/settings.py'], 'reason': 'implements:R1', 'why': 'Sets the limit to 50.'},
+                {'hunk': ids['app/limit_middleware.py'], 'reason': 'finding: oversized requests', 'why': 'Found while reading.'}],
+                'held': [{'finding': 'Oversized requests are not refused.', 'evidence': 'api/handler.py:1 imports the limit only.',
+                          'question': 'Refuse oversized requests?', 'recommendation': 'A separate ticket.'}]}))
+            ase('task', 'ledger', 'limit', '--file', '.devframework/local/ledger.json')
         if os.environ.get('FAKE_TOUCH_ARM') == version:
             pathlib.Path('.claude/skills/demo/SKILL.md').write_text('edited by the run')
         print(json.dumps({'type': 'assistant', 'message': {'content': [
@@ -131,6 +178,7 @@ class Fixture:
         self.framework = self.root / 'framework'
         self.old = self.commit(self.framework, {'VERSION': 'old\n', 'scripts/install.py': INSTALLER}, 'Old policy')
         self.new = self.commit(self.framework, {'VERSION': 'new\n'}, 'New policy')
+        self.gated = self.commit(self.framework, {'RUNTIME': str(ROOT / 'ase') + '\n'}, 'New policy with a runtime')
         self.cli = self.root / 'fake_claude.py'
         self.cli.write_text(FAKE_CLI, encoding='utf-8')
         self.log = self.root / 'fake-log'
@@ -212,9 +260,10 @@ class BacktestEndToEnd(unittest.TestCase):
             self.assertFalse(row['parent_session_variable'])
             self.assertTrue(row['auto_memory_disabled'])
             self.assertFalse(backtest.inside(row['cwd'], self.fx.target))
+            # The first part is the command's random temporary folder; the harness names everything below it.
+            named = Path(*Path(row['cwd']).relative_to(self.work).parts[1:]).as_posix()
             for secret in ('t1', 't2', self.fx.old, self.fx.new):
-                self.assertNotIn(secret, Path(row['cwd']).relative_to(self.work).as_posix(),
-                                 'task ids and commits stay out of session paths')
+                self.assertNotIn(secret, named, 'task ids and commits stay out of session paths')
         runs = self.runs()
         self.assertEqual(len(runs), 8)
         for rid, run in runs.items():
@@ -321,6 +370,55 @@ class BacktestEndToEnd(unittest.TestCase):
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.summary()['tasks']['t1']['delta'], 0.0)
 
+    def test_the_gate_runs_on_the_final_diff_and_a_version_without_it_is_not_compared(self):
+        manifest = self.fx.manifest([{'id': 't1', 'ticket': TICKET, 'merged': self.fx.merged}])
+        shared = self.fx.root / 'shared-state-home'
+        with mock.patch.dict(os.environ, {'ASE_HOME': str(shared)}):
+            code, out, err = run_main('run', '--manifest', manifest, '--old', self.fx.old, '--new', self.fx.gated,
+                                      '--runs', 1, '--judges', 1, '--output', self.output, '--work-root', self.work,
+                                      '--claude', self.fx.cli, '--framework-source', self.fx.framework)
+        self.assertEqual(code, 0, out + err)
+        self.assertFalse(shared.exists(), 'the runtime keeps its state inside the working copy')
+        prompt = self.fx.logged('implement')[0]['prompt']
+        self.assertIn('can be read in two ways, implement the reading you recommend and write the question', prompt)
+        self.assertIn('do not implement it: the working tree shows only what the ticket requires', prompt)
+        self.assertNotIn('continue with the option you recommend', prompt)
+        runs = {run['arm']: run for run in self.runs().values()}
+        self.assertEqual((runs['old']['gate'], runs['new']['gate']), ('unavailable', 'ran'))
+        self.assertIn('no project-local runtime', runs['old']['gate_result']['reason'])
+        gate = json.loads((self.output / 'runs' / runs['new']['id'] / 'gate.json').read_text(encoding='utf-8'))
+        self.assertEqual((gate['managed_task'], gate['status'], gate['hunks']), (None, 'BLOCKED', 2))
+        self.assertIn('no managed task', gate['reasons'][0])
+        self.assertTrue(gate['independent'].startswith('unavailable'))
+        task = self.summary()['tasks']['t1']
+        self.assertEqual((task['versions']['old']['gate'], task['versions']['new']['gate']), ({'unavailable': 1}, {'ran': 1}))
+        self.assertEqual((task['verdict'], task['delta']), ('not comparable', None))
+        self.assertEqual(self.summary()['overall']['tasks'], 0, 'a task judged with and without its gate is left out')
+        report = (self.output / 'report.md').read_text(encoding='utf-8')
+        self.assertIn('## Gate', report)
+        self.assertIn('| t1 | unavailable 1 | ran 1 |', report)
+
+    def test_the_gate_reads_the_task_and_ledger_the_implementer_recorded(self):
+        manifest = self.fx.manifest([{'id': 't1', 'ticket': TICKET, 'merged': self.fx.merged}])
+        with mock.patch.dict(os.environ, {'FAKE_ASE': '1', 'ASE_HOME': str(self.fx.root / 'shared-state-home')}), \
+                mock.patch.object(backtest, 'PROMOTE_INTERVAL', 0.2):
+            code, out, err = run_main('run', '--manifest', manifest, '--old', self.fx.gated, '--new', self.fx.gated,
+                                      '--runs', 1, '--judges', 0, '--output', self.output, '--work-root', self.work,
+                                      '--claude', self.fx.cli, '--framework-source', self.fx.framework)
+        self.assertEqual(code, 0, out + err)
+        for run in self.runs().values():
+            gate = json.loads((self.output / 'runs' / run['id'] / 'gate.json').read_text(encoding='utf-8'))
+            self.assertEqual((gate['gate'], gate['managed_task'], gate['baseline_promoted']), ('ran', 'limit', ['limit']))
+            self.assertEqual((gate['hunks'], gate['blocked_hunks'], gate['held_hunks'], gate['structural_flags']), (3, 1, 1, 0))
+            self.assertEqual([row['question'] for row in gate['held']], ['Refuse oversized requests?'])
+            self.assertEqual(len(gate['reasons']), 1)
+            self.assertIn('held:', gate['reasons'][0])
+            self.assertEqual(gate['hunks_outside_task'], 0)
+            self.assertEqual(run['gate_result']['owner_questions'], 1)
+        versions = self.summary()['tasks']['t1']['versions']
+        self.assertEqual((versions['new']['held_hunks'], versions['new']['owner_questions'], versions['new']['managed_task']),
+                         (1.0, 1.0, 1))
+
     def test_framework_instructions_that_do_not_load_stop_the_run(self):
         with mock.patch.dict(os.environ, {'FAKE_CANARY': 'fail'}):
             code, out, err = self.run_backtest()
@@ -335,6 +433,135 @@ class BacktestInputs(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.fx = Fixture(self.temp.name)
+
+    def test_the_implementer_may_run_only_the_deterministic_ase_commands(self):
+        ctx = mock.Mock(claude=['claude'], model=None, model_flags=lambda model: [])
+        command = backtest.implementer_command(ctx, ['make build:*'])
+        allowed = command[command.index('--allowedTools') + 1:command.index('--disallowedTools')]
+        for spelling in backtest.ASE_SPELLINGS:
+            self.assertIn(f'Bash({spelling} task hunks:*)', allowed)
+            self.assertIn(f'Bash({spelling} task ledger:*)', allowed)
+        for unavailable in ('task run', 'task verify', 'task ablate', 'task finish', 'lead-review', 'task check'):
+            self.assertFalse([rule for rule in allowed if unavailable in rule], unavailable)
+        self.assertIn('Bash(make build:*)', allowed)
+        prompt = backtest.implement_prompt({'allowed_commands': [], 'ticket': TICKET})
+        self.assertIn('`task hunks`', prompt)
+        self.assertIn(backtest.REQUEST_REF, prompt)
+        self.assertIn(backtest.APPROVAL_REF, prompt)
+
+    def test_the_gate_is_unavailable_without_a_runtime_or_its_configuration(self):
+        repo = self.fx.root / 'copy'
+        (repo / backtest.ASE_RUNTIME / 'ase').mkdir(parents=True)
+        gate = backtest.run_gate(repo, 'HEAD', self.fx.root / 'g1', {})
+        self.assertIn('no project-local runtime', gate['reason'])
+        self.assertFalse(gate['failed'])
+        for name, text in (('__main__.py', '"hunks"'), ('tasks.py', 'def record_baseline'),
+                           ('review/justification.py', 'def entry_problems')):
+            (repo / backtest.ASE_RUNTIME / 'ase' / name).parent.mkdir(parents=True, exist_ok=True)
+            (repo / backtest.ASE_RUNTIME / 'ase' / name).write_text(text + '\n', encoding='utf-8')
+        gate = backtest.run_gate(repo, 'HEAD', self.fx.root / 'g2', {})
+        self.assertEqual((gate['gate'], gate['reason'], gate['failed']),
+                         ('unavailable', 'the project-local configuration is missing', False))
+        (repo / '.devframework' / 'config.toml').write_text('schema_version = 1\n', encoding='utf-8')
+        gate = backtest.run_gate(repo, 'HEAD', self.fx.root / 'g3', dict(os.environ))
+        self.assertEqual((gate['gate'], gate['failed']), ('unavailable', True),
+                         'a runtime that cannot run is a failed gate, not one that passed')
+
+    def test_a_cli_error_printed_as_json_is_a_failure_not_a_result(self):
+        for stdout, expected in (('{"status": "USAGE_ERROR", "error": "unknown task command"}', None),
+                                 ('{"status": "BLOCKED"}', 'hunks')):
+            done = subprocess.CompletedProcess([], 2, stdout.encode(), b'')
+            with self.subTest(stdout=stdout), mock.patch.object(backtest.subprocess, 'run', return_value=done), \
+                    self.assertRaises(backtest.BacktestError):
+                backtest._ase(self.fx.root, 'x', ['task', 'hunks', 't'], {}, expected)
+
+    def test_edits_made_before_the_task_was_approved_block_the_gate(self):
+        repo = self.fx.root / 'gated'
+        repo.mkdir()
+        self.fx.git(repo, 'init', '-q', '-b', 'main')
+        (repo / 'app').mkdir()
+        (repo / 'app' / 'login.py').write_text('def login(user):\n    return user\n', encoding='utf-8')
+        home = repo / '.devframework'
+        shutil.copytree(ROOT / 'ase', home / 'autonomous-se' / 'runtime' / 'ase', ignore=shutil.ignore_patterns('__pycache__'))
+        (home / 'config.toml').write_text('schema_version = 1\nmode = "project-local"\ntargets = ["claude"]\n'
+                                          'timezone = "local"\nlog_retention_days = 30\n', encoding='utf-8')
+        (home / '.gitignore').write_text('/local/\n', encoding='utf-8')
+        with (repo / '.git' / 'info' / 'exclude').open('a', encoding='utf-8') as stream:
+            stream.write('/.devframework/\n')
+        self.fx.git(repo, 'add', '-A')
+        self.fx.git(repo, 'commit', '-q', '-m', 'base')
+        base = self.fx.git(repo, 'rev-parse', 'HEAD')
+        env = {**os.environ, 'ASE_HOME': str(self.fx.root / 'shared-state-home')}
+
+        def ase(*words):
+            return backtest._ase(repo, backtest.ASE_BOOTSTRAP, ['--repo', str(repo), *words], env)
+        # The out-of-ticket handler is written first, then the task is recorded and approved.
+        (repo / 'app' / 'profile_guard.py').write_text('class ProfileMiddleware:\n    pass\n', encoding='utf-8')
+        (repo / 'assets').mkdir()
+        (repo / 'assets' / 'before.bin').write_bytes(b'\x00\x01')
+        (home / 'local').mkdir(exist_ok=True)
+        (home / 'local' / 'intent.json').write_text(json.dumps({
+            'problem': 'p', 'requirements': [{'id': 'R1', 'text': 'Login refuses a suspended user.'}],
+            'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files']}), encoding='utf-8')
+        quick = ase('task', 'quick', '--id', 'late', '--request', 'Refuse suspended users.', '--resource', 'app', '--test',
+                    'python -m unittest', '--summary', 's', '--user-message-ref', backtest.REQUEST_REF,
+                    '--intent', '.devframework/local/intent.json')
+        ase('task', 'approve', 'late', '--proposal-hash', quick['proposal_hash'], '--stage', 'implement',
+            '--user-message-ref', backtest.APPROVAL_REF)
+        (repo / 'app' / 'login.py').write_text('def login(user):\n    if user.status == "suspended":\n'
+                                               '        raise PermissionError(user)\n    return user\n', encoding='utf-8')
+        self.fx.git(repo, 'add', '-A')
+        gate = backtest.run_gate(repo, base, self.fx.root / 'gate', env)
+        self.assertEqual((gate['gate'], gate['managed_task'], gate['baseline_promoted']), ('ran', 'late', ['late']))
+        self.assertEqual((gate['hunks'], gate['hunks_outside_task'], gate['status']), (2, 1, 'BLOCKED'))
+        self.assertTrue(any('outside the task' in reason for reason in gate['reasons']), gate['reasons'])
+        self.assertEqual(gate['structural_flags'], 1, 'the unexplained new handler is named')
+        # An owner approval that cites a captured prompt is checked against this copy's own records.
+        (repo / 'app' / 'middleware').mkdir()
+        (repo / 'app' / 'middleware' / 'audit.py').write_text('AUDIT = True\n', encoding='utf-8')
+        (repo / 'assets' / 'after.bin').write_bytes(b'\x00\x02')
+        # Over the runtime's packet size limit: the task's gate judges it as one whole-file hunk too.
+        (repo / 'assets' / 'large.txt').write_text('line of text\n' * 50000, encoding='utf-8')
+        listed = ase('task', 'hunks', 'late')
+        ids = {row['id'].split('#')[0]: row['id'] for row in listed['hunks']}
+        (home / 'local' / 'ledger.json').write_text(json.dumps({'version': 1, 'entries': [
+            {'hunk': ids['app/login.py'], 'reason': 'implements:R1', 'why': 'Refuses a suspended user.'},
+            {'hunk': ids['assets/after.bin'], 'reason': 'implements:R1', 'why': 'The icon the change shows.',
+             'owner_approval': {'ref': 'backtest:ticket', 'quote': 'Add the icon.'}},
+            {'hunk': ids['assets/large.txt'], 'reason': 'implements:R1', 'why': 'The text the change shows.',
+             'owner_approval': {'ref': 'backtest:ticket', 'quote': 'Add the text.'}},
+            {'hunk': ids['app/middleware/audit.py'], 'reason': 'implements:R1', 'why': 'Audits it.',
+             'owner_approval': 'prompt:missing'}]}), encoding='utf-8')
+        ase('task', 'ledger', 'late', '--file', '.devframework/local/ledger.json')
+        self.fx.git(repo, 'add', '-A')
+        gate = backtest.run_gate(repo, base, self.fx.root / 'gate2', env)
+        self.assertEqual((gate['gate'], gate['status']), ('ran', 'BLOCKED'), gate.get('reason'))
+        rows = json.loads((self.fx.root / 'gate2' / 'final-diff-hunks.json').read_text(encoding='utf-8'))
+        audit = next(row for row in rows if row['id'].startswith('app/middleware/audit.py'))
+        self.assertTrue(any('Unknown captured prompt' in item for item in audit['problems']), audit)
+        binary = [reason for reason in gate['reasons'] if 'binary file' in reason]
+        self.assertEqual(len(binary), 1, gate['reasons'])
+        self.assertIn('assets/before.bin', binary[0], 'a binary file changed before approval is unjustified')
+        self.assertNotIn('assets/after.bin', binary[0], 'the task already judged its own approved binary file')
+        judged = json.loads(next((self.fx.root / 'gate2').glob('gate-*.json')).read_text(encoding='utf-8'))
+        whole = {row['id'].rsplit('#', 1)[0]: row['problems'] for row in judged['hunks']['hunks']}
+        self.assertEqual((whole['assets/after.bin'], whole['assets/large.txt']), ([], []))
+        self.assertTrue(all(row['in_task'] and not row['problems'] for row in rows if row['id'].startswith('assets/large.txt')),
+                        'a large file the task justified is not counted again')
+        self.assertFalse([reason for reason in gate['reasons'] if 'large.txt' in reason])
+        self.assertFalse((self.fx.root / 'shared-state-home').exists())
+
+    def test_a_commit_without_the_justification_gate_is_unavailable_not_failed(self):
+        repo = self.fx.root / 'older'
+        runtime = repo / backtest.ASE_RUNTIME / 'ase'
+        (runtime / 'review').mkdir(parents=True)
+        (runtime / '__main__.py').write_text('def main():\n    pass\n', encoding='utf-8')
+        (runtime / 'tasks.py').write_text('', encoding='utf-8')
+        (runtime / 'review' / 'justification.py').write_text('', encoding='utf-8')
+        (repo / '.devframework' / 'config.toml').write_text('schema_version = 1\n', encoding='utf-8')
+        gate = backtest.run_gate(repo, 'HEAD', self.fx.root / 'g', dict(os.environ))
+        self.assertEqual((gate['gate'], gate['failed'], gate['reason']),
+                         ('unavailable', False, 'this framework commit has no change-justification gate'))
 
     def test_blind_base_holds_only_the_parent_history(self):
         task = backtest.load_manifest(self.fx.manifest())['tasks'][0]
