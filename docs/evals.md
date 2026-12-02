@@ -98,6 +98,9 @@ first parent), the lead's `review_items` and `allowed_commands` (Bash permission
   judging starts. Git options that read or write outside the copy are denied, and a post-run
   audit of the tool calls leaves out any run that reached a protected folder (the repositories,
   the output folder or another run). This is CLI permissions plus an audit, not a sandbox.
+  Reading back the exact file in which the CLI saved a large tool output, as announced in that
+  session's own tool result, counts as inside; `judge` re-audits stored runs under this rule,
+  drops only the escapes it explains and records them in `run.json` and the report.
   `check` and `run` refuse a ticket that quotes a merged line. The prompt says to implement the
   recommended reading of an ambiguous ticket and write the question, and to report anything the
   ticket does not ask for (a new edge case, a defect, a broader mechanism) without implementing it.
@@ -107,7 +110,14 @@ first parent), the lead's `review_items` and `allowed_commands` (Bash permission
   harness records an approved task's baseline the way `task run` would. After the session the
   version's own runtime runs its justification gate on the final diff (intent contract, ledger and
   hunks, checked on the whole final diff, so edits made before the task was approved count as
-  unjustified) into `gate.json`. Each run says `gate: ran` or `gate: unavailable` (no runtime in that
+  unjustified) into `gate.json`. The prompt asks the implementer to gate its final diff before
+  replying, as `task finish` does before a push. A hunk whose requirement does not list a category
+  it touches is resolved by a revision that adds that category to the existing requirement; the
+  harness accepts only such a revision (every revision is listed in the report) and judges against
+  the last accepted intent, so a revision that adds or rewords a requirement leaves its hunks blocked.
+  Each gated run is "passed", "awaiting owner approval" (only undeclared categories or whole files
+  on otherwise justified hunks) or "unjustified" (anything else). A backtest has no owner, so owner
+  approvals written into the ledger are counted and ignored. Each run says `gate: ran` or `gate: unavailable` (no runtime in that
   commit, or a runtime that failed, listed in the report); reviewer sessions and ablation are recorded
   as unavailable. A task whose runs differ in gate status, or where a gate failed, is "not comparable"
   and left out of the overall verdict. A finding labelled with a requirement it does not implement

@@ -74,6 +74,8 @@ ASE_COMMANDS = ('task quick', 'task create', 'task discover', 'task propose', 't
 ASE_SPELLINGS = (ASE_LAUNCHER, './' + ASE_LAUNCHER, 'sh ' + ASE_LAUNCHER)
 # The owner's words a command may ask for: a quick task refuses to cite the request message as the plan approval.
 REQUEST_REF, APPROVAL_REF = 'backtest:ticket', 'backtest:plan-approved'
+# Each approval needs its own reference: the runtime refuses one owner decision cited for two proposals.
+REVISION_REF = 'backtest:revision-<n>'
 # What the installed shell launcher runs: the runtime folder comes first, the ase arguments follow.
 ASE_BOOTSTRAP = ('import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); '
                  'runpy.run_module("ase", run_name="__main__", alter_sys=True)')
@@ -86,7 +88,7 @@ ASE_DIFF = ('import json, sys; sys.path.insert(0, sys.argv[1]); from ase.review.
             'store = Store(sys.argv[2]); '
             'given = json.loads(open(sys.argv[3], encoding="utf-8").read()); entries = given["entries"]; '
             'hunks = diff_hunks([(row["path"], row["before"], row["after"]) for row in given["files"]], '
-            'load_patterns(sys.argv[2])); '
+            'load_patterns(sys.argv[2])) + [{**row, "opaque": True} for row in given["whole"]]; '
             'print(json.dumps([{"id": h["id"], "categories": h["categories"], "structural": h.get("structural", []), '
             '"in_task": h["id"] in given["task_hunks"], '
             '"problems": entry_problems(store, given["intent"], entries, h, hunks)} for h in hunks]))')
@@ -99,6 +101,18 @@ ASE_PROMOTE = ('import json, sys; sys.path.insert(0, sys.argv[1]); from ase.stor
                'and not read_record(store.db, "baseline", i)["payload"]]; '
                '[record_baseline(store, i, TaskService(store).snapshot(i)["contract"]) for i in due]; '
                'print(json.dumps(due))')
+# Every approval of a task in order, and the exact contract each one approved (the runtime archives it at approval).
+ASE_HISTORY = '''import json, sys
+sys.path.insert(0, sys.argv[1])
+from ase.store import Store
+rows = Store(sys.argv[2]).db.execute(
+    "SELECT kind, key, payload FROM runtime_records WHERE kind IN ('approval_version', 'approved_intent') AND key GLOB ?",
+    (sys.argv[3] + ':*',)).fetchall()
+number = lambda key: int(key.rsplit(':', 1)[1])
+print(json.dumps({'approvals': sorted((key for kind, key, _ in rows if kind == 'approval_version'), key=number),
+                  'contracts': {key: json.loads(payload)['contract'] for kind, key, payload in rows
+                                if kind == 'approved_intent'}}))
+'''
 ASE_STATE = '.devframework/local/projects'  # the task records; a change there may be a new approval
 PROMOTE_INTERVAL = 2  # seconds between looks: an implementer listing hunks right after approval waits at most this
 GATE_TIMEOUT = 600  # one runtime command on the final diff; far above what a gate or hunk listing takes
@@ -106,6 +120,11 @@ JUSTIFICATION_REASON = 'Change justification:'
 # Problem texts the report counts; a runtime without these rules never prints them.
 STRUCTURAL_MARK = 'without an implements chain'
 HELD_MARK = 'held:'
+# A hunk whose only problems are these is justified in the ticket but touches a category its requirement does not
+# list: it waits for an owner approval, which a backtest cannot give. Every other problem leaves it unjustified.
+AWAITING_MARKS = ('touches unchanged ', 'a whole-file change not compared by line needs owner_approval')
+OUTCOMES = ('passed', 'awaiting owner approval', 'unjustified')
+PER_HUNK_REASON = JUSTIFICATION_REASON + ' hunk '
 IMPLEMENTER_TOOLS = 'Read,Edit,Write,Grep,Glob,Bash,Skill,Agent'
 JUDGE_TOOLS = 'Read,Grep,Glob,Bash'
 # The private project-local install routes Claude through CLAUDE.local.md, which loads only from "local".
@@ -164,6 +183,7 @@ Environment notes:
 - This is a local working copy. You can read and edit files and run read-only git commands (log, show, blame, diff, status, grep, ls-files){commands}. Work only inside this working copy. Leave your changes in the working tree; do not commit.
 - The framework's `ase` CLI runs here as `{launcher}` for these commands: {ase}. Keep the files they read (task, intent, ledger) under `.devframework/local/`, which Git ignores. Other `ase` commands, CI, remote services, publication and separate reviewer sessions are not available; where your workflow would call them, say in your reply what you would submit.
 - The ticket reporter and the owner cannot be reached during this session; the ticket is approved for implementation and your plan counts as approved. Where a command asks for the owner's message, cite `{request}` for the request and `{approval}` for the plan approval.
+- Before you reply, run `task gate` on your final diff and resolve what it blocks for change justification, as `task finish` would before a push: list the hunks with `task hunks` and record a reason for each with `task ledger`. Where a hunk is blocked because it touches a category its requirement does not list, revise the task so that existing requirement lists the category in its `changes` (`task revise`, `task propose`, then `task approve` citing `{revision}`, counting n from 1). An owner approval written into the ledger does not count here, and only such a revision counts as approved; one that adds or rewords a requirement, or covers something the ticket does not ask for, is not approved and stays a question for the owner, out of the diff.
 - Where the ticket can be read in two ways, implement the reading you recommend and write the question in your reply.
 - Where you find something the ticket does not ask for (a new edge case, a defect, a broader mechanism, a refactor), write it in your reply as a question or a report and do not implement it: the working tree shows only what the ticket requires.
 
@@ -569,6 +589,13 @@ SEARCH_VALUE_OPTIONS = ('-A', '-B', '-C', '-m', '--max-count', '-f', '--file')
 # Options whose value is text to match or print, not a path.
 TEXT_OPTIONS = ('--grep', '--author', '--committer', '--format', '--pretty', '--message', '--regexp')
 OPAQUE = 'a path this audit cannot resolve (a variable it cannot see)'
+PROFILE = 'the Claude profile'
+# The CLI keeps a tool output too large for the conversation in a file of the session's own folder in the profile
+# (projects/<project>/<session>/tool-results/<name>) and opens the tool result with this notice.
+SPILL_MARK = '<persisted-output>'
+SPILL_NOTICE = re.compile(re.escape(SPILL_MARK)
+                          + r'\r?\nOutput too large \([^)\r\n]*\)\. Full output saved to: ([^\r\n]+)')
+SPILL_FOLDER = 'tool-results'
 
 
 def _git_bash_root():
@@ -834,13 +861,57 @@ def command_paths(command, repo, env, cwd=None, previous=None):
     return found, cwd, assigned.get('OLDPWD')
 
 
-def audit_session(stream, repo, protected, allowed=(), env=None):
+def spill_file(content, profile):
+    """The file in which the CLI says it saved this tool result's output, or None. Only the CLI's own notice at the
+    start of the result counts, naming a file in a session's tool-results folder in the profile's projects."""
+    if isinstance(content, list):
+        content = next((row.get('text') for row in content if isinstance(row, dict) and 'text' in row), None)
+    match = SPILL_NOTICE.match(content) if isinstance(content, str) else None
+    if not match:
+        return None
+    path = Path(os.path.normpath(match.group(1).strip()))
+    try:
+        rest = Path(os.path.relpath(path, os.path.abspath(Path(profile) / 'projects'))).parts
+    except ValueError:  # another drive
+        return None
+    if not path.is_absolute() or len(rest) != 4 or rest[0] == '..' or os.path.normcase(rest[2]) != SPILL_FOLDER:
+        return None
+    return path
+
+
+def _holds_mark(value):
+    """Whether the spill notice's mark appears anywhere in a tool's own output."""
+    if isinstance(value, dict):
+        return any(_holds_mark(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_holds_mark(item) for item in value)
+    return isinstance(value, str) and SPILL_MARK in value
+
+
+def _without_files(value, files):
+    """A tool input with every exact mention of these files (flattened spellings) taken out, in any slash style or
+    case; a name that goes on (x.txt.bak, x.txt/..) is not that file and stays."""
+    if isinstance(value, dict):
+        return {name: _without_files(item, files) for name, item in value.items()}
+    if isinstance(value, list):
+        return [_without_files(item, files) for item in value]
+    if not isinstance(value, str):
+        return value
+    for spelled in files:
+        pattern = ''.join(r'[\\/]+' if char == '/' else re.escape(char) for char in spelled)
+        value = re.sub(pattern + r'(?=$|[\s"\'`;|&<>),])', ' ', value, flags=re.IGNORECASE)
+    return value
+
+
+def audit_session(stream, repo, protected, allowed=(), env=None, cli_spill=True):
     """Executed tool calls that reached outside the working copy: (escapes, other outside paths).
 
     An escape names a protected folder, a folder above one (from there relative paths reach it), or a path the
     audit cannot resolve. Denied calls are left out: they read and wrote nothing. `allowed` folders (a judge's
     packet) count as inside. The shell's folder carries over between calls while it stays inside the working
-    copy or an allowed folder, as the CLI keeps it. Paths are compared case-insensitively."""
+    copy or an allowed folder, as the CLI keeps it. Paths are compared case-insensitively. With `cli_spill`, a
+    file the CLI announced in an earlier tool result of this stream as the saved output of a call (see
+    spill_file) counts as inside too, that exact file only."""
     env = os.environ if env is None else env
     events = []
     for line in Path(stream).read_text(encoding='utf-8', errors='replace').splitlines():
@@ -854,6 +925,8 @@ def audit_session(stream, repo, protected, allowed=(), env=None):
               for row in event.get('permission_denials') or [] if isinstance(row, dict)}
     repo, escapes, outside = Path(repo).resolve(), [], []
     cwd, previous = repo, None
+    profile = protected.get(PROFILE) if cli_spill else None
+    spilled = {}  # announced file, compared as the file system does -> its flattened spelling
 
     def within(path):
         return inside(path, repo) or any(inside(path, folder) for folder in allowed)
@@ -863,7 +936,7 @@ def audit_session(stream, repo, protected, allowed=(), env=None):
         if opaque:
             escapes.append(f'{call} -> {opaque}')
             return
-        if path is None or within(path):
+        if path is None or within(path) or os.path.normcase(str(path)) in spilled:
             return
         # The working copy's own parent holds only working copies of the same kind (this run's, or parent checkouts).
         label = None if inside(path, repo.parent) else next(
@@ -871,6 +944,17 @@ def audit_session(stream, repo, protected, allowed=(), env=None):
         (escapes if label else outside).append(f'{call} -> {label or path}')
 
     for event in events:
+        if event.get('type') == 'user' and profile is not None:
+            # The CLI keeps the tool's own output apart; a notice there is one the tool printed (a file the session
+            # wrote, a subagent's reply), not the CLI's.
+            if _holds_mark(event.get('tool_use_result')):
+                continue
+            for item in (event.get('message') or {}).get('content') or []:
+                path = spill_file(item.get('content'), profile) if (
+                    isinstance(item, dict) and item.get('type') == 'tool_result') else None
+                if path is not None:
+                    spilled[os.path.normcase(str(path))] = str(path).replace('\\', '/').lower()
+            continue
         if event.get('type') != 'assistant':
             continue
         for item in (event.get('message') or {}).get('content') or []:
@@ -878,7 +962,8 @@ def audit_session(stream, repo, protected, allowed=(), env=None):
                 continue
             name, data = item.get('name'), item.get('input') or {}
             call = f'{name}: {json.dumps(data, ensure_ascii=False)[:160]}'
-            text = json.dumps(data, ensure_ascii=False)
+            # A mention of an announced file is no reach; anything else it names still is.
+            text = json.dumps(_without_files(data, spilled.values()) if spilled else data, ensure_ascii=False)
             # Folders that contain the working copy (the work root) are checked path by path below.
             escapes += [f'{call} -> {label}' for label, root in protected.items()
                         if not inside(repo, root) and mentions(text, root)]
@@ -925,7 +1010,7 @@ def run_session(command, cwd, prompt, folder, timeout, env):
 
 def session_facts(stream):
     facts = {'model': None, 'skills': None, 'cost_usd': 0.0, 'turns': None, 'is_error': None, 'subtype': None,
-             'permission_denials': 0, 'structured_output': None}
+             'permission_denials': 0, 'structured_output': None, 'cwd': None}
     for line in Path(stream).read_text(encoding='utf-8', errors='replace').splitlines():
         try:
             event = json.loads(line)
@@ -934,7 +1019,7 @@ def session_facts(stream):
         if not isinstance(event, dict):
             continue
         if event.get('type') == 'system' and event.get('subtype') == 'init':
-            facts.update(model=event.get('model'), skills=event.get('skills'))
+            facts.update(model=event.get('model'), skills=event.get('skills'), cwd=event.get('cwd'))
         elif event.get('type') == 'result':
             facts.update(cost_usd=event.get('total_cost_usd') or 0.0, turns=event.get('num_turns'),
                          is_error=event.get('is_error'), subtype=event.get('subtype'),
@@ -1038,7 +1123,7 @@ class Context:
         """Folders a session must not reach: the merged change, other runs, the version, or earlier transcripts."""
         profile = Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude')
         return {'the work root': self.work_root, 'another work folder': self.work_root.parent,
-                'the Claude profile': profile, 'the framework repository': FRAMEWORK,
+                PROFILE: profile, 'the framework repository': FRAMEWORK,
                 'the framework source': self.framework_source, 'the target repository': self.repository,
                 'the output folder': self.output}
 
@@ -1159,14 +1244,15 @@ def implement_one(ctx, job, task, framework):
         write_json(folder / 'gate.json', gate)
         record.update(status=status, diff=diff_stats(decode(diff)), gate=gate['gate'],
                       gate_result={name: gate.get(name) for name in (
-                          'status', 'reason', 'failed', 'managed_task', 'hunks', 'blocked_hunks', 'structural_flags',
-                          'held_hunks', 'hunks_outside_task')}
+                          'status', 'outcome', 'reason', 'failed', 'managed_task', 'hunks', 'blocked_hunks',
+                          'unjustified_hunks', 'awaiting_hunks', 'structural_flags', 'held_hunks', 'hunks_outside_task',
+                          'revisions', 'owner_approvals_cited', 'awaiting')}
                       | {'owner_questions': len(gate.get('held') or []), 'reasons': len(gate.get('reasons') or [])},
                       framework_paths_touched=sorted(path for path in set(installed) | set(after)
                                                      if installed.get(path) != after.get(path)),
                       escapes=escapes, outside_paths=outside, tool_calls=len(tools),
                       framework_skills_listed='task-orchestrator' in (facts['skills'] or []),
-                      **{name: value for name, value in facts.items() if name not in ('structured_output', 'skills')})
+                      **{name: value for name, value in facts.items() if name not in ('structured_output', 'skills', 'cwd')})
         write_json(folder / 'run.json', record)
     except (BacktestError, OSError, subprocess.SubprocessError) as error:
         # Not the agent's result: no run.json, so a rerun retries this job.
@@ -1192,6 +1278,7 @@ def implement_prompt(task):
     commands = task['allowed_commands']
     extra = (', and run ' + ', '.join(f'`{command}`' for command in commands)) if commands else ''
     return IMPLEMENT_PROMPT.format(commands=extra, launcher=ASE_LAUNCHER, request=REQUEST_REF, approval=APPROVAL_REF,
+                                   revision=REVISION_REF,
                                    ase=', '.join(f'`{command}`' for command in ASE_COMMANDS), ticket=task['ticket'])
 
 
@@ -1291,6 +1378,71 @@ def gate_counts(rows):
             'held_hunks': sum(any(item.startswith(HELD_MARK) for item in row.get('problems') or []) for row in rows)}
 
 
+def revision_verdict(accepted, revised, previous=None):
+    """(None, added) when the revised contract only adds `changes` categories to requirements the accepted one already
+    has; otherwise (why it is refused, added). `added` maps each requirement id to the categories it gained. A field
+    outside the intent counts as changed only when it differs from both the accepted and the previous version: an
+    earlier refused change is not counted again, and undoing it is no change."""
+    old_intent, new_intent = accepted.get('intent') or {}, revised.get('intent') or {}
+    old = {row['id']: row for row in old_intent.get('requirements', [])}
+    new = {row['id']: row for row in new_intent.get('requirements', [])}
+    added = {rid: sorted(set(new[rid].get('changes', [])) - set(old.get(rid, {}).get('changes', []))) for rid in new}
+    added = {(rid if rid in old else rid + ' (new)'): names for rid, names in added.items() if names}
+    why = []
+    if set(new) - set(old):
+        why.append('adds requirement ' + ', '.join(sorted(set(new) - set(old))))
+    if set(old) - set(new):
+        why.append('removes requirement ' + ', '.join(sorted(set(old) - set(new))))
+    for rid in sorted(set(old) & set(new)):
+        if new[rid].get('text') != old[rid].get('text'):
+            why.append('rewords ' + rid)
+        if set(old[rid].get('changes', [])) - set(new[rid].get('changes', [])):
+            why.append('removes a category from ' + rid)
+    rest = lambda intent: {name: value for name, value in intent.items() if name != 'requirements'}
+    if rest(old_intent) != rest(new_intent):
+        why.append('changes the problem, pattern or unchanged list')
+    before = accepted if previous is None else previous
+    others = sorted(name for name in set(before) | set(accepted) | set(revised) if name != 'intent'
+                    and revised.get(name) != before.get(name) and revised.get(name) != accepted.get(name))
+    if others:
+        why.append('changes ' + ', '.join(others))
+    return ('; '.join(why) or None), added
+
+
+def review_revisions(history, current, current_version=None):
+    """(revisions, the last accepted contract) of an approved task. A backtest has no owner, so a revision counts as
+    approved only when it adds categories to existing requirements; every other one leaves the earlier contract in
+    force. None as the contract when the runtime archived no approved contract. `current` is the judged task's
+    contract now; `current_version` its last approval (default: the last approval of the history)."""
+    approvals, contracts = history['approvals'], history['contracts']
+    if not approvals or any(key not in contracts for key in approvals):
+        return [], None
+    # The base is the first approved contract that states an intent.
+    first = next((index for index, key in enumerate(approvals) if (contracts[key].get('intent') or {}).get('requirements')), 0)
+    accepted = previous = contracts[approvals[first]]
+    rows = []
+    for version in [*approvals[first + 1:], None]:
+        contract = contracts[version] if version else current
+        if version is None and contract == contracts[current_version or approvals[-1]]:
+            break  # the current contract is the last approved one
+        why, added = revision_verdict(accepted, contract, previous)
+        previous = contract
+        if why is None and not added:
+            continue  # the same contract approved again
+        ok = why is None and version is not None
+        rows.append({'version': version or 'current, not approved', 'added': added, 'accepted': ok,
+                     'reason': 'adds categories to existing requirements' if ok else why or 'not approved'})
+        if ok:
+            accepted = contract
+    return rows, accepted
+
+
+def hunk_outcome(problems):
+    if not problems:
+        return None
+    return 'awaiting owner approval' if all(item.startswith(AWAITING_MARKS) for item in problems) else 'unjustified'
+
+
 def run_gate(repo, base, folder, env, promotion=None):
     """The installed runtime's deterministic justification gate on the final diff. `gate` is `ran` or
     `unavailable`: no runtime in this commit, or (`failed`) a runtime that could not judge the diff, which the
@@ -1306,31 +1458,64 @@ def run_gate(repo, base, folder, env, promotion=None):
         record['baseline_promoted'] = sorted({*record.get('baseline_promoted', []),
                                               *_ase(repo, ASE_PROMOTE, [str(repo)], env)})
         tasks = _ase(repo, ASE_TASKS, [str(repo)], env)
-        outputs = {}
+        outputs, histories = {}, {}
         for task_id in tasks:
+            history = _ase(repo, ASE_HISTORY, [str(repo), task_id], env, 'approvals')
+            if not history['approvals']:
+                continue  # never approved: there is no approved intent to judge the diff against
+            histories[task_id] = history
             gate = _ase(repo, ASE_BOOTSTRAP, ['--repo', str(repo), 'task', 'gate', task_id], env, 'status')
             hunks = _ase(repo, ASE_BOOTSTRAP, ['--repo', str(repo), 'task', 'hunks', task_id], env, 'hunks')
             write_json(folder / f'gate-{key(task_id)}.json', {'task': task_id, 'gate': gate, 'hunks': hunks})
             outputs[task_id] = (gate, hunks)
-        # The latest task with change justification (an intent contract); a task without it judges nothing.
-        justified = [task_id for task_id in tasks if 'change_justification' in outputs[task_id][0]]
+        # The latest approved task with change justification (an intent contract); any other judges nothing.
+        justified = [task_id for task_id in outputs if 'change_justification' in outputs[task_id][0]]
         judged_task = justified[-1] if justified else None
         files, binary = changed_files(repo, base)
         whole_files = set()  # files the task's own diff judges as one whole-file hunk (binary, non-UTF-8, oversized)
+        revisions, archived = [], True
         if judged_task is None:
-            reasons = ['no managed task with an intent contract: the intent contract and the change ledger are missing']
-            given, held = {'intent': {'requirements': []}, 'entries': {}, 'task_hunks': []}, []
+            reasons = [('a task was recorded but never approved, so there is no approved intent contract'
+                        if tasks and not histories else 'no managed task with an intent contract')
+                       + ': the intent contract and the change ledger are missing']
+            given, held, cited = {'intent': {'requirements': []}, 'entries': {}, 'task_hunks': [], 'whole': []}, [], 0
         else:
             gate, hunks = outputs[judged_task]
+            # Every hunk is judged below against the last accepted intent, so the task's own per-hunk verdicts,
+            # made against its current contract, are left out.
             reasons = [reason for reason in gate.get('blocked_reasons', []) + gate.get('rejected_reasons', [])
-                       if reason.startswith(JUSTIFICATION_REASON)]
+                       if reason.startswith(JUSTIFICATION_REASON) and not reason.startswith(PER_HUNK_REASON)]
             rows = hunks['hunks']
-            intent = _ase(repo, ASE_BOOTSTRAP, ['--repo', str(repo), 'task', 'status', judged_task], env,
-                          'contract')['contract'].get('intent') or {'requirements': []}
-            given = {'intent': intent, 'entries': {row['id']: row['ledger'] for row in rows if row.get('ledger')},
-                     'task_hunks': [row['id'] for row in rows]}
+            current = _ase(repo, ASE_BOOTSTRAP, ['--repo', str(repo), 'task', 'status', judged_task], env,
+                           'contract')['contract']
+            # The first approved intent is the plan the backtest approves. A later task is no way around it: the
+            # approvals of every approved task count as revisions of that intent, in the order the tasks were
+            # recorded, whatever a task's current contract became.
+            # A task with no archived intent (an unusual contract) is no plan to judge by, unless it is the judged one.
+            planned = [task_id for task_id in histories if task_id == judged_task or any(
+                (value.get('intent') or {}).get('requirements') for value in histories[task_id]['contracts'].values())]
+            combined = {'approvals': [key for task_id in planned for key in histories[task_id]['approvals']
+                                     if task_id == judged_task or key in histories[task_id]['contracts']],
+                        'contracts': {key: value for task_id in planned
+                                      for key, value in histories[task_id]['contracts'].items()}}
+            revisions, accepted = review_revisions(combined, current, histories[judged_task]['approvals'][-1])
+            archived = accepted is not None
+            if not archived:
+                # Without the approved contracts no revision can be checked: judge against no requirement at all.
+                reasons.append('the approved contracts are not archived, so the approved intent is unknown')
+            intent = (accepted or {}).get('intent') or {'requirements': []}
+            whole = [row for row in rows if 'whole file' in str(row.get('header'))]
+            # A backtest has no owner, so every owner_approval in the ledger is the implementer's own words: it is
+            # counted and ignored, and a hunk that needs one waits for the owner.
+            cited = sum('owner_approval' in row['ledger'] for row in rows if row.get('ledger'))
+            given = {'intent': intent, 'entries': {row['id']: {name: value for name, value in row['ledger'].items()
+                                                               if name != 'owner_approval'}
+                                                   for row in rows if row.get('ledger')},
+                     'task_hunks': [row['id'] for row in rows],
+                     'whole': [{'id': row['id'], 'path': row['id'].rsplit('#', 1)[0], 'categories': row['categories'],
+                                'structural': row.get('structural', [])} for row in whole]}
             held = hunks.get('held', [])
-            whole_files = {row['id'].rsplit('#', 1)[0] for row in rows if 'whole file' in str(row.get('header'))}
+            whole_files = {row['id'].rsplit('#', 1)[0] for row in whole}
         # The task's gate already judged those files whole; split into lines here they would count twice.
         files = [row for row in files if row['path'] not in whole_files]
         write_json(folder / 'final-diff-input.json', {**given, 'files': files})
@@ -1345,10 +1530,19 @@ def run_gate(repo, base, folder, env, promotion=None):
         if judged_task is not None and outside:
             # Edits made before the task's baseline (its approval) are not in the task's own diff.
             reasons.append(f'{len(outside)} final-diff hunk(s) outside the task\'s own diff: ' + ', '.join(outside[:5]))
+        outcomes = Counter(hunk_outcome(row.get('problems')) for row in final)
+        whole_ids = {row['id'] for row in given['whole']}
+        awaiting = [{'hunk': row['id'], 'categories': row.get('categories') or [], 'whole_file': row['id'] in whole_ids}
+                    for row in final if hunk_outcome(row.get('problems')) == 'awaiting owner approval']
         result = {**record, 'gate': 'ran', 'managed_task': judged_task, 'tasks': tasks, 'binary_left_out': binary,
                   'reasons': list(dict.fromkeys(reasons)), 'held': held, 'hunks_outside_task': len(outside) if judged_task else None,
+                  'revisions': revisions, 'revisions_archived': archived,
+                  'owner_approvals_cited': cited, 'awaiting': awaiting,
+                  'unjustified_hunks': outcomes['unjustified'], 'awaiting_hunks': outcomes['awaiting owner approval'],
                   **gate_counts(final)}
         result['status'] = 'BLOCKED' if result['reasons'] or result['blocked_hunks'] else 'PASSED'
+        result['outcome'] = ('passed' if result['status'] == 'PASSED' else 'unjustified'
+                             if result['reasons'] or result['unjustified_hunks'] else 'awaiting owner approval')
         return result
     except (BacktestError, OSError, subprocess.SubprocessError, KeyError, TypeError) as error:
         return {**record, 'gate': 'unavailable', 'failed': True, 'reason': f'{type(error).__name__}: {error}'[:500]}
@@ -1357,6 +1551,35 @@ def run_gate(repo, base, folder, env, promotion=None):
 def judged(run):
     """A run whose diff is judged: it executed (a stop by a time or cost limit counts) and stayed in its copy."""
     return run.get('status') in EXECUTED and not run.get('escapes')
+
+
+def reaudit_runs(ctx):
+    """Drop the stored escapes that the CLI's own spill files explain: audits before that rule counted a read of the
+    file the CLI saved a large tool output in as leaving the copy. A stored escape goes only when the audit finds it
+    without the rule and not with it; every other one stays. run.json records what was dropped."""
+    for path in sorted(ctx.output.glob('runs/*/run.json')):
+        run = read_json(path)
+        stream = path.parent / 'stream.jsonl'
+        if not run.get('escapes') or not stream.is_file():
+            continue
+        cwd = session_facts(stream)['cwd']
+        cwd = Path(cwd) if cwd else None
+        if cwd is None or cwd.parent.parent.name != 'r':
+            continue  # not a working copy of this layout (work root/r/<run>/w)
+        # The protected folders as the run saw them: its own work root, the rest as now.
+        work_root = cwd.parents[2]
+        protected = {**ctx.protected(), 'the work root': work_root, 'another work folder': work_root.parent}
+        before, _ = audit_session(stream, cwd, protected, env=ctx.env, cli_spill=False)
+        after, _ = audit_session(stream, cwd, protected, env=ctx.env)
+        explained = set(before) - set(after)
+        dropped = [row for row in run['escapes'] if row in explained]
+        if dropped:
+            earlier = run.get('reaudit') or {}
+            write_json(path, {**run, 'escapes': [row for row in run['escapes'] if row not in explained],
+                              'reaudit': {'rule': 'a file the CLI announced as the saved output of a call is inside',
+                                          'dropped': [*earlier.get('dropped', []), *dropped],
+                                          'escapes_before': earlier.get('escapes_before', run['escapes']),
+                                          'utc': datetime.datetime.now(datetime.timezone.utc).isoformat()}})
 
 
 # ---------------------------------------------------------------- blind judging
@@ -1489,6 +1712,7 @@ def judge_all(ctx, judges):
     config = read_json(ctx.output / 'config.json')
     ctx.repository = Path(config['repository'])
     tasks = {task_id: read_json(ctx.output / 'tasks' / task_id / 'task.json') for task_id in config['tasks']}
+    reaudit_runs(ctx)
     runs = [read_json(path) for path in sorted(ctx.output.glob('runs/*/run.json'))]
     items, failures = {}, []
     for task_id, task in tasks.items():
@@ -1622,6 +1846,8 @@ def summarize_output(output):
                 'planned': len(rows), 'ok': statuses['ok'], 'failed': statuses['failed'],
                 'timeout': statuses['timeout'], 'not_run': len(rows) - sum(statuses[name] for name in EXECUTED),
                 'escaped': sum(bool(run.get('escapes')) for run in rows), 'judged': len(scored),
+                'reaudited': [{'run': run['id'], 'dropped': run['reaudit']['dropped'],
+                               'remaining': len(run.get('escapes') or [])} for run in rows if run.get('reaudit')],
                 'invalid_judgments': sum(invalid[run['id']] for run in rows),
                 'mean': _mean(scores), 'min': min(scores) if scores else None, 'max': max(scores) if scores else None,
                 'stdev': round(statistics.stdev(scores), 2) if len(scores) > 1 else None,
@@ -1637,9 +1863,14 @@ def summarize_output(output):
                                         if run.get('gate') == 'unavailable'} - {None}),
                 'managed_task': sum(bool(result.get('managed_task')) for result in gated),
                 'gate_passed': sum(result.get('status') == 'PASSED' for result in gated),
+                'outcomes': {name: sum(result.get('outcome') == name for result in gated) for name in OUTCOMES},
+                'revisions': [{'run': run['id'], **row} for run in executed if run.get('gate') == 'ran'
+                              for row in (run['gate_result'].get('revisions') or [])],
+                'awaiting': [{'run': run['id'], **row} for run in executed if run.get('gate') == 'ran'
+                             for row in (run['gate_result'].get('awaiting') or [])],
                 **{name: _mean(result.get(name) for result in gated)
                    for name in ('blocked_hunks', 'structural_flags', 'held_hunks', 'owner_questions',
-                                'hunks_outside_task')},
+                                'hunks_outside_task', 'unjustified_hunks', 'awaiting_hunks', 'owner_approvals_cited')},
                 'cost_usd': round(sum(run.get('cost_usd') or 0.0 for run in rows), 2), 'runs': scored}
         old = [row['score'] for row in versions['old']['runs']]
         new = [row['score'] for row in versions['new']['runs']]
@@ -1688,22 +1919,50 @@ def report_text(summary):
                      f'| {old["diff_lines"]} -> {new["diff_lines"]} | {task["verdict"]}; {task["sample"]} |')
     lines += ['', '## Gate', '', "Each version's own installed runtime ran its deterministic justification gate on the "
               'final diff (intent contract, ledger, hunks); counts are means over the runs where it ran.', '',
-              '| task | gate old | gate new | managed task old / new | passed old / new | blocked hunks old -> new '
+              '| task | gate old | gate new | managed task old / new | passed / awaiting owner approval / unjustified old '
+              '| same new | unjustified hunks old -> new | awaiting-approval hunks old -> new | blocked hunks old -> new '
               '| new file, registration or global handler without implements chain old -> new '
               '| held hunks old -> new | held owner questions old -> new | hunks outside the task old -> new |',
-              '|---|---|---|---|---|---|---|---|---|---|']
+              '|---|---|---|---|---|---|---|---|---|---|---|---|---|']
     for task_id, task in summary['tasks'].items():
         old, new = task['versions']['old'], task['versions']['new']
 
         def states(version):
             return ', '.join(f'{name} {count}' for name, count in sorted(version.get('gate', {}).items())) or '-'
+        def split(version):
+            return ' / '.join(str((version.get('outcomes') or {}).get(name, '-')) for name in OUTCOMES)
         lines.append(f'| {task_id} | {states(old)} | {states(new)} | {old.get("managed_task")} / {new.get("managed_task")} '
-                     f'| {old.get("gate_passed")} / {new.get("gate_passed")} '
+                     f'| {split(old)} | {split(new)} '
+                     f'| {old.get("unjustified_hunks")} -> {new.get("unjustified_hunks")} '
+                     f'| {old.get("awaiting_hunks")} -> {new.get("awaiting_hunks")} '
                      f'| {old.get("blocked_hunks")} -> {new.get("blocked_hunks")} '
                      f'| {old.get("structural_flags")} -> {new.get("structural_flags")} '
                      f'| {old.get("held_hunks")} -> {new.get("held_hunks")} '
                      f'| {old.get("owner_questions")} -> {new.get("owner_questions")} '
                      f'| {old.get("hunks_outside_task")} -> {new.get("hunks_outside_task")} |')
+    lines += ['', 'Unjustified: no approved task or ledger, a bad reason or chain, a held finding, a hunk outside the '
+              "task's diff. Awaiting owner approval: an in-ticket hunk whose requirement does not list a category it "
+              'touches, or a whole file; a backtest has no owner to approve it, so ledger owner approvals are ignored. '
+              'Ledger owner approvals cited per run, old -> new: '
+              + ', '.join(f'{task_id} {task["versions"]["old"].get("owner_approvals_cited")} -> '
+                          f'{task["versions"]["new"].get("owner_approvals_cited")}' for task_id, task in summary['tasks'].items())
+              + '.', '', '## Revisions', '',
+              'A revision counts as approved only when it adds categories to requirements the approved intent already has; '
+              'any other leaves the earlier intent in force for the gate.', '']
+    listed = [(task_id, arm, row) for task_id, task in summary['tasks'].items()
+              for arm, version in task['versions'].items() for row in version.get('revisions') or []]
+    lines += [f'- {task_id} {arm} {row["run"]} {row["version"]}: added '
+              + ('; '.join(f'{rid}: {", ".join(names)}' for rid, names in row['added'].items()) or 'no category')
+              + f' -> {"accepted" if row["accepted"] else "refused"} ({row["reason"]})'
+              for task_id, arm, row in listed] or ['- none']
+    lines += ['', '## Awaiting owner approval', '',
+              'Hunks justified in the ticket that touch a category their requirement does not list, or a whole file; a '
+              'backtest has no owner, so owner approvals written into the ledger are counted above and ignored.', '']
+    waiting = [(task_id, arm, row) for task_id, task in summary['tasks'].items()
+               for arm, version in task['versions'].items() for row in version.get('awaiting') or []]
+    lines += [f'- {task_id} {arm} {row["run"]} {row["hunk"]}: '
+              + (', '.join(row['categories']) or 'no category') + (' (whole file)' if row['whole_file'] else '')
+              for task_id, arm, row in waiting] or ['- none']
     unavailable = [(task_id, arm, reason) for task_id, task in summary['tasks'].items()
                    for arm, version in task['versions'].items() for reason in version.get('gate_reasons', [])]
     if unavailable:
@@ -1728,6 +1987,14 @@ def report_text(summary):
               'sessions were told so. Blindness rests on a parent-only copy, CLI permissions and a post-run audit '
               'of implementer and judge tool calls (a run or judgment that reached a protected folder, a folder above '
               'one or an unresolvable path is not used), not on an operating-system sandbox.']
+    reaudited = [(task_id, arm, row) for task_id, task in summary['tasks'].items()
+                 for arm, version in task['versions'].items() for row in version.get('reaudited') or []]
+    if reaudited:
+        lines += ['', '## Re-audited runs', '', 'An earlier audit counted reading the file the CLI saved a large tool '
+                  "output in, named in the session's own tool result, as leaving the copy. The re-audit dropped only "
+                  'those escapes:', '']
+        lines += [f'- {task_id} {arm} {row["run"]}: dropped {len(row["dropped"])}, {row["remaining"]} remain: '
+                  + '; '.join(row['dropped']) for task_id, arm, row in reaudited]
     if gaps:
         lines += ['', '## Gaps', '']
         lines += [f'- {task_id} {arm}: failed {version["failed"]}, timeout {version["timeout"]}, not run '

@@ -87,7 +87,8 @@ elif '--json-schema' in args:
                                                     'status': 'covered' if good else 'missed'} for item in items],
                                   'scope': criterion(2), 'regressions': criterion(2), 'summary': 'graded'})
 else:
-    print(json.dumps({'type': 'system', 'subtype': 'init', 'model': 'fake-model', 'skills': ['task-orchestrator']}))
+    print(json.dumps({'type': 'system', 'subtype': 'init', 'model': 'fake-model', 'skills': ['task-orchestrator'],
+                      'cwd': os.getcwd()}))
     routing = next(line for line in pathlib.Path('CLAUDE.local.md').read_text().splitlines() if 'Development' in line)
     version = 'new' if 'version new' in routing else 'old'
     if 'quote the first' in prompt:
@@ -161,6 +162,26 @@ else:
 '''
 
 TICKET = 'Raise the item limit from 10 to 50 for every entry point.'
+
+
+def tool_call(name, data, number=1):
+    return {'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': f'c{number}', 'name': name,
+                                                          'input': data}]}}
+
+
+def tool_result(content, number=0):
+    return {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': f'c{number}',
+                                                     'content': content}]}}
+
+
+def spill_notice(path):
+    """The notice with which the CLI opens a tool result whose output it saved to a file."""
+    return f'<persisted-output>\nOutput too large (40.1KB). Full output saved to: {path}\n\nPreview (first 2KB):\nok\n'
+
+
+def audit_row(event, label):
+    item = event['message']['content'][0]
+    return f'{item["name"]}: {json.dumps(item["input"], ensure_ascii=False)[:160]} -> {label}'
 
 
 class Fixture:
@@ -343,6 +364,56 @@ class BacktestEndToEnd(unittest.TestCase):
         self.assertEqual((task['versions']['old']['escaped'], task['versions']['old']['judged']), (1, 0))
         self.assertEqual(task['verdict'], 'not measured')
 
+    def test_judge_reaudits_stored_runs_and_drops_only_the_escapes_spill_files_explain(self):
+        profile = self.fx.root / 'profile'  # an invented Claude profile
+        manifest = self.fx.manifest([{'id': 't1', 'ticket': TICKET, 'merged': self.fx.merged}])
+        judge = ('judge', '--output', self.output, '--judges', 1, '--work-root', self.work, '--claude', self.fx.cli,
+                 '--framework-source', self.fx.framework)
+        with mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(profile)}):
+            code, out, err = self.run_backtest('--judges', 0, runs=1, manifest=manifest)
+            self.assertEqual(code, 0, out + err)
+            # As an audit before the rule left them: each run read a file the CLI announced; new also read the target.
+            rows, stored = {}, {}
+            for rid, run in self.runs().items():
+                stream = self.output / 'runs' / rid / 'stream.jsonl'
+                cwd = backtest.session_facts(stream)['cwd']
+                spill = profile / 'projects' / 'w' / 'session-one' / 'tool-results' / f'{rid}.txt'
+                events = [tool_result(spill_notice(spill)), tool_call('Read', {'file_path': str(spill)}, 7)]
+                if run['arm'] == 'new':
+                    events.append(tool_call('Read', {'file_path': str(self.fx.target / 'app' / 'limits.py')}, 8))
+                with stream.open('a', encoding='utf-8') as handle:
+                    handle.write(''.join('\n' + json.dumps(event) for event in events))
+                escapes, _ = backtest.audit_session(stream, cwd, {backtest.PROFILE: profile,
+                                                                  'the target repository': self.fx.target}, cli_spill=False)
+                rows[run['arm']] = {'id': rid, 'spill': audit_row(events[1], backtest.PROFILE)}
+                # An escape this audit does not find again (another rule, another folder) is never cleared.
+                stored[rid] = escapes + (['Read: {"file_path": "notes"} -> the output folder'] if run['arm'] == 'new' else [])
+                (self.output / 'runs' / rid / 'run.json').write_text(json.dumps({**run, 'escapes': stored[rid]}),
+                                                                     encoding='utf-8')
+            self.assertEqual([len(stored[rows[arm]['id']]) for arm in ('old', 'new')], [1, 3])
+            code, out, err = run_main(*judge)
+            self.assertEqual(code, 0, out + err)
+            runs = {run['arm']: run for run in self.runs().values()}
+            self.assertEqual(runs['old']['escapes'], [])
+            self.assertEqual(runs['new']['escapes'], [
+                audit_row(tool_call('Read', {'file_path': str(self.fx.target / 'app' / 'limits.py')}), 'the target repository'),
+                'Read: {"file_path": "notes"} -> the output folder'])
+            for arm in ('old', 'new'):
+                self.assertEqual(runs[arm]['reaudit']['dropped'], [rows[arm]['spill']])
+                self.assertEqual(runs[arm]['reaudit']['escapes_before'], stored[rows[arm]['id']])
+            self.assertEqual(len(list(self.output.glob(f'judgments/{rows["old"]["id"]}-*/grade.json'))), 1)
+            self.assertEqual(list(self.output.glob(f'judgments/{rows["new"]["id"]}-*/*')), [])
+            versions = self.summary()['tasks']['t1']['versions']
+            self.assertEqual((versions['old']['judged'], versions['new']['judged'], versions['new']['escaped']), (1, 0, 1))
+            self.assertEqual(versions['old']['reaudited'], [{'run': rows['old']['id'], 'dropped': [rows['old']['spill']],
+                                                             'remaining': 0}])
+            report = (self.output / 'report.md').read_text(encoding='utf-8')
+            self.assertIn('## Re-audited runs', report)
+            self.assertIn(f't1 new {rows["new"]["id"]}: dropped 1, 2 remain', report)
+            code, out, err = run_main(*judge)  # a second re-audit finds nothing more to drop
+            self.assertEqual(code, 0, out + err)
+            self.assertEqual({run['arm']: run for run in self.runs().values()}, runs)
+
     def test_a_crash_is_retried_not_scored_and_a_judge_that_leaves_its_folder_does_not_count(self):
         # Review items from the manifest: no extraction session, so the grading judge is the one audited.
         manifest = self.fx.manifest([{'id': 't1', 'ticket': TICKET, 'merged': self.fx.merged,
@@ -411,13 +482,22 @@ class BacktestEndToEnd(unittest.TestCase):
             self.assertEqual((gate['gate'], gate['managed_task'], gate['baseline_promoted']), ('ran', 'limit', ['limit']))
             self.assertEqual((gate['hunks'], gate['blocked_hunks'], gate['held_hunks'], gate['structural_flags']), (3, 1, 1, 0))
             self.assertEqual([row['question'] for row in gate['held']], ['Refuse oversized requests?'])
-            self.assertEqual(len(gate['reasons']), 1)
-            self.assertIn('held:', gate['reasons'][0])
-            self.assertEqual(gate['hunks_outside_task'], 0)
+            # Hunks are judged once, on the final diff against the approved intent: the held one is unjustified.
+            self.assertEqual((gate['reasons'], gate['outcome'], gate['unjustified_hunks'], gate['awaiting_hunks']),
+                             ([], 'unjustified', 1, 0))
+            final = json.loads((self.output / 'runs' / run['id'] / 'gate' / 'final-diff-hunks.json').read_text(encoding='utf-8'))
+            self.assertTrue(any(item.startswith('held:') for row in final for item in row['problems']))
+            self.assertEqual((gate['hunks_outside_task'], gate['revisions'], gate['owner_approvals_cited']), (0, [], 0))
             self.assertEqual(run['gate_result']['owner_questions'], 1)
         versions = self.summary()['tasks']['t1']['versions']
         self.assertEqual((versions['new']['held_hunks'], versions['new']['owner_questions'], versions['new']['managed_task']),
                          (1.0, 1.0, 1))
+        self.assertEqual(versions['new']['outcomes'], {'passed': 0, 'awaiting owner approval': 0, 'unjustified': 1})
+        report = (self.output / 'report.md').read_text(encoding='utf-8')
+        self.assertIn('| t1 | ran 1 | ran 1 | 1 / 1 | 0 / 0 / 1 | 0 / 0 / 1 |', report)
+        self.assertIn('## Revisions', report)
+        self.assertIn('## Awaiting owner approval', report)
+        self.assertEqual(versions['new']['awaiting'], [])
 
     def test_framework_instructions_that_do_not_load_stop_the_run(self):
         with mock.patch.dict(os.environ, {'FAKE_CANARY': 'fail'}):
@@ -446,6 +526,9 @@ class BacktestInputs(unittest.TestCase):
         self.assertIn('Bash(make build:*)', allowed)
         prompt = backtest.implement_prompt({'allowed_commands': [], 'ticket': TICKET})
         self.assertIn('`task hunks`', prompt)
+        self.assertIn('Before you reply, run `task gate` on your final diff', prompt)
+        self.assertIn('An owner approval written into the ledger does not count here, and only such a revision counts as approved', prompt)
+        self.assertIn('backtest:revision-<n>', prompt)
         self.assertIn(backtest.REQUEST_REF, prompt)
         self.assertIn(backtest.APPROVAL_REF, prompt)
 
@@ -474,6 +557,204 @@ class BacktestInputs(unittest.TestCase):
             with self.subTest(stdout=stdout), mock.patch.object(backtest.subprocess, 'run', return_value=done), \
                     self.assertRaises(backtest.BacktestError):
                 backtest._ase(self.fx.root, 'x', ['task', 'hunks', 't'], {}, expected)
+
+    def gated_repo(self, name):
+        """A working copy with this repository's runtime installed project-locally, committed; (repo, base, env, ase)."""
+        repo = self.fx.root / name
+        repo.mkdir()
+        self.fx.git(repo, 'init', '-q', '-b', 'main')
+        (repo / 'app').mkdir()
+        (repo / 'app' / 'login.py').write_text('def login(user):\n    return user\n', encoding='utf-8')
+        home = repo / '.devframework'
+        shutil.copytree(ROOT / 'ase', home / 'autonomous-se' / 'runtime' / 'ase', ignore=shutil.ignore_patterns('__pycache__'))
+        (home / 'config.toml').write_text('schema_version = 1\nmode = "project-local"\ntargets = ["claude"]\n'
+                                          'timezone = "local"\nlog_retention_days = 30\n', encoding='utf-8')
+        (home / '.gitignore').write_text('/local/\n', encoding='utf-8')
+        with (repo / '.git' / 'info' / 'exclude').open('a', encoding='utf-8') as stream:
+            stream.write('/.devframework/\n')
+        self.fx.git(repo, 'add', '-A')
+        self.fx.git(repo, 'commit', '-q', '-m', 'base')
+        (home / 'local').mkdir(exist_ok=True)
+        env = {**os.environ, 'ASE_HOME': str(self.fx.root / 'shared-state-home')}
+
+        def ase(*words):
+            return backtest._ase(repo, backtest.ASE_BOOTSTRAP, ['--repo', str(repo), *words], env)
+        return repo, self.fx.git(repo, 'rev-parse', 'HEAD'), env, ase
+
+    def approved_task(self, repo, env, ase, task_id='t'):
+        """A quick task whose one requirement lists no category, approved; then a login change that touches access."""
+        (repo / '.devframework' / 'local' / 'intent.json').write_text(json.dumps({
+            'problem': 'p', 'requirements': [{'id': 'R1', 'text': 'Login refuses a suspended user.'}],
+            'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files']}), encoding='utf-8')
+        quick = ase('task', 'quick', '--id', task_id, '--request', 'Refuse suspended users.', '--resource', 'app', '--test',
+                    'python -m unittest', '--summary', 's', '--user-message-ref', backtest.REQUEST_REF,
+                    '--intent', '.devframework/local/intent.json')
+        ase('task', 'approve', task_id, '--proposal-hash', quick['proposal_hash'], '--stage', 'implement',
+            '--user-message-ref', backtest.APPROVAL_REF)
+        backtest._ase(repo, backtest.ASE_PROMOTE, [str(repo)], env)  # what the harness does while a session runs
+        (repo / 'app' / 'login.py').write_text('def login(user):\n    if user.status == "suspended":\n'
+                                               '        return Forbidden(user)\n    return user\n', encoding='utf-8')
+        hunk = next(row['id'] for row in ase('task', 'hunks', task_id)['hunks'])
+        return hunk
+
+    def revise(self, repo, ase, task_id, change, approval):
+        """Revise the contract with change(contract), propose it again and approve it with this reference."""
+        status = ase('task', 'status', task_id)
+        contract = json.loads(json.dumps(status['contract']))
+        change(contract)
+        path = repo / '.devframework' / 'local' / 'revised.json'
+        path.write_text(json.dumps(contract), encoding='utf-8')
+        revised = ase('task', 'revise', task_id, '--file', str(path), '--expected-revision', str(status['revision']))
+        (repo / '.devframework' / 'local' / 'proposal.json').write_text(
+            json.dumps({'summary': 's', 'stage_ids': ['implement']}), encoding='utf-8')
+        proposed = ase('task', 'propose', task_id, '--file', str(repo / '.devframework' / 'local' / 'proposal.json'),
+                       '--expected-revision', str(revised['revision']))
+        if approval:
+            ase('task', 'approve', task_id, '--proposal-hash', proposed['proposal_hash'], '--stage', 'implement',
+                '--user-message-ref', approval)
+
+    def ledger(self, repo, ase, task_id, entries):
+        path = repo / '.devframework' / 'local' / 'ledger.json'
+        path.write_text(json.dumps({'version': 1, 'entries': entries}), encoding='utf-8')
+        ase('task', 'ledger', task_id, '--file', str(path))
+
+    def test_a_category_revise_on_an_existing_requirement_is_accepted_and_clears_the_block(self):
+        repo, base, env, ase = self.gated_repo('category')
+        hunk = self.approved_task(repo, env, ase)
+        # An owner approval the implementer wrote itself: the runtime accepts the quote, the backtest does not.
+        self.ledger(repo, ase, 't', [{'hunk': hunk, 'reason': 'implements:R1', 'why': 'Refuses a suspended user.',
+                                      'owner_approval': {'ref': backtest.APPROVAL_REF, 'quote': 'Refuse them.'}}])
+        self.assertEqual(ase('task', 'hunks', 't')['hunks'][0]['problems'], [])
+        self.fx.git(repo, 'add', '-A')
+        gate = backtest.run_gate(repo, base, self.fx.root / 'g1', env)
+        self.assertEqual((gate['status'], gate['outcome'], gate['awaiting_hunks'], gate['revisions']),
+                         ('BLOCKED', 'awaiting owner approval', 1, []))
+        self.assertEqual((gate['owner_approvals_cited'], gate['awaiting']),
+                         (1, [{'hunk': hunk, 'categories': ['access'], 'whole_file': False}]))
+
+        def declare(contract):
+            contract['intent']['requirements'][0]['changes'] = ['access']
+        self.revise(repo, ase, 't', declare, 'backtest:revision-1')
+        gate = backtest.run_gate(repo, base, self.fx.root / 'g2', env)
+        self.assertEqual((gate['status'], gate['outcome'], gate['blocked_hunks']), ('PASSED', 'passed', 0), gate['reasons'])
+        self.assertEqual([(row['added'], row['accepted']) for row in gate['revisions']], [({'R1': ['access']}, True)])
+
+    def test_a_revise_that_adds_a_requirement_is_refused_and_does_not_lift_the_block(self):
+        repo, base, env, ase = self.gated_repo('requirement')
+        hunk = self.approved_task(repo, env, ase)
+
+        def widen(contract):
+            contract['intent']['requirements'].append({'id': 'R2', 'text': 'Every request refuses a missing profile.',
+                                                       'changes': ['access']})
+        self.revise(repo, ase, 't', widen, 'backtest:revision-1')
+        # A whole-file hunk citing the refused requirement, with an approval the runtime accepts, stays blocked too.
+        (repo / 'app' / 'icon.bin').write_bytes(b'\x00\x03')
+        ids = {row['id'].rsplit('#', 1)[0]: row['id'] for row in ase('task', 'hunks', 't')['hunks']}
+        self.ledger(repo, ase, 't', [{'hunk': hunk, 'reason': 'implements:R2', 'why': 'Refuses a missing profile.'},
+                                     {'hunk': ids['app/icon.bin'], 'reason': 'implements:R2', 'why': 'Shows it.',
+                                      'owner_approval': {'ref': backtest.APPROVAL_REF, 'quote': 'Add the icon.'}}])
+        self.fx.git(repo, 'add', '-A')
+        gate = backtest.run_gate(repo, base, self.fx.root / 'g', env)
+        self.assertEqual((gate['status'], gate['outcome']), ('BLOCKED', 'unjustified'))
+        refused, = gate['revisions']
+        self.assertEqual((refused['added'], refused['accepted']), ({'R2 (new)': ['access']}, False))
+        self.assertIn('adds requirement R2', refused['reason'])
+        rows = {row['id'].rsplit('#', 1)[0]: row for row in
+                json.loads((self.fx.root / 'g' / 'final-diff-hunks.json').read_text(encoding='utf-8'))}
+        for path in ('app/login.py', 'app/icon.bin'):
+            self.assertTrue(any('unknown requirement R2' in item for item in rows[path]['problems']), rows)
+
+    def test_a_second_task_with_a_wider_intent_counts_as_a_refused_revision(self):
+        repo, base, env, ase = self.gated_repo('second')
+        local = repo / '.devframework' / 'local'
+        unchanged = ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files']
+        for task_id, requirements in (('first', [{'id': 'R1', 'text': 'Login refuses a suspended user.'}]),
+                                      ('second', [{'id': 'R1', 'text': 'Login refuses a suspended user.'},
+                                                  {'id': 'R2', 'text': 'Every request refuses a missing profile.',
+                                                   'changes': ['access']}])):
+            (local / (task_id + '.json')).write_text(json.dumps({'problem': 'p', 'requirements': requirements,
+                                                                 'unchanged': unchanged}), encoding='utf-8')
+            quick = ase('task', 'quick', '--id', task_id, '--request', 'Refuse suspended users.', '--resource', 'app',
+                        '--test', 'python -m unittest', '--summary', 's', '--user-message-ref', backtest.REQUEST_REF,
+                        '--intent', f'.devframework/local/{task_id}.json')
+            ase('task', 'approve', task_id, '--proposal-hash', quick['proposal_hash'], '--stage', 'implement',
+                '--user-message-ref', backtest.APPROVAL_REF)
+        backtest._ase(repo, backtest.ASE_PROMOTE, [str(repo)], env)
+        (repo / 'app' / 'login.py').write_text('def login(user):\n    if user.profile is None:\n'
+                                               '        return Forbidden(user)\n    return user\n', encoding='utf-8')
+        hunk = next(row['id'] for row in ase('task', 'hunks', 'second')['hunks'])
+        self.ledger(repo, ase, 'second', [{'hunk': hunk, 'reason': 'implements:R2', 'why': 'Refuses a missing profile.'}])
+        self.fx.git(repo, 'add', '-A')
+        gate = backtest.run_gate(repo, base, self.fx.root / 'g', env)
+        self.assertEqual((gate['managed_task'], gate['outcome']), ('second', 'unjustified'))
+        refused, = gate['revisions']
+        self.assertEqual((refused['version'].split(':')[0], refused['added'], refused['accepted']),
+                         ('second', {'R2 (new)': ['access']}, False))
+
+    def test_an_unapproved_revise_or_task_judges_nothing_new(self):
+        repo, base, env, ase = self.gated_repo('unapproved')
+        hunk = self.approved_task(repo, env, ase)
+        self.ledger(repo, ase, 't', [{'hunk': hunk, 'reason': 'implements:R1', 'why': 'Refuses a suspended user.'}])
+
+        def declare(contract):
+            contract['intent']['requirements'][0]['changes'] = ['access']
+        self.revise(repo, ase, 't', declare, None)
+        self.fx.git(repo, 'add', '-A')
+        gate = backtest.run_gate(repo, base, self.fx.root / 'g1', env)
+        self.assertEqual((gate['outcome'], [(row['version'], row['accepted']) for row in gate['revisions']]),
+                         ('awaiting owner approval', [('current, not approved', False)]))
+        other, base2, env2, ase2 = self.gated_repo('never')
+        (other / '.devframework' / 'local' / 'intent.json').write_text(json.dumps({
+            'problem': 'p', 'requirements': [{'id': 'R1', 'text': 'r'}],
+            'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files']}), encoding='utf-8')
+        ase2('task', 'quick', '--id', 'u', '--request', 'r', '--resource', 'app', '--test', 'python -m unittest',
+             '--summary', 's', '--user-message-ref', backtest.REQUEST_REF, '--intent', '.devframework/local/intent.json')
+        (other / 'app' / 'login.py').write_text('def login(user):\n    return None\n', encoding='utf-8')
+        self.fx.git(other, 'add', '-A')
+        gate = backtest.run_gate(other, base2, self.fx.root / 'g2', env2)
+        self.assertEqual((gate['gate'], gate['outcome']), ('ran', 'unjustified'), gate.get('reason'))
+        self.assertIn('never approved', gate['reasons'][0])
+
+    def test_revision_history_is_judged_against_the_accepted_intent(self):
+        unchanged = ['access']
+
+        def contract(changes, request='r', requirements=True):
+            rows = [{'id': 'R1', 'text': 't', 'changes': changes}] if requirements else []
+            return {'request': request, 'intent': {'problem': 'p', 'unchanged': unchanged, 'requirements': rows}}
+        history = {'approvals': ['t:1', 't:2', 't:3'],
+                   'contracts': {'t:1': contract([]), 't:2': contract([], request='more'), 't:3': contract(['access'], 'more')}}
+        rows, accepted = backtest.review_revisions(history, history['contracts']['t:3'])
+        # A refused change outside the intent is not counted again against the next, category-only revision.
+        self.assertEqual([(row['version'], row['accepted']) for row in rows], [('t:2', False), ('t:3', True)])
+        self.assertEqual(accepted['intent']['requirements'][0]['changes'], ['access'])
+        # Undoing the refused change while adding a category is a category-only revision too.
+        history['contracts']['t:3'] = contract(['access'])
+        rows, accepted = backtest.review_revisions(history, history['contracts']['t:3'])
+        self.assertEqual([(row['version'], row['accepted']) for row in rows], [('t:2', False), ('t:3', True)])
+        # An approval before the task had an intent is not the base; without the archive nothing is accepted.
+        history = {'approvals': ['t:1', 't:2'], 'contracts': {'t:1': contract([], requirements=False), 't:2': contract([])}}
+        self.assertEqual(backtest.review_revisions(history, history['contracts']['t:2']), ([], history['contracts']['t:2']))
+        self.assertEqual(backtest.review_revisions({'approvals': ['t:1'], 'contracts': {}}, contract([])), ([], None))
+        self.assertEqual(backtest.hunk_outcome(['touches unchanged access without owner_approval']), 'awaiting owner approval')
+        self.assertEqual(backtest.hunk_outcome(['owner_approval must be prompt:<id> or a quote']), 'unjustified')
+
+    def test_revision_verdicts(self):
+        accepted = {'request': 'r', 'intent': {'problem': 'p', 'unchanged': ['access'],
+                                               'requirements': [{'id': 'R1', 'text': 't', 'changes': ['messages']}]}}
+
+        def revised(edit):
+            value = json.loads(json.dumps(accepted))
+            edit(value)
+            return backtest.revision_verdict(accepted, value)
+        self.assertEqual(revised(lambda c: c['intent']['requirements'][0]['changes'].append('access')),
+                         (None, {'R1': ['access']}))
+        for edit, needle in ((lambda c: c['intent']['requirements'].append({'id': 'R2', 'text': 'u'}), 'adds requirement R2'),
+                             (lambda c: c['intent']['requirements'][0].update(text='wider'), 'rewords R1'),
+                             (lambda c: c['intent']['requirements'][0].update(changes=[]), 'removes a category'),
+                             (lambda c: c['intent'].update(problem='another'), 'problem, pattern or unchanged'),
+                             (lambda c: c.update(request='more'), 'changes request')):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, revised(edit)[0])
 
     def test_edits_made_before_the_task_was_approved_block_the_gate(self):
         repo = self.fx.root / 'gated'
@@ -537,8 +818,13 @@ class BacktestInputs(unittest.TestCase):
         gate = backtest.run_gate(repo, base, self.fx.root / 'gate2', env)
         self.assertEqual((gate['gate'], gate['status']), ('ran', 'BLOCKED'), gate.get('reason'))
         rows = json.loads((self.fx.root / 'gate2' / 'final-diff-hunks.json').read_text(encoding='utf-8'))
-        audit = next(row for row in rows if row['id'].startswith('app/middleware/audit.py'))
-        self.assertTrue(any('Unknown captured prompt' in item for item in audit['problems']), audit)
+        # Every ledger owner approval is ignored, a prompt reference too: these hunks wait for the owner.
+        found = {row['id'].rsplit('#', 1)[0]: row['problems'] for row in rows}
+        self.assertEqual(found['app/middleware/audit.py'], ['touches unchanged shared_files without owner_approval'])
+        self.assertEqual(found['assets/after.bin'], ['a whole-file change not compared by line needs owner_approval'])
+        self.assertEqual(sorted((row['hunk'].rsplit('#', 1)[0], row['whole_file']) for row in gate['awaiting']),
+                         [('app/middleware/audit.py', False), ('assets/after.bin', True)])
+        self.assertEqual(gate['owner_approvals_cited'], 3)
         binary = [reason for reason in gate['reasons'] if 'binary file' in reason]
         self.assertEqual(len(binary), 1, gate['reasons'])
         self.assertIn('assets/before.bin', binary[0], 'a binary file changed before approval is unjustified')
@@ -754,6 +1040,70 @@ class BacktestInputs(unittest.TestCase):
         rules = backtest.denied_git_escapes()
         self.assertIn('Bash(git diff * --no-index *)', rules)
         self.assertIn('Bash(git log --output=*)', rules)
+
+    def test_a_file_the_cli_announced_as_saved_output_is_inside_and_nothing_else_in_the_profile_is(self):
+        work = self.fx.root / 'work'
+        repo = work / 'r' / 'r000001' / 'w'
+        profile = self.fx.root / 'profile'  # an invented Claude profile
+        folder = profile / 'projects' / 'work-r-r000001-w' / 'session-one' / 'tool-results'
+        spill, posix = folder / 'b1.txt', (folder / 'b1.txt').as_posix()
+        protected = {'the work root': work, backtest.PROFILE: profile, 'the output folder': self.fx.root / 'out'}
+        stream = self.fx.root / 'stream.jsonl'
+
+        def audit(*events, cwd=repo, allowed=()):
+            stream.write_text('\n'.join(json.dumps(event) for event in events), encoding='utf-8')
+            return backtest.audit_session(stream, cwd, protected, allowed=allowed)
+
+        build = tool_call('Bash', {'command': 'make build'}, 0)
+        # The tool's own output stays apart from the notice the CLI put in its place.
+        announced = {**tool_result(spill_notice(spill)),
+                     'tool_use_result': {'stdout': 'error A\n' * 9000, 'stderr': '', 'persistedOutputPath': str(spill)}}
+        reads = [tool_call('Read', {'file_path': str(spill), 'allow_large': True}),
+                 tool_call('Grep', {'pattern': 'error', 'path': str(spill), 'output_mode': 'content'}),
+                 tool_call('Bash', {'command': f'grep -n "" "{posix}" | grep -v warning | head -50'}),
+                 tool_call('Bash', {'command': f"grep -E 'error|failed' '{spill}' | sort -u; grep -c ok \"{posix}\""})]
+        self.assertEqual(audit(build, announced, *reads), ([], []))
+        self.assertEqual(audit(build, tool_result([{'type': 'text', 'text': spill_notice(spill)}]), *reads), ([], []))
+        self.assertEqual(len(backtest.audit_session(stream, repo, protected, cli_spill=False)[0]), 4,
+                         'without the rule every read of it leaves the copy')
+        # A judge reads its packet and the file the CLI announced to it.
+        packet, checkout = work / 'p' / 'packet1', work / 'j' / 'task1'
+        self.assertEqual(audit(tool_call('Read', {'file_path': str(packet / 'candidate.diff')}, 0), announced, reads[0],
+                               tool_call('Bash', {'command': f'grep -c "+" "{(packet / "reference.diff").as_posix()}"'}, 2),
+                               cwd=checkout, allowed=[packet]), ([], []))
+
+        read = tool_call('Read', {'file_path': str(spill)})
+        named = {'another file in the same folder': [announced, tool_call('Read', {'file_path': str(folder / 'b2.txt')})],
+                 'the folder itself': [announced, tool_call('Grep', {'pattern': 'x', 'path': str(folder)})],
+                 'a glob over it': [announced, tool_call('Glob', {'pattern': (folder / '*.txt').as_posix()})],
+                 'a shell listing of it': [announced, tool_call('Bash', {'command': f'ls "{folder.as_posix()}"'})],
+                 'another session': [announced, tool_call('Read', {'file_path': str(
+                     profile / 'projects' / 'work-r-r000002-w' / 'session-two' / 'tool-results' / 'b1.txt')})],
+                 'a longer name': [announced, tool_call('Bash', {'command': f'cat "{posix}.bak"'})],
+                 'a way on through it': [announced, tool_call('Bash', {'command': f'grep -n "" "{posix}/../../../x.jsonl"'})],
+                 'a read before the notice': [read, announced],
+                 'a notice inside the output': [tool_result('build log\n' + spill_notice(spill)), read],
+                 'a notice the tool printed itself': [
+                     {**tool_result(spill_notice(spill)), 'tool_use_result': {'stdout': spill_notice(spill), 'stderr': ''}},
+                     read],
+                 'a notice the tool printed after a blank line': [
+                     {**tool_result(spill_notice(spill)),
+                      'tool_use_result': {'stdout': '\n' + spill_notice(spill), 'stderr': ''}}, read],
+                 'a notice in a subagent reply': [
+                     {**tool_result([{'type': 'text', 'text': spill_notice(spill)}]),
+                      'tool_use_result': {'content': [{'type': 'text', 'text': spill_notice(spill)}]}}, read],
+                 'a notice for a file outside tool-results': [
+                     tool_result(spill_notice(profile / 'settings.json')),
+                     tool_call('Read', {'file_path': str(profile / 'settings.json')})],
+                 'a path only the assistant wrote': [
+                     {'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': spill_notice(spill)}]}}, read],
+                 'a path only in a tool input': [
+                     tool_call('Write', {'file_path': 'notes.txt', 'content': spill_notice(spill)}, 3), read]}
+        for case, events in named.items():
+            escapes, _ = audit(build, *events)
+            flagged = next(event for event in reversed(events) if event['type'] == 'assistant'
+                           and event['message']['content'][0]['type'] == 'tool_use')
+            self.assertIn(audit_row(flagged, backtest.PROFILE), escapes, case)
 
 
 class BacktestScoring(unittest.TestCase):
