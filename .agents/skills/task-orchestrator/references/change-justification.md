@@ -92,8 +92,18 @@ outside the repository or in an ignored folder (it is not part of the diff):
   `decision` says why that source is reused or why there is none (a settings channel or options
   class that already carries values of this kind is a source; only without one is a named
   constant fine).
-  One new value set in each consumer of a shared component or helper (`duplicated_values`) is
-  blocked: set the default once in the shared one, or get `owner_approval`.
+- The same record is required for a hunk that adds or extends a condition selecting members of an
+  enum or a fixed set: `== X` / `!= X` chains, `in` or `Contains` over literal members, new switch
+  arms, a new list of members (`task hunks` lists them as `member_conditions`). `checked` names
+  where that set is already defined or mapped (an existing mapping, switch, list or helper);
+  `decision` says whether the new condition is derived from that source or why it cannot be.
+  Extending an existing inline chain in its existing style is fine when the search shows no source
+  of that set, as is comparing a plain string status inline where its siblings do.
+- One new value set in each consumer of a shared component or helper, or the same exclusion,
+  membership list or `||` chain over members of a type the project defines as an enum added in two
+  or more code files of one language (`duplicated_values`), is blocked: keep it once in the shared
+  component, helper, mapping or list, or get `owner_approval`. A single equality or a switch arm
+  selects one case and is not a repeat.
 - `implements:Rk`, or `required_by:<hunk>` with a chain that ends in `implements` within two
   links, through hunks of the current diff. Restructuring that a requirement's change needs is
   `required_by` the hunk it serves. A statement moved into a helper the diff extracts is not a
@@ -125,11 +135,13 @@ outside the repository or in an ignored folder (it is not part of the diff):
    entry; hunks in unchanged categories carry an approval. Heuristics: authorization attributes
    and role checks, visibility conditions, moved statements, signature and parameter changes,
    new exception types, shared-file globs; a new file, registration or global handler without an
-   implements chain is named as such; a new value without a search record, and one new value set
-   in several consumers, are blocked. Tuned per project in `.devframework/config.toml`
-   under `[change_justification]`; never skipped. Keys (regular expressions unless noted):
-   `access`, `access_predicates`, `conditions`, `visibility`, `signatures`, `definitions`,
-   `error_types`, `messages`, `statuses`, `registrations`, `global_handlers`, `new_values`; `shared_files` and
+   implements chain is named as such; a new value or member condition without a search record, and
+   one new value or member condition repeated in several consumers, are blocked. Tuned per project
+   in `.devframework/config.toml` under `[change_justification]`; never skipped. Keys (regular
+   expressions unless noted): `access`, `access_predicates`, `conditions`, `visibility`,
+   `signatures`, `definitions`, `error_types`, `messages`, `statuses`, `registrations`,
+   `global_handlers`, `new_values`, `member_conditions` (group 1 holds the members),
+   `enum_definitions` (group 1 holds the enum type's name); `shared_files` and
    `ablation_links` (globs and folders);
    `similar_line_ratio` (0.5-1; 1 means only exact moves count as reordering); and the complexity
    counters `new_types`, `new_flags`, `new_conditions`, `new_endpoints`, `new_extension_points`.
@@ -176,4 +188,6 @@ PR only after every validator passes.
 - a value repeated as a literal in each consumer where the codebase keeps values of its class in
   configuration exposed to other tiers, or a rule enforced on one tier where the codebase enforces
   such rules on the server;
+- an inline exclusion of one member of a set added in several places where an existing mapping or
+  list already defines that set;
 - handling of an edge case (partial results, new UI states) the ticket did not name and the change did not introduce.

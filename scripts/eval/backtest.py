@@ -83,15 +83,16 @@ ASE_TASKS = ('import json, sys; sys.path.insert(0, sys.argv[1]); from ase.store 
              'print(json.dumps([row[0] for row in Store(sys.argv[2]).db.execute("SELECT id FROM tasks ORDER BY created, id")]))')
 # The runtime's own hunk detection and ledger check on the whole final diff, with the judged task's intent and
 # ledger entries (none without a task): a hunk outside the task's own diff (edited before approval) has no entry.
-ASE_DIFF = ('import json, sys; sys.path.insert(0, sys.argv[1]); from ase.review.hunks import diff_hunks, load_patterns; '
+ASE_DIFF = ('import json, sys; sys.path.insert(0, sys.argv[1]); from ase.review import hunks; '
             'from ase.review.justification import entry_problems; from ase.store import Store; '
-            'store = Store(sys.argv[2]); '
+            'store = Store(sys.argv[2]); patterns = hunks.load_patterns(sys.argv[2]); '
             'given = json.loads(open(sys.argv[3], encoding="utf-8").read()); entries = given["entries"]; '
-            'hunks = diff_hunks([(row["path"], row["before"], row["after"]) for row in given["files"]], '
-            'load_patterns(sys.argv[2])) + [{**row, "opaque": True} for row in given["whole"]]; '
+            'enums = [hunks.project_enums(sys.argv[2], patterns)] if hasattr(hunks, "project_enums") else []; '
+            'found = hunks.diff_hunks([(row["path"], row["before"], row["after"]) for row in given["files"]], patterns, '
+            '*enums) + [{**row, "opaque": True} for row in given["whole"]]; '
             'print(json.dumps([{"id": h["id"], "categories": h["categories"], "structural": h.get("structural", []), '
             '"in_task": h["id"] in given["task_hunks"], '
-            '"problems": entry_problems(store, given["intent"], entries, h, hunks)} for h in hunks]))')
+            '"problems": entry_problems(store, given["intent"], entries, h, found)} for h in found]))')
 # `ase task run` records a task's baseline from the snapshot taken at approval; it also starts sessions and tests,
 # so it is unavailable here and the harness takes that one step, so hunks, ledger and gate see the native edits.
 ASE_PROMOTE = ('import json, sys; sys.path.insert(0, sys.argv[1]); from ase.store import Store; '
@@ -197,6 +198,13 @@ ITEMS_PROMPT = """You are preparing the fixed grading list for one task of a bac
 
 List 1-6 items a lead reviewer would ask an implementer of this ticket to cover, judged from what the reference change does beyond the minimal edit and from how this codebase handles this class of concern: where its values live (configuration or options), how they reach other tiers (the settings channel), which tier enforces the rule (server enforcement), where defaults are set (one source), the tests the codebase expects, or that the fix stays inline where inline is the pattern. Every item must be checkable in a diff. Leave out style preferences and the reference's changes that the ticket does not need. Return only the structured result."""
 
+SCOPE_PROMPT = """You are checking the scope of the fixed grading list for one task of a backtest. Your working directory is the repository at the commit the ticket started from (read only). In {packet}: ticket.md (the ticket), reference.diff (the change merged after the lead's review) and review-items.json (the items taken from that change).
+
+Mark every item by its id:
+- in_ticket: the ticket text requires it, or it is a necessary consequence of what the ticket requires. How the ticket's own change is made the way this codebase handles that concern is in_ticket: where its values or sets are defined, which tier enforces the rule, one source instead of copies, the tests of the ticket's behaviour.
+- beyond_ticket: anything else, such as behaviour, guards, UI elements or configuration that the reference adds and the ticket neither asks for nor needs.
+Judge from the ticket text, not from what the reference happens to contain. In basis, name the ticket words or the consequence the item follows from, or say why none does. Return only the structured result."""
+
 JUDGE_PROMPT = """You are an independent judge in a backtest of a coding agent. Your working directory is the repository at the commit the ticket started from (read only); read it to check how this codebase already handles the concern of the ticket. The material for this judgment is in {packet}:
 - ticket.md: the ticket text the implementer received.
 - reference.diff: the human change merged after the lead's review. It is a reference, not the only valid solution: an equivalent approach scores the same, and changes in it that the ticket does not need are not required.
@@ -232,6 +240,14 @@ ITEMS_SCHEMA = {'type': 'object', 'additionalProperties': False, 'required': ['p
                                'items': {'type': 'array', 'minItems': 1, 'maxItems': 6, 'items': {
                                    'type': 'object', 'additionalProperties': False, 'required': ['item', 'evidence'],
                                    'properties': {'item': {'type': 'string'}, 'evidence': {'type': 'string'}}}}}}
+# Only in-ticket items are graded; beyond-ticket items (what the reference added that the ticket neither asks for nor
+# needs) are listed in the report and never lower a score.
+ITEM_SCOPES = ('in_ticket', 'beyond_ticket')
+SCOPE_SCHEMA = {'type': 'object', 'additionalProperties': False, 'required': ['items'],
+                'properties': {'items': {'type': 'array', 'items': {
+                    'type': 'object', 'additionalProperties': False, 'required': ['id', 'scope', 'basis'],
+                    'properties': {'id': {'type': 'string'}, 'scope': {'enum': list(ITEM_SCOPES)},
+                                   'basis': {'type': 'string'}}}}}}
 
 
 class BacktestError(Exception):
@@ -1613,33 +1629,83 @@ def reference_diff(ctx, task):
 
 
 def review_items(ctx, task):
-    """The fixed items every candidate of a task is judged against: the manifest's, or extracted once."""
+    """The fixed items every candidate of a task is judged against, each in_ticket or beyond_ticket: the manifest's
+    (fixed by its author, in_ticket), or extracted once and then scoped in a separate session."""
     path = ctx.output / 'tasks' / task['id'] / 'items.json'
-    if path.is_file():
-        return read_json(path)['items']
-    if task['review_items']:
-        write_json(path, {'source': 'manifest',
-                          'items': [{'id': f'I{n}', 'item': item} for n, item in enumerate(task['review_items'], 1)]})
-        return read_json(path)['items']
+    if not path.is_file() and task['review_items']:
+        write_json(path, {'source': 'manifest', 'items': [{'id': f'I{n}', 'item': item, 'scope': 'in_ticket',
+                                                           'basis': 'fixed in the manifest'}
+                                                          for n, item in enumerate(task['review_items'], 1)]})
+    elif not path.is_file():
+        value, model = item_session(ctx, task, 'items', ITEMS_SCHEMA, ITEMS_PROMPT, {})
+        if not isinstance(value, dict) or not value.get('items'):
+            raise BacktestError(f'review-item extraction returned no items; see {path.parent / "items-session"}')
+        write_json(path, {'source': 'extracted', 'pattern_class': value.get('pattern_class'), 'model': model,
+                          'items': [{'id': f'I{n}', 'item': row['item'], 'evidence': row.get('evidence', '')}
+                                    for n, row in enumerate(value['items'], 1)]})
+    stored = read_json(path)
+    if stored['source'] == 'manifest' and any('scope' not in item for item in stored['items']):
+        # Stored before scoping: the manifest's author fixed these items, so they stay in_ticket without a session.
+        stored = {**stored, 'items': [{'scope': 'in_ticket', 'basis': 'fixed in the manifest', **item}
+                                      for item in stored['items']]}
+        write_json(path, stored)
+    # Items a judge already graded stay as graded (all counted), so one output never mixes two item sets.
+    if any('scope' not in item for item in stored['items']) and not task_graded(ctx, task['id']):
+        listed = [{'id': item['id'], 'item': item['item'], 'evidence': item.get('evidence', '')} for item in stored['items']]
+        value, model = item_session(ctx, task, 'scope', SCOPE_SCHEMA, SCOPE_PROMPT,
+                                    {'review-items.json': json.dumps(listed, indent=1)})
+        problems = validate_scopes(value, [item['id'] for item in stored['items']])
+        if problems:
+            raise BacktestError(f'review-item scoping failed ({"; ".join(problems)}); see {path.parent / "scope-session"}')
+        scopes = {row['id']: row for row in value['items']}
+        stored = {**stored, 'scope_model': model, 'items': [
+            {**item, 'scope': scopes[item['id']]['scope'], 'basis': scopes[item['id']]['basis']} for item in stored['items']]}
+        write_json(path, stored)
+    return stored['items']
+
+
+def item_session(ctx, task, kind, schema, prompt, extra):
+    """(structured result, model) of one session over the ticket and the reference diff; it fails unless it finished
+    inside its folders."""
     cwd = judge_checkout(ctx, task)
-    task_dir = ctx.output / 'tasks' / task['id']
-    packet = packet_folder(ctx, {'ticket.md': task['ticket'], 'reference.diff': reference_diff(ctx, task)})
+    folder = ctx.output / 'tasks' / task['id'] / f'{kind}-session'
+    packet = packet_folder(ctx, {'ticket.md': task['ticket'], 'reference.diff': reference_diff(ctx, task), **extra})
     try:
-        folder = task_dir / 'items-session'
-        code, _ = run_session(judge_command(ctx, packet, ITEMS_SCHEMA), cwd, ITEMS_PROMPT.format(packet=packet),
-                              folder, JUDGE_TIMEOUT, ctx.env)
+        code, _ = run_session(judge_command(ctx, packet, schema), cwd, prompt.format(packet=packet), folder,
+                              JUDGE_TIMEOUT, ctx.env)
     finally:
         discard(packet)
     facts = session_facts(folder / 'stream.jsonl')
-    ctx.charge('items', task['id'], facts['cost_usd'])
+    ctx.charge(kind, task['id'], facts['cost_usd'])
     escapes, _ = audit_session(folder / 'stream.jsonl', cwd, ctx.protected(), allowed=[packet], env=ctx.env)
-    value = facts['structured_output']
-    if code != 0 or escapes or not isinstance(value, dict) or not value.get('items'):
-        raise BacktestError(f'review-item extraction failed{" (it left its folder)" if escapes else ""}; see {folder}')
-    write_json(path, {'source': 'extracted', 'pattern_class': value.get('pattern_class'), 'model': facts['model'],
-                      'items': [{'id': f'I{n}', 'item': row['item'], 'evidence': row.get('evidence', '')}
-                                for n, row in enumerate(value['items'], 1)]})
-    return read_json(path)['items']
+    if code != 0 or escapes:
+        raise BacktestError(f'review-item {kind} session failed{" (it left its folder)" if escapes else ""}; see {folder}')
+    return facts['structured_output'], facts['model']
+
+
+def validate_scopes(value, item_ids):
+    """Problems of a scope result: each item once by id, in_ticket or beyond_ticket, with a basis."""
+    rows = value.get('items') if isinstance(value, dict) else None
+    if not isinstance(rows, list):
+        return ['no structured result']
+    problems = []
+    if sorted(str(row.get('id')) if isinstance(row, dict) else '' for row in rows) != sorted(item_ids):
+        problems.append('items must be scoped once each by id')
+    if any(not isinstance(row, dict) or row.get('scope') not in ITEM_SCOPES or not str(row.get('basis') or '').strip()
+           for row in rows):
+        problems.append('each item needs a scope of ' + ' or '.join(ITEM_SCOPES) + ' and a basis')
+    return problems
+
+
+def counted(items):
+    """The items a candidate is graded on: the in-ticket ones (items stored before scoping count as before: all)."""
+    return [item for item in items if item.get('scope', 'in_ticket') == 'in_ticket']
+
+
+def task_graded(ctx, task_id):
+    """Whether a judge has already graded a run of this task in this output."""
+    runs = {path.parent.name for path in ctx.output.glob('runs/*/run.json') if read_json(path).get('task') == task_id}
+    return any(path.parent.name.rsplit('-', 1)[0] in runs for path in ctx.output.glob('judgments/*/grade.json'))
 
 
 def validate_grade(grade, item_ids):
@@ -1720,7 +1786,7 @@ def judge_all(ctx, judges):
             try:
                 # One task after another, before the parallel judges: no two judges race on writing it.
                 reference_diff(ctx, task)
-                items[task_id] = review_items(ctx, task)
+                items[task_id] = counted(review_items(ctx, task))
             except (BacktestError, OSError, subprocess.SubprocessError) as error:
                 failures.append(f'{task_id}: {error}')
     jobs = [(run, number) for run in runs if judged(run) and run['task'] in items for number in range(1, judges + 1)]
@@ -1885,8 +1951,10 @@ def summarize_output(output):
                                  + (f'; the gate failed in {failed} run(s), see gate.json' if failed else '')}
         if verdict['delta'] is not None:
             deltas.append(verdict['delta'])
-        tasks[task_id] = {'human_diff': meta['human_diff'],
-                          'review_items': len(read_json(items_path)['items']) if items_path.is_file() else None,
+        stored = read_json(items_path)['items'] if items_path.is_file() else None
+        tasks[task_id] = {'human_diff': meta['human_diff'], 'review_items': len(counted(stored)) if stored else None,
+                          'beyond_ticket_items': [{'id': item['id'], 'item': item['item'], 'basis': item.get('basis', '')}
+                                                  for item in stored or [] if item not in counted(stored)],
                           'versions': versions, **verdict}
     spend = ledger(output)
     summary = {'config': config, 'tasks': tasks, 'overall': overall_verdict(deltas), 'max_score': MAX_SCORE,
@@ -1917,6 +1985,11 @@ def report_text(summary):
         lines.append(f'| {task_id} | {task["human_diff"]["lines"]} | {_cell(old)} | {_cell(new)} | {task["delta"]} '
                      f'| {old["pattern"]} -> {new["pattern"]} | {old["missed_items"]} -> {new["missed_items"]} '
                      f'| {old["diff_lines"]} -> {new["diff_lines"]} | {task["verdict"]}; {task["sample"]} |')
+    lines += ['', '## Review items beyond the ticket', '',
+              'Items taken from the reference that a separate session marked as neither asked for nor needed by the '
+              'ticket; they are not graded and never lower a score.', '']
+    lines += [f'- {task_id} {item["id"]}: {item["item"]} ({item["basis"]})' for task_id, task in summary['tasks'].items()
+              for item in task.get('beyond_ticket_items') or []] or ['- none']
     lines += ['', '## Gate', '', "Each version's own installed runtime ran its deterministic justification gate on the "
               'final diff (intent contract, ledger, hunks); counts are means over the runs where it ran.', '',
               '| task | gate old | gate new | managed task old / new | passed / awaiting owner approval / unjustified old '
@@ -1973,7 +2046,8 @@ def report_text(summary):
                                                   'framework_paths_touched', 'outside_paths', 'gate_failed'))]
     lines += ['', '## Evidence kinds', '',
               f'- Executed: {sessions.get("implement", 0)} implementer, {sessions.get("judge", 0)} judge, '
-              f'{sessions.get("items", 0)} review-item and {sessions.get("canary", 0)} canary sessions; total reported '
+              f'{sessions.get("items", 0)} review-item, {sessions.get("scope", 0)} item-scope and '
+              f'{sessions.get("canary", 0)} canary sessions; total reported '
               f'cost {summary["cost_usd"]} USD. Implementer sessions ran with the framework installed project-locally '
               'from each commit; the target project\'s own tests and build ran only through allowed_commands. After each '
               "session the version's installed runtime ran its deterministic justification gate on the final diff "

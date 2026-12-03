@@ -77,7 +77,13 @@ elif '--json-schema' in args:
             {'type': 'tool_use', 'id': 'look', 'name': 'Read', 'input': {'file_path': os.environ['FAKE_JUDGE_ESCAPE']}}]}}))
     if 'pattern_class' in schema['properties']:
         result(structured_output={'pattern_class': 'limit -> settings', 'items': [
-            {'item': 'The limit comes from the settings', 'evidence': 'app/settings.py:1'}]})
+            {'item': 'The limit comes from the settings', 'evidence': 'app/settings.py:1'},
+            {'item': 'A close button the ticket does not ask for', 'evidence': 'app/view.py:1'}]})
+    elif 'items' in schema['properties']:
+        items = json.loads((packet / 'review-items.json').read_text(encoding='utf-8'))
+        result(structured_output={'items': [
+            {'id': item['id'], 'scope': 'beyond_ticket' if 'does not ask' in item['item'] else 'in_ticket',
+             'basis': 'scripted'} for item in items]})
     else:
         items = json.loads((packet / 'review-items.json').read_text(encoding='utf-8'))
         good = 'SETTINGS' in (packet / 'candidate.diff').read_text(encoding='utf-8')
@@ -294,7 +300,7 @@ class BacktestEndToEnd(unittest.TestCase):
             self.assertNotIn('.claude/skills', diff)
             self.assertEqual('SETTINGS' in diff, run['arm'] == 'new', 'each run used its own framework version')
             self.assertEqual(run['install']['update_status'], 'COMPLETE')
-        grades = [row for row in self.fx.logged('judge') if 'review-items.json' in row['files']]
+        grades = [row for row in self.fx.logged('judge') if 'candidate.diff' in row['files']]
         self.assertEqual(len(grades), 8)
         implementer_folders = [row['cwd'] for row in implementer]
         for row in grades:
@@ -304,9 +310,17 @@ class BacktestEndToEnd(unittest.TestCase):
             self.assertIn('<working copy>', row['text'], 'the reply reaches judges without its run folder')
             for secret in [*runs, *implementer_folders, self.fx.old, self.fx.new, 'version old', 'version new']:
                 self.assertNotIn(secret, row['prompt'] + row['text'])
-        self.assertEqual(json.loads((self.output / 'tasks/t1/items.json').read_text(encoding='utf-8'))['source'], 'extracted')
-        self.assertEqual(json.loads((self.output / 'tasks/t2/items.json').read_text(encoding='utf-8'))['source'], 'manifest')
+        extracted = json.loads((self.output / 'tasks/t1/items.json').read_text(encoding='utf-8'))
+        self.assertEqual(extracted['source'], 'extracted')
+        self.assertEqual([item['scope'] for item in extracted['items']], ['in_ticket', 'beyond_ticket'])
+        fixed = json.loads((self.output / 'tasks/t2/items.json').read_text(encoding='utf-8'))
+        self.assertEqual((fixed['source'], {item['scope'] for item in fixed['items']}), ('manifest', {'in_ticket'}))
+        # Judges grade only the in-ticket items: the beyond-ticket one never reaches them.
+        for row in grades:
+            self.assertNotIn('does not ask for', row['text'])
         summary = self.summary()
+        self.assertEqual((summary['tasks']['t1']['review_items'], summary['tasks']['t2']['review_items']), (1, 2))
+        self.assertEqual([item['id'] for item in summary['tasks']['t1']['beyond_ticket_items']], ['I2'])
         for task_id in ('t1', 't2'):
             task = summary['tasks'][task_id]
             self.assertEqual((task['versions']['old']['mean'], task['versions']['new']['mean']), (6.0, 10.0))
@@ -315,10 +329,11 @@ class BacktestEndToEnd(unittest.TestCase):
             self.assertIn('too small to tell', task['sample'])
         self.assertEqual(summary['tasks']['t2']['versions']['old']['missed_items'], 2.0)
         self.assertIn('too small to tell', summary['overall']['sample'])
-        self.assertEqual(summary['sessions'], {'canary': 2, 'implement': 8, 'items': 1, 'judge': 8})
-        self.assertAlmostEqual(summary['cost_usd'], 0.19)
+        self.assertEqual(summary['sessions'], {'canary': 2, 'implement': 8, 'items': 1, 'judge': 8, 'scope': 1})
+        self.assertAlmostEqual(summary['cost_usd'], 0.20)
         report = (self.output / 'report.md').read_text(encoding='utf-8')
         self.assertIn('| t1 |', report)
+        self.assertIn('- t1 I2: A close button the ticket does not ask for (scripted)', report)
         self.assertIn('Claude-family', report)
 
     def test_a_partial_output_resumes_in_a_fresh_work_root_and_more_judges_can_be_added(self):
@@ -592,7 +607,7 @@ class BacktestInputs(unittest.TestCase):
         ase('task', 'approve', task_id, '--proposal-hash', quick['proposal_hash'], '--stage', 'implement',
             '--user-message-ref', backtest.APPROVAL_REF)
         backtest._ase(repo, backtest.ASE_PROMOTE, [str(repo)], env)  # what the harness does while a session runs
-        (repo / 'app' / 'login.py').write_text('def login(user):\n    if user.status == "suspended":\n'
+        (repo / 'app' / 'login.py').write_text('def login(user):\n    if user.suspended:\n'
                                                '        return Forbidden(user)\n    return user\n', encoding='utf-8')
         hunk = next(row['id'] for row in ase('task', 'hunks', task_id)['hunks'])
         return hunk
@@ -789,7 +804,7 @@ class BacktestInputs(unittest.TestCase):
                     '--intent', '.devframework/local/intent.json')
         ase('task', 'approve', 'late', '--proposal-hash', quick['proposal_hash'], '--stage', 'implement',
             '--user-message-ref', backtest.APPROVAL_REF)
-        (repo / 'app' / 'login.py').write_text('def login(user):\n    if user.status == "suspended":\n'
+        (repo / 'app' / 'login.py').write_text('def login(user):\n    if user.suspended:\n'
                                                '        raise PermissionError(user)\n    return user\n', encoding='utf-8')
         self.fx.git(repo, 'add', '-A')
         gate = backtest.run_gate(repo, base, self.fx.root / 'gate', env)
@@ -1146,6 +1161,56 @@ class BacktestScoring(unittest.TestCase):
         self.assertTrue(backtest.validate_grade(grade, ['I1']))
         self.assertTrue(backtest.validate_grade({**grade, 'pattern': criterion(3)}, ['I1', 'I2']))
         self.assertEqual(backtest.validate_grade(None, []), ['no structured result'])
+
+    def test_items_are_scoped_and_only_in_ticket_items_are_graded(self):
+        scoped = {'items': [{'id': 'I1', 'scope': 'in_ticket', 'basis': 'the ticket asks for it'},
+                            {'id': 'I2', 'scope': 'beyond_ticket', 'basis': 'the reference added a guard'}]}
+        self.assertEqual(backtest.validate_scopes(scoped, ['I1', 'I2']), [])
+        for broken, ids in (({'items': scoped['items'][:1]}, ['I1', 'I2']),
+                            ({'items': scoped['items'] * 2}, ['I1', 'I2']),
+                            ({'items': [{**scoped['items'][0], 'scope': 'optional'}]}, ['I1']),
+                            ({'items': [{**scoped['items'][0], 'basis': ' '}]}, ['I1']), (None, ['I1'])):
+            with self.subTest(broken=broken):
+                self.assertTrue(backtest.validate_scopes(broken, ids))
+        items = [{'id': 'I1', 'item': 'a', **scoped['items'][0]}, {'id': 'I2', 'item': 'b', **scoped['items'][1]},
+                 {'id': 'I3', 'item': 'c'}]  # stored before scoping: counted as before
+        self.assertEqual([item['id'] for item in backtest.counted(items)], ['I1', 'I3'])
+        # A candidate that covers every in-ticket item scores full on items, whatever the reference added beyond.
+        criterion = lambda value: {'reason': 'x', 'score': value}
+        grade = {**{name: criterion(2) for name in backtest.CRITERIA}, 'summary': '',
+                 'review_items': [{'id': item['id'], 'status': 'covered', 'evidence': ''} for item in backtest.counted(items)]}
+        self.assertEqual(backtest.validate_grade(grade, [item['id'] for item in backtest.counted(items)]), [])
+        self.assertEqual(backtest.score(grade), (10.0, 0.0))
+        self.assertEqual(backtest.score({**grade, 'review_items': []}), (10.0, 0.0))  # every item beyond the ticket
+
+    def test_stored_items_are_scoped_once_and_graded_ones_stay_as_graded(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            ctx = mock.Mock(output=output)
+            # Manifest items stored before scoping: fixed by their author, in_ticket without a session.
+            backtest.write_json(output / 'tasks/t2/items.json', {'source': 'manifest', 'items': [{'id': 'I1', 'item': 'x'}]})
+            with mock.patch.object(backtest, 'item_session', side_effect=AssertionError('no session')):
+                self.assertEqual([item['scope'] for item in backtest.review_items(ctx, {'id': 't2', 'review_items': ['x']})],
+                                 ['in_ticket'])
+            # Extracted items a judge already graded keep their unscoped set; ungraded ones get one scope session.
+            extracted = {'source': 'extracted', 'items': [{'id': 'I1', 'item': 'x'}, {'id': 'I2', 'item': 'y'}]}
+            backtest.write_json(output / 'tasks/t1/items.json', extracted)
+            backtest.write_json(output / 'runs/r1/run.json', {'task': 't1'})
+            backtest.write_json(output / 'judgments/r1-1/grade.json', {'candidate': 'r1'})
+            with mock.patch.object(backtest, 'item_session', side_effect=AssertionError('no session')):
+                self.assertEqual(backtest.review_items(ctx, {'id': 't1', 'review_items': []}), extracted['items'])
+            (output / 'judgments/r1-1/grade.json').unlink()
+            answer = {'items': [{'id': 'I1', 'scope': 'in_ticket', 'basis': 'asked'},
+                                {'id': 'I2', 'scope': 'beyond_ticket', 'basis': 'not asked'}]}
+            with mock.patch.object(backtest, 'item_session', return_value=(answer, 'fake-model')) as session:
+                items = backtest.review_items(ctx, {'id': 't1', 'review_items': []})
+                backtest.review_items(ctx, {'id': 't1', 'review_items': []})
+            self.assertEqual(session.call_count, 1)
+            self.assertEqual([item['id'] for item in backtest.counted(items)], ['I1'])
+            with mock.patch.object(backtest, 'item_session', return_value=({'items': answer['items'][:1]}, 'm')):
+                backtest.write_json(output / 'tasks/t3/items.json', extracted)
+                with self.assertRaisesRegex(backtest.BacktestError, 'scoping failed'):
+                    backtest.review_items(ctx, {'id': 't3', 'review_items': []})
 
     def test_task_verdicts_and_sample_size(self):
         clear = backtest.task_verdict([5.0, 6.0], [8.0, 9.0])

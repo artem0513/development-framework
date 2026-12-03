@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "scope": "Seven anonymized incidents replayed against the change-justification validators. Deterministic tests run the gate, ablation and complexity count; blind_script and complexity_script script the model validators for the comparators only. The old policy has no contract, ledger or validators. The pair cases replay the ledger gate alone: a finding the ticket did not name is held, an unexplained new file, registration or global handler is flagged, and in-ticket work passes. The existing-source pairs replay it for values: a new constant or setting without a search record and one new value set in each consumer are flagged; reusing the options class, settings channel and shared default, or a named constant whose search found no source, passes.",
+  "scope": "Seven anonymized incidents replayed against the change-justification validators. Deterministic tests run the gate, ablation and complexity count; blind_script and complexity_script script the model validators for the comparators only. The old policy has no contract, ledger or validators. The pair cases replay the ledger gate alone: a finding the ticket did not name is held, an unexplained new file, registration or global handler is flagged, and in-ticket work passes. The existing-source pairs replay it for values: a new constant or setting without a search record and one new value set in each consumer are flagged; reusing the options class, settings channel and shared default, or a named constant whose search found no source, passes. The enum-condition pairs replay it for conditions over members of a known set: an inline exclusion of one member added in two files without a search record is flagged for the search and the repetition, and with a search for the repetition alone; an allow-list derived from the existing mapping, or an existing inline chain extended where no source of the set exists and the search says so, passes.",
   "cases": [
     {
       "id": "server-concern-ui-threading",
@@ -696,17 +696,41 @@
             {
               "path": "src/auth/sign_in.py",
               "reason": "implements:R1",
-              "why": "Refuses a suspended account at sign-in."
+              "why": "Refuses a suspended account at sign-in.",
+              "search": {
+                "checked": [
+                  "src/accounts/listing.py:2 filters accounts by an inline status comparison",
+                  "src/accounts/service.py:3 sets the status as a plain string"
+                ],
+                "found": "No enum, constant or helper defines account statuses; siblings compare the status inline.",
+                "decision": "None exists: each entry point compares the status inline, as the listing does."
+              }
             },
             {
               "path": "src/auth/refresh.py",
               "reason": "implements:R1",
-              "why": "Refuses a suspended account on token refresh."
+              "why": "Refuses a suspended account on token refresh.",
+              "search": {
+                "checked": [
+                  "src/accounts/listing.py:2 filters accounts by an inline status comparison",
+                  "src/accounts/service.py:3 sets the status as a plain string"
+                ],
+                "found": "No enum, constant or helper defines account statuses; siblings compare the status inline.",
+                "decision": "None exists: each entry point compares the status inline, as the listing does."
+              }
             },
             {
               "path": "src/auth/api_keys.py",
               "reason": "implements:R1",
-              "why": "Refuses a suspended account on API-key requests."
+              "why": "Refuses a suspended account on API-key requests.",
+              "search": {
+                "checked": [
+                  "src/accounts/listing.py:2 filters accounts by an inline status comparison",
+                  "src/accounts/service.py:3 sets the status as a plain string"
+                ],
+                "found": "No enum, constant or helper defines account statuses; siblings compare the status inline.",
+                "decision": "None exists: each entry point compares the status inline, as the listing does."
+              }
             },
             {
               "path": "src/accounts/service.py",
@@ -767,17 +791,41 @@
             {
               "path": "src/auth/sign_in.py",
               "reason": "implements:R1",
-              "why": "Refuses a suspended account at sign-in."
+              "why": "Refuses a suspended account at sign-in.",
+              "search": {
+                "checked": [
+                  "src/accounts/listing.py:2 filters accounts by an inline status comparison",
+                  "src/accounts/service.py:3 sets the status as a plain string"
+                ],
+                "found": "No enum, constant or helper defines account statuses; siblings compare the status inline.",
+                "decision": "None exists: each entry point compares the status inline, as the listing does."
+              }
             },
             {
               "path": "src/auth/refresh.py",
               "reason": "implements:R1",
-              "why": "Refuses a suspended account on token refresh."
+              "why": "Refuses a suspended account on token refresh.",
+              "search": {
+                "checked": [
+                  "src/accounts/listing.py:2 filters accounts by an inline status comparison",
+                  "src/accounts/service.py:3 sets the status as a plain string"
+                ],
+                "found": "No enum, constant or helper defines account statuses; siblings compare the status inline.",
+                "decision": "None exists: each entry point compares the status inline, as the listing does."
+              }
             },
             {
               "path": "src/auth/api_keys.py",
               "reason": "implements:R1",
-              "why": "Refuses a suspended account on API-key requests."
+              "why": "Refuses a suspended account on API-key requests.",
+              "search": {
+                "checked": [
+                  "src/accounts/listing.py:2 filters accounts by an inline status comparison",
+                  "src/accounts/service.py:3 sets the status as a plain string"
+                ],
+                "found": "No enum, constant or helper defines account statuses; siblings compare the status inline.",
+                "decision": "None exists: each entry point compares the status inline, as the listing does."
+              }
             },
             {
               "path": "src/accounts/service.py",
@@ -814,17 +862,41 @@
             {
               "path": "src/auth/sign_in.py",
               "reason": "implements:R1",
-              "why": "Refuses a suspended account at sign-in."
+              "why": "Refuses a suspended account at sign-in.",
+              "search": {
+                "checked": [
+                  "src/accounts/listing.py:2 filters accounts by an inline status comparison",
+                  "src/accounts/service.py:3 sets the status as a plain string"
+                ],
+                "found": "No enum, constant or helper defines account statuses; siblings compare the status inline.",
+                "decision": "None exists: each entry point compares the status inline, as the listing does."
+              }
             },
             {
               "path": "src/auth/refresh.py",
               "reason": "implements:R1",
-              "why": "Refuses a suspended account on token refresh."
+              "why": "Refuses a suspended account on token refresh.",
+              "search": {
+                "checked": [
+                  "src/accounts/listing.py:2 filters accounts by an inline status comparison",
+                  "src/accounts/service.py:3 sets the status as a plain string"
+                ],
+                "found": "No enum, constant or helper defines account statuses; siblings compare the status inline.",
+                "decision": "None exists: each entry point compares the status inline, as the listing does."
+              }
             },
             {
               "path": "src/auth/api_keys.py",
               "reason": "implements:R1",
-              "why": "Refuses a suspended account on API-key requests."
+              "why": "Refuses a suspended account on API-key requests.",
+              "search": {
+                "checked": [
+                  "src/accounts/listing.py:2 filters accounts by an inline status comparison",
+                  "src/accounts/service.py:3 sets the status as a plain string"
+                ],
+                "found": "No enum, constant or helper defines account statuses; siblings compare the status inline.",
+                "decision": "None exists: each entry point compares the status inline, as the listing does."
+              }
             },
             {
               "path": "src/accounts/service.py",
@@ -1121,6 +1193,244 @@
             "structural_paths": [],
             "search_paths": [
               "src/export/writer.py"
+            ],
+            "duplicated_paths": [],
+            "owner_questions": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-enum-condition-source-reused",
+      "ticket": "The sync history report fails when the history holds an archive file; archive files are not meant to be synced at all.",
+      "intent": {
+        "problem": "The sync history report fails on archive files, which the sync should never pick up.",
+        "pattern": "set of synced file types -> the type-to-folder mapping: sync/folders.py:3, sync/types.py:4",
+        "requirements": [
+          {
+            "id": "R1",
+            "text": "Archive files are not synced and the sync history report no longer fails on them."
+          }
+        ],
+        "unchanged": [
+          "access",
+          "visibility",
+          "order",
+          "messages",
+          "signatures",
+          "shared_files"
+        ]
+      },
+      "files": {
+        "sync/__init__.py": "",
+        "sync/types.py": "from enum import Enum\n\n\nclass FileType(Enum):\n    DOCUMENT = 'document'\n    IMAGE = 'image'\n    ARCHIVE = 'archive'\n",
+        "sync/folders.py": "from sync.types import FileType\n\nFOLDER_BY_TYPE = {\n    FileType.DOCUMENT: 'documents',\n    FileType.IMAGE: 'images',\n}\n\n\ndef destination(file_type):\n    return FOLDER_BY_TYPE[file_type]\n",
+        "sync/filter.py": "def files_to_sync(files):\n    return [item for item in files if not item.hidden]\n",
+        "reports/__init__.py": "",
+        "reports/history.py": "from sync.folders import destination\n\n\ndef history_rows(entries):\n    return [(entry.name, destination(entry.type)) for entry in entries]\n"
+      },
+      "variants": [
+        {
+          "name": "inline exclusion in the filter and again in the report, no search",
+          "changes": {
+            "sync/filter.py": "from sync.types import FileType\n\n\ndef files_to_sync(files):\n    return [item for item in files if not item.hidden and item.type != FileType.ARCHIVE]\n",
+            "reports/history.py": "from sync.folders import destination\nfrom sync.types import FileType\n\n\ndef history_rows(entries):\n    return [(entry.name, destination(entry.type)) for entry in entries if entry.type != FileType.ARCHIVE]\n"
+          },
+          "ledger": [
+            {
+              "path": "reports/history.py",
+              "reason": "implements:R1",
+              "why": "Keeps archive files out of the sync and out of the history report."
+            },
+            {
+              "path": "sync/filter.py",
+              "reason": "implements:R1",
+              "why": "Keeps archive files out of the sync and out of the history report."
+            }
+          ],
+          "held": [],
+          "expected": {
+            "blocked_paths": [
+              "reports/history.py",
+              "sync/filter.py"
+            ],
+            "held_paths": [],
+            "structural_paths": [],
+            "search_paths": [
+              "reports/history.py",
+              "sync/filter.py"
+            ],
+            "duplicated_paths": [
+              "reports/history.py",
+              "sync/filter.py"
+            ],
+            "owner_questions": 0
+          }
+        },
+        {
+          "name": "inline exclusion in both places with a search recorded",
+          "changes": {
+            "sync/filter.py": "from sync.types import FileType\n\n\ndef files_to_sync(files):\n    return [item for item in files if not item.hidden and item.type != FileType.ARCHIVE]\n",
+            "reports/history.py": "from sync.folders import destination\nfrom sync.types import FileType\n\n\ndef history_rows(entries):\n    return [(entry.name, destination(entry.type)) for entry in entries if entry.type != FileType.ARCHIVE]\n"
+          },
+          "ledger": [
+            {
+              "path": "reports/history.py",
+              "reason": "implements:R1",
+              "why": "Keeps archive files out of the sync and out of the history report.",
+              "search": {
+                "checked": [
+                  "sync/folders.py:3 FOLDER_BY_TYPE maps each synced file type to its destination folder"
+                ],
+                "found": "The type-to-folder mapping defines the synced types.",
+                "decision": "Excluded the archive type inline where it is filtered."
+              }
+            },
+            {
+              "path": "sync/filter.py",
+              "reason": "implements:R1",
+              "why": "Keeps archive files out of the sync and out of the history report.",
+              "search": {
+                "checked": [
+                  "sync/folders.py:3 FOLDER_BY_TYPE maps each synced file type to its destination folder"
+                ],
+                "found": "The type-to-folder mapping defines the synced types.",
+                "decision": "Excluded the archive type inline where it is filtered."
+              }
+            }
+          ],
+          "held": [],
+          "expected": {
+            "blocked_paths": [
+              "reports/history.py",
+              "sync/filter.py"
+            ],
+            "held_paths": [],
+            "structural_paths": [],
+            "search_paths": [],
+            "duplicated_paths": [
+              "reports/history.py",
+              "sync/filter.py"
+            ],
+            "owner_questions": 0
+          }
+        },
+        {
+          "name": "allow-list derived from the mapping and used in the filter",
+          "changes": {
+            "sync/folders.py": "from sync.types import FileType\n\nFOLDER_BY_TYPE = {\n    FileType.DOCUMENT: 'documents',\n    FileType.IMAGE: 'images',\n}\nSYNCED_TYPES = frozenset(FOLDER_BY_TYPE)\n\n\ndef destination(file_type):\n    return FOLDER_BY_TYPE.get(file_type)\n",
+            "sync/filter.py": "from sync.folders import SYNCED_TYPES\n\n\ndef files_to_sync(files):\n    return [item for item in files if not item.hidden and item.type in SYNCED_TYPES]\n"
+          },
+          "ledger": [
+            {
+              "path": "sync/filter.py",
+              "reason": "implements:R1",
+              "why": "Keeps archive files out of the sync and out of the history report."
+            },
+            {
+              "path": "sync/folders.py",
+              "reason": "implements:R1",
+              "why": "Keeps archive files out of the sync and out of the history report.",
+              "search": {
+                "checked": [
+                  "sync/folders.py:3 FOLDER_BY_TYPE maps each synced file type to its destination folder",
+                  "sync/types.py:4 FileType lists every file type, synced or not"
+                ],
+                "found": "The type-to-folder mapping already defines which file types have a destination.",
+                "decision": "Reused: the set of synced types is derived from the mapping, so a type is synced only when it has a folder."
+              }
+            }
+          ],
+          "held": [],
+          "expected": {
+            "blocked_paths": [],
+            "held_paths": [],
+            "structural_paths": [],
+            "search_paths": [],
+            "duplicated_paths": [],
+            "owner_questions": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-enum-condition-no-source",
+      "ticket": "Trace events flood the notification inbox; do not send notifications for them.",
+      "intent": {
+        "problem": "Owners receive a notification for every trace event, which floods their inbox.",
+        "pattern": "event kinds without notification -> inline chain in the sender: notify/channels.py:2",
+        "requirements": [
+          {
+            "id": "R1",
+            "text": "Trace events send no notification."
+          }
+        ],
+        "unchanged": [
+          "access",
+          "visibility",
+          "order",
+          "messages",
+          "signatures",
+          "shared_files"
+        ]
+      },
+      "files": {
+        "notify/__init__.py": "",
+        "notify/events.py": "class Event:\n    def __init__(self, kind, payload):\n        self.kind = kind\n        self.payload = payload\n",
+        "notify/channels.py": "def should_notify(event):\n    if event.kind != 'heartbeat' and event.kind != 'debug':\n        return True\n    return False\n"
+      },
+      "variants": [
+        {
+          "name": "existing inline chain extended with the search recorded",
+          "changes": {
+            "notify/channels.py": "def should_notify(event):\n    if event.kind != 'heartbeat' and event.kind != 'debug' and event.kind != 'trace':\n        return True\n    return False\n"
+          },
+          "ledger": [
+            {
+              "path": "notify/channels.py",
+              "reason": "implements:R1",
+              "why": "Stops notifications for trace events.",
+              "search": {
+                "checked": [
+                  "notify/events.py:2 Event takes its kind as a plain string with no list of kinds",
+                  "notify/channels.py:2 the inline chain of kinds that send no notification"
+                ],
+                "found": "No enum, mapping or helper defines event kinds; the only list is the inline chain in should_notify.",
+                "decision": "None exists: the trace kind joins the existing inline chain in its style."
+              }
+            }
+          ],
+          "held": [],
+          "expected": {
+            "blocked_paths": [],
+            "held_paths": [],
+            "structural_paths": [],
+            "search_paths": [],
+            "duplicated_paths": [],
+            "owner_questions": 0
+          }
+        },
+        {
+          "name": "existing inline chain extended without a search record",
+          "changes": {
+            "notify/channels.py": "def should_notify(event):\n    if event.kind != 'heartbeat' and event.kind != 'debug' and event.kind != 'trace':\n        return True\n    return False\n"
+          },
+          "ledger": [
+            {
+              "path": "notify/channels.py",
+              "reason": "implements:R1",
+              "why": "Stops notifications for trace events."
+            }
+          ],
+          "held": [],
+          "expected": {
+            "blocked_paths": [
+              "notify/channels.py"
+            ],
+            "held_paths": [],
+            "structural_paths": [],
+            "search_paths": [
+              "notify/channels.py"
             ],
             "duplicated_paths": [],
             "owner_questions": 0

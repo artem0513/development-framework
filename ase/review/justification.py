@@ -9,9 +9,9 @@ hunk without a valid entry, and a hunk that touches an unchanged category withou
 approval. A finding the ticket did not name (`finding:` reason) is held: its hunk is blocked until
 reverted, and the ledger's `held` list carries it to the owner as a question with evidence and a
 recommendation. A new file, registration or global handler without an implements chain is named
-as such. A hunk that introduces a value (a constant, a setting) records in its `search` where it looked for
-the value's existing source; the same new value set in several consumers is blocked until it is set once in the
-shared component or helper, or the owner approves. Independent blind justification, hunk ablation and the skeptical-lead pass add
+as such. A hunk that introduces a value (a constant, a setting) or a condition over members of a known set (an enum
+or fixed set) records in its `search` where it looked for the existing source; the same new value or condition in
+several consumers is blocked until one shared component, helper, mapping or list holds it, or the owner approves. Independent blind justification, hunk ablation and the skeptical-lead pass add
 their own verdicts (see review/justification_sessions.py and review/ablation.py).
 Opt in with `change_justification: {"version": 1}`; new CLI tasks set it.
 """
@@ -38,8 +38,8 @@ HELD_FIELDS = ('finding', 'evidence', 'question', 'recommendation')
 # Held findings are owner questions for one task; more than this is a task to split, not a list to read.
 MAX_HELD = 20
 STRUCTURAL_NAMES = dict(zip(STRUCTURAL, ('a new file', 'a new registration', 'a new global handler')))
-# Where a hunk that introduces a value looked for its existing source: the places checked, what was found, and why
-# that source is reused or why there is none.
+# Where a hunk that introduces a value or a condition over a known set looked for its existing source: the places
+# checked, what was found, and why that source is reused or why there is none.
 SEARCH_FIELDS = ('checked', 'found', 'decision')
 # A search names the few places a reader checks; a longer list is a scan, not a decision.
 MAX_SEARCHED = 10
@@ -166,21 +166,25 @@ def validate_search(value):
 
 
 def _values(store, hunk, entry):
-    """Problems of a hunk that introduces a value without a search record, or repeats a new value per consumer."""
+    """Problems of a hunk that introduces a value or a condition over members of a known set without a search
+    record, or repeats a new value or such a condition per consumer."""
     problems = []
-    if hunk.get('new_values'):
+    added = ([f'the value {", ".join(hunk["new_values"])}'] if hunk.get('new_values') else []) + (
+        [f'a condition on {", ".join(hunk["member_conditions"])}'] if hunk.get('member_conditions') else [])
+    if added:
         try:
             validate_search(entry.get('search'))
         except ValueError as error:
-            problems.append('adds the value ' + ', '.join(hunk['new_values']) + ' without a valid search record (' + str(error)
-                            + '): before adding a value, look for its existing source (options or configuration classes, '
-                            'settings endpoints and services, shared components or helpers; a settings channel or options '
-                            'class that already carries values of this kind is that source, even before it carries this '
-                            'one) and record in the entry\'s search where you looked, what you found and why that source '
-                            'is reused or why there is none')
+            problems.append('adds ' + ' and '.join(added) + ' without a valid search record (' + str(error)
+                            + '): before adding a value or a condition over members of a set, look for its existing source '
+                            '(options or configuration classes, settings endpoints and services, shared components or '
+                            'helpers; for a set, the mapping, switch, list or helper that already defines it; a settings '
+                            'channel or options class that already carries values of this kind is that source, even '
+                            'before it carries this one) and record in the entry\'s search where you looked, what you '
+                            'found and why that source is reused (the condition derived from it) or why there is none')
     if hunk.get('duplicated_values') and _approval_problem(store, entry.get('owner_approval')) is not None:
-        problems.append('repeats a new value in several consumers (' + '; '.join(hunk['duplicated_values']) + '): set it '
-                        'once in the shared component or helper they use, or get owner_approval')
+        problems.append('repeats a new value or condition in several consumers (' + '; '.join(hunk['duplicated_values'])
+                        + '): set it once in the shared component, helper, mapping or list they use, or get owner_approval')
     return problems
 
 
@@ -323,7 +327,7 @@ def current_hunks(store, contract, task_id, baseline, source):
     """(hunks, {path: (before, after)}, problems) of the task's diff against its recorded baseline."""
     import subprocess
     from ..evidence.packets import _BaselineBlobs
-    from .hunks import diff_hunks, load_patterns, opaque_hunk
+    from .hunks import diff_hunks, load_patterns, opaque_hunk, project_enums
     if not baseline:
         return [], {}, ['Change justification: source baseline missing; the diff cannot be computed']
     try:
@@ -349,7 +353,8 @@ def current_hunks(store, contract, task_id, baseline, source):
             opaque.append(opaque_hunk(path, before_hash, after_hash, patterns))
             continue
         files[path] = (before, after)
-    hunks = diff_hunks([(path, before, after) for path, (before, after) in files.items()], patterns)
+    hunks = diff_hunks([(path, before, after) for path, (before, after) in files.items()], patterns,
+                       project_enums(store.repo, patterns, list(source['files'])))
     # A mode-only or line-ending-only change alters the file hash but no line: it is a hunk too.
     texts = {hunk['path'] for hunk in hunks}
     opaque.extend(opaque_hunk(path, baseline['files'].get(path), source['files'].get(path), patterns)

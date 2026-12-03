@@ -3,8 +3,8 @@
 The engine is language-agnostic: categories are found by line patterns and path globs that a
 project can tune in `.devframework/config.toml` under `[change_justification]`. Detection only
 decides which hunks need an owner approval in the change ledger, which add a file, a registration or a
-global handler (each needs an implements chain), which introduce a value (each needs a search record) and which
-repeat a new value in several files; it never approves anything.
+global handler (each needs an implements chain), which introduce a value or a condition over members of a known set
+(each needs a search record) and which repeat such a value or condition in several files; it never approves anything.
 A false positive is resolved by an approval or by tuning the project patterns, never by a skip.
 """
 import difflib
@@ -26,6 +26,8 @@ SIMILAR_LINE_RATIO = 0.6
 SIMILARITY_PAIR_LIMIT = 200000
 CONFIG_SECTION = 'change_justification'
 CONFIG_LIMIT_BYTES = 65536
+# A project file larger than this is a generated bundle or data, not where the project defines an enum type.
+ENUM_SOURCE_LIMIT_BYTES = 1048576
 
 # The categories every intent contract keeps unchanged unless a requirement names them.
 CATEGORIES = {
@@ -56,6 +58,30 @@ MARKUP_FILE = re.compile(r'\.(?:html?|tsx|jsx|vue|svelte|cshtml|razor)$', re.IGN
 VALUE_EXEMPT = re.compile(r'(?:^|/)[Mm]igrations/|\.(?:md|rst|txt|css|scss|sass|less|svg|lock)$')
 # Configuration files per environment repeat a key by design; repeated consumer assignments are a code concern.
 CONFIGURATION_FILE = re.compile(r'\.(?:json|ya?ml|toml|ini|config|env|xml|properties)$', re.IGNORECASE)
+# One member of a known set: an enum member reached through type names only (FileType.Archive,
+# Models.FileType.ARCHIVE), not a property of a variable (result.Errors.Count) or of a framework object (Model.Customer,
+# Request.Method), not a call and not a sentinel or size (String.Empty, DateTime.MinValue, Items.Count); or a short
+# string literal without spaces ('pdf', ".csv"), not a name `typeof` returns. Group-free, so a pattern can repeat it.
+AMBIENT_OBJECTS = (r'(?:Model|ViewBag|ViewData|TempData|Request|Response|User|HttpContext|Session|Environment|Math|DateTime|'
+                   r'DateTimeOffset|Guid|String|Console|Process|Thread)')
+ENUM_MEMBER = (r'(?<![\w.])(?!' + AMBIENT_OBJECTS + r'\.)(?:[A-Z]\w*\.)+'
+               r'(?!(?:Empty|MinValue|MaxValue|Zero|NaN|Now|UtcNow|Today|Count|Length|HasValue)(?![\w.]))'
+               r'[A-Za-z_]\w*(?![\w.])(?!\s*\()')
+TYPEOF_NAMES = r'(?:string|number|boolean|object|function|undefined|symbol|bigint)'
+STRING_MEMBER = (r"""(?:'(?!""" + TYPEOF_NAMES + r"""')\.?[A-Za-z][\w.\-/]{0,63}'|"(?!""" + TYPEOF_NAMES
+                 + r'''")\.?[A-Za-z][\w.\-/]{0,63}")''')
+MEMBER = r'(?:' + ENUM_MEMBER + '|' + STRING_MEMBER + ')'
+# Members joined in one arm or pattern: case A | B, case A, B, A or B =>.
+MEMBERS = MEMBER + r'(?:\s*(?:,|\||\bor\b)\s*(?:not\s+)?' + MEMBER + r')*'
+# A condition that spells out part of a set: an exclusion (!= X, is not X) or a membership test or list over literal
+# members. The same one in several files restates a set that one mapping or list could hold; a single equality or a
+# switch arm selects one case and is not counted as a repeat.
+SET_SPELLING = re.compile(r'^\s*(?:!==?|is\s+not\b)|\b(?:in|IN)\s*[(\[{]|\.\s*(?:includes|Contains)\s*\(|^\s*[\[{]')
+# A switch arm (`case A.X | A.Y:`, `A.X or A.Y =>`): it selects one case even with several members.
+SWITCH_ARM = re.compile(r'^\s*case\b|(?:=>|->|:)\s*$')
+# Files of one family can share one definition of a set; a server and a client in two languages cannot.
+LANGUAGE_FAMILIES = {'web': ('.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.vue', '.svelte', '.html', '.htm'),
+                     'dotnet': ('.cs', '.cshtml', '.razor')}
 
 # Defaults for C#, TypeScript/Angular and Python-style code; a project replaces any list in its config.
 DEFAULT_PATTERNS = {
@@ -103,6 +129,25 @@ DEFAULT_PATTERNS = {
                    r'^\s*(?:@\w+(?:\([^)]*\))?\s+)*' + MODIFIERS + r'(?:[\w<>\[\]?.]+\s+)?["\']?([A-Za-z_][\w.\-]*)["\']?\s*'
                    r'(?:\{[^}]*\}\s*)?(?::\s*' + TYPE + r'\s*)?[:=](?![=>])\s*["\']?' + VALUE_NUMBER + r'["\']?\s*'
                    r'(?:[;,)}]+\s*)?(?:(?://|#).*)?$'],
+    # Added lines whose condition selects members of an enum or a fixed set; group 1 holds the members. A
+    # comparison (== X, != X, 'x' ==, .Equals(X), is [not] FileType.X), a membership test over literal members (in (...)
+    # outside a for loop, [...].includes, {...}.Contains), a switch arm (case X:, X =>, X ->) and a new list of members
+    # of one enum.
+    'member_conditions': [r'(?<![<>=!])[!=]==?\s*(' + MEMBERS + ')',
+                          r'\bis(?:\s+not)?\s+\(?\s*(' + ENUM_MEMBER + r'(?:\s+or\s+(?:not\s+)?' + ENUM_MEMBER + r')*)',
+                          r'(' + STRING_MEMBER + r')\s*[!=]==?(?![=>])',
+                          r'\.\s*Equals\s*\(\s*(' + MEMBER + r')\s*\)',
+                          r'^(?!\s*(?:async\s+)?for\b).*?\b(?:in|IN)\s*[(\[{]\s*(' + MEMBERS + r')\s*,?\s*[)\]}]',
+                          r'\[\s*(' + MEMBERS + r')\s*,?\s*\]\s*\.\s*includes\s*\(',
+                          r'\{\s*(' + MEMBERS + r')\s*,?\s*\}\s*\)?\s*\.\s*Contains\s*\(',
+                          r'^\s*case\s+(' + MEMBERS + r')\s*(?:(?:when|if)\b[^:]*)?:',
+                          r'^\s*(' + MEMBERS + r')\s*(?:=>|->)',
+                          r'[\[{]\s*(((?:[A-Za-z_]\w*\.)*[A-Z]\w*)\.\w+(?:\s*,\s*\2\.\w+)+)\s*,?\s*[\]}]'],
+    # Definitions of an enum type, group 1 its name (C#, TypeScript, Java and Kotlin `enum`, Python Enum classes): a
+    # condition repeated in several files counts only for members of a type the project defines as an enum, since
+    # `CurrentTenant.Id` or `Validators.required` read like enum members too.
+    'enum_definitions': [r'\benum\s+(?:class\s+)?([A-Z]\w*)',
+                         r'^\s*class\s+([A-Z]\w*)\s*\([^)]*\b(?:Enum|IntEnum|StrEnum|Flag|IntFlag)\s*[,)]'],
 }
 # What a hunk adds to the structure of the code base; without an implements chain it is flagged at the gate.
 STRUCTURAL = ('new_file', 'registration', 'global_handler')
@@ -208,15 +253,99 @@ def _shape(line):
     return re.sub(r'\d[\d_.]*', '#', ' '.join(line.split()))
 
 
-def _duplicated(hunks):
-    """Mark hunks that set one property to the same new value in two or more code files: consumers of a shared
-    component or helper repeating a default the shared one could hold once."""
-    names = {name for hunk in hunks for name in hunk.get('new_values', [])}
+def _member(token):
+    """One spelling per member: a string in single quotes, an enum member as Type.Member without its namespace."""
+    return "'" + token[1:-1] + "'" if token[0] in '\'"' else '.'.join(token.split('.')[-2:])
+
+
+def _members(patterns, lines):
+    """{member: whether a condition that spells out part of a set selects it} for the conditions on these lines. A
+    line whose conditions, other than a switch arm, select two or more members of one type (t == A.X || t == A.Y)
+    spells out part of that set."""
     found = {}
+    for line in lines:
+        selected, joined = {}, set()
+        for pattern in patterns:
+            for match in re.finditer(pattern, line):
+                text = match.group(1) if match.groups() else match.group(0)
+                spelled = SET_SPELLING.search(match.group(0)) is not None
+                arm = SWITCH_ARM.search(match.group(0)) is not None
+                for token in re.finditer(MEMBER, text or ''):
+                    member = _member(token.group(0))
+                    selected[member] = selected.get(member, False) or spelled
+                    if not arm:
+                        joined.add(member)
+        types = [member.split('.')[0] for member in joined if not member.startswith("'")]
+        for member, spelled in selected.items():
+            several = member in joined and not member.startswith("'") and types.count(member.split('.')[0]) > 1
+            found[member] = found.get(member, False) or spelled or several
+    return found
+
+
+def _enum_source(path):
+    """Whether a file can define the project's enum types: code, not documentation, data or configuration."""
+    return not (_value_exempt(path) or CONFIGURATION_FILE.search(path))
+
+
+def enum_types(texts, patterns):
+    """Names of the enum types these file contents define."""
+    definitions = patterns.get('enum_definitions', ())
+    return {match.group(1) if match.groups() else match.group(0) for text in texts
+            for line in (text or '').splitlines() for pattern in definitions for match in re.finditer(pattern, line)}
+
+
+def project_enums(root, patterns, paths=None):
+    """defined(names): those of the names a code file of the project at root defines as an enum. paths: the
+    project's files relative to root (default: what Git lists, tracked or untracked and not ignored). Files are
+    read only when a condition repeats, and only those that mention a wanted name."""
+    def defined(names):
+        listed = paths
+        if listed is None:
+            import subprocess
+            from ..inspection import safe_git_bytes
+            try:
+                listed = safe_git_bytes(root, 'ls-files', '--cached', '--others', '--exclude-standard', '-z')
+                listed = [name for name in listed.decode('utf-8', 'surrogateescape').split('\0') if name]
+            except (OSError, ValueError, subprocess.SubprocessError):
+                listed = []  # Not a Git checkout: only the diff's own files show which types are enums.
+        found = set()
+        for path in sorted(listed):
+            if found >= set(names):
+                break
+            if not _enum_source(path):
+                continue
+            file = Path(root) / path
+            try:
+                if not file.is_file() or file.stat().st_size > ENUM_SOURCE_LIMIT_BYTES:
+                    continue
+                text = file.read_text(encoding='utf-8', errors='replace')
+            except (OSError, ValueError):  # unreadable, or a name the file system cannot encode
+                continue
+            wanted = {name for name in set(names) - found if name in text}
+            if wanted:
+                found |= enum_types([text], patterns) & wanted
+        return found
+    return defined
+
+
+def _family(path):
+    suffix = Path(path).suffix.lower()
+    return next((name for name, suffixes in LANGUAGE_FAMILIES.items() if suffix in suffixes), suffix)
+
+
+def _duplicated(hunks, defined):
+    """Mark hunks that set one property to the same new value, or spell out the same part of the set of an enum the
+    project defines (an exclusion or a membership list), in two or more code files (of one language family for a
+    set): consumers repeating a default or a set that one shared component, helper, mapping or list could hold once.
+    defined(names): those of the type names the project defines as enums."""
+    names = {name for hunk in hunks for name in hunk.get('new_values', [])}
+    found, sets = {}, {}
     for hunk in hunks:
         hunk['duplicated_values'] = []
         if hunk.get('opaque') or _value_exempt(hunk['path']) or CONFIGURATION_FILE.search(hunk['path']):
             continue
+        for member in hunk.get('set_conditions', []):
+            sets.setdefault((member, _family(hunk['path'])), {}).setdefault(hunk['path'], []).append(hunk)
         kept = {line.strip() for line in hunk['removed']}
         for line in hunk['added']:
             if line.strip() in kept:
@@ -235,10 +364,15 @@ def _duplicated(hunks):
                         continue
                 elif not (parts[-1] in names and (len(parts) == 1 or parts[-2][:1].isupper())):
                     continue
-                found.setdefault((target.split('.')[-1], value), {}).setdefault(hunk['path'], []).append(hunk)
-    for (target, value), paths in found.items():
+                found.setdefault((target.split('.')[-1] + ' = ' + value, ''), {}).setdefault(hunk['path'], []).append(hunk)
+    repeated = {key: paths for key, paths in sets.items() if len(paths) > 1}
+    enums = defined({member.split('.')[0] for member, _ in repeated}) if repeated else set()
+    for (member, family), paths in repeated.items():
+        if member.split('.')[0] in enums:
+            found[('a condition on ' + member, family)] = paths
+    for (label, _), paths in found.items():
         if len(paths) > 1:
-            note = f'{target} = {value} in {len(paths)} files'
+            note = f'{label} in {len(paths)} files'
             for members in paths.values():
                 for hunk in members:
                     if note not in hunk['duplicated_values']:
@@ -370,11 +504,14 @@ def categorize(hunks, patterns, *, new_file=False, before=None, after=None):
                            patterns.get('similar_line_ratio', SIMILAR_LINE_RATIO), patterns['definitions'])
     shared = bool(hunks) and any(fnmatch.fnmatchcase(hunks[0]['path'], glob) or fnmatch.fnmatchcase('/' + hunks[0]['path'], glob)
                                  for glob in patterns['shared_files'])
-    value_patterns = patterns.get('new_values', ())
+    value_patterns, condition_patterns = patterns.get('new_values', ()), patterns.get('member_conditions', ())
     exempt = not hunks or _value_exempt(hunks[0]['path'])
+    # Configuration files hold conditions of their own tools (a pipeline step, a build target), not code's sets.
+    exempt_conditions = exempt or bool(CONFIGURATION_FILE.search(hunks[0]['path']))
     old_lines = (before or '').splitlines()
     # A name the file already binds, or a line it already has with other numbers, is an existing value changed.
     existing, shapes = {_value_name(value_patterns, line) for line in old_lines} - {None}, {_shape(line) for line in old_lines}
+    old_texts = {line.strip() for line in old_lines}
     for hunk in hunks:
         changed = hunk['removed'] + hunk['added']
         found = set()
@@ -407,17 +544,33 @@ def categorize(hunks, patterns, *, new_file=False, before=None, after=None):
             if present]
         names = [] if exempt else [_value_name(value_patterns, line) for line in added if _shape(line) not in shapes]
         hunk['new_values'] = sorted({name for name in names if name and name not in existing})
+        # A member the hunk's removed lines already select, or a line the file already had, is no new condition.
+        kept_members = _members(condition_patterns, hunk['removed'])
+        new = {} if exempt_conditions else {
+            member: spelled for member, spelled in _members(
+                condition_patterns, [line for line in added if line.strip() not in old_texts]).items()
+            if member not in kept_members}
+        hunk['member_conditions'] = sorted(new)
+        # Repeats are counted for enum members only: a plain string status or kind with no constant or helper is
+        # compared inline wherever it is needed, while a typed member's set has a definition one list can sit beside.
+        hunk['set_conditions'] = sorted(member for member, spelled in new.items() if spelled and not member.startswith("'"))
     return hunks
 
 
-def diff_hunks(files, patterns):
-    """files: [(path, before or None, after or None)] -> every hunk with its categories, the values it introduces
-    and the new values it repeats in several files."""
+def diff_hunks(files, patterns, defined=None):
+    """files: [(path, before or None, after or None)] -> every hunk with its categories, the values and member
+    conditions it introduces and the new ones it repeats in several files. defined(names): those of the type names
+    the project defines as enums (project_enums); the files' own definitions count either way."""
     result = []
     for path, before, after in sorted(files, key=lambda row: row[0]):
         result.extend(categorize(file_hunks(path, before, after), patterns, new_file=before is None,
                                  before=before, after=after))
-    return _duplicated(result)
+
+    def enums(names):
+        own = enum_types([text for path, before, after in files if _enum_source(path) for text in (before, after)],
+                         patterns) & names
+        return own | (defined(names - own) if defined and names - own else set())
+    return _duplicated(result, enums)
 
 
 def revert(path, before, after, hunk_ids):

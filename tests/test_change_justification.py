@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from ase.review import ablation, justification, justification_sessions as sessions
 from ase.review.complexity import DEFAULT_PATTERNS as COMPLEXITY_PATTERNS, count
-from ase.review.hunks import CATEGORIES, DEFAULT_PATTERNS, diff_hunks, load_patterns, revert
+from ase.review.hunks import CATEGORIES, DEFAULT_PATTERNS, diff_hunks, enum_types, load_patterns, project_enums, revert
 
 PATTERNS = {**DEFAULT_PATTERNS, **COMPLEXITY_PATTERNS}
 CASES = Path(__file__).with_name('fixtures') / 'change-justification-cases.json'
@@ -316,7 +316,10 @@ def scenario_hunks(case, changes=None):
     files = [(path, content, changes.get(path, content)) for path, content in case['files'].items()]
     files += [(path, None, content) for path, content in changes.items() if path not in case['files']]
     changed = [(path, before, after) for path, before, after in files if before != after]
-    return diff_hunks(changed, PATTERNS), {path: (before, after) for path, before, after in changed}
+    # The gate reads the project's other files for its enum definitions; the fixture's files are that project.
+    project = [after for _, _, after in files]
+    return (diff_hunks(changed, PATTERNS, lambda names: enum_types(project, PATTERNS) & names),
+            {path: (before, after) for path, before, after in changed})
 
 
 def by_path(hunks):
@@ -506,7 +509,7 @@ class RefactorEntryTests(unittest.TestCase):
 
 
 PAIRS = ('pair-discovered-edge-case-held', 'pair-in-ticket-ambiguity-implemented', 'pair-existing-config-source-reused',
-         'pair-no-existing-source')
+         'pair-no-existing-source', 'pair-enum-condition-source-reused', 'pair-enum-condition-no-source')
 
 
 def gate_paths(case, variant):
@@ -706,23 +709,151 @@ class ExistingSourceTests(unittest.TestCase):
         hunk, = hunks_of(None, 'MaxLength = 256;\n', 'src/Data/Migrations/20250101_Size.cs', PATTERNS)
         self.assertEqual(hunk['new_values'], [])
         import time
-        from ase.review.hunks import ASSIGNED, BOUND, _value_name
+        from ase.review.hunks import ASSIGNED, BOUND, _members, _value_name
         lines = ['a:' + ' ' * 50000 + 'x', 'x = 5' + ' ' * 50000 + 'y', 'a: b' + ' |' * 20000 + ' x',
                  'self.a = b' + ' ' * 50000 + ';x', '"' + 'a' * 50000 + '": 5' + ' ' * 50000 + 'x',
                  'MAX_A' + ' ' * 50000 + 'x', '@a(' * 20000, 'a=' + '{' * 50000]
+        lines += ['a.' * 25000, 'A.' * 25000 + ' ==', '{ ' + 'A.B.C, ' * 7000 + 'x', 'in (' + "'a', " * 12000,
+                  'case ' + 'A.B | ' * 8000, '==' * 25000, 'is ' * 16000]
         started = time.perf_counter()
         for line in lines:
             _value_name(PATTERNS['new_values'], line), ASSIGNED.match(line), BOUND.findall(line)
+            _members(PATTERNS['member_conditions'], [line])
         self.assertLess(time.perf_counter() - started, 2)
+
+    def test_a_new_condition_over_members_of_a_set_needs_a_search_record(self):
+        for before, after, path, members in (
+                ('def keep(f):\n    return True\n', 'def keep(f):\n    return f.type != FileType.ARCHIVE\n', 'src/sync.py',
+                 ['FileType.ARCHIVE']),
+                ('x = 1\n', "x = 1\nif kind == 'a' or kind == 'b':\n    pass\n", 'src/k.py', ["'a'", "'b'"]),
+                ('x = 1\n', 'x = 1\nif t is not FileType.IMAGE:\n    pass\n', 'src/k.py', ['FileType.IMAGE']),
+                ('x = 1\n', "x = 1\nif ext in ('.pdf', \".csv\"):\n    pass\n", 'src/k.py', ["'.csv'", "'.pdf'"]),
+                ('let a = 1;\n', "let a = 1;\nif (['a', 'b'].includes(kind)) {}\n", 'web/k.ts', ["'a'", "'b'"]),
+                ('let a = 1;\n', "let a = 1;\nconst kept = files.filter(f => f.type !== 'archive');\n", 'web/k.ts', ["'archive'"]),
+                ('int a;\n', 'int a;\nif (new[] { Kind.A, Kind.B }.Contains(k)) {}\n', 'src/K.cs', ['Kind.A', 'Kind.B']),
+                ('int a;\n', 'int a;\nif (k is Models.Kind.A or Models.Kind.B) {}\n', 'src/K.cs', ['Kind.A', 'Kind.B']),
+                ('switch (k) {\n}\n', 'switch (k) {\n    case Kind.Archive:\n        return;\n}\n', 'src/K.cs', ['Kind.Archive']),
+                ('var f = k switch {\n};\n', 'var f = k switch {\n    Kind.Archive => "archive",\n};\n', 'src/K.cs',
+                 ['Kind.Archive']),
+                ('x = 1\n', 'x = 1\nSYNCED = [FileType.DOCUMENT, FileType.IMAGE]\n', 'src/k.py',
+                 ['FileType.DOCUMENT', 'FileType.IMAGE']),
+                ('int a;\n', 'int a;\nif (t.Equals(FileType.Archive) || k is not (Kind.A or Kind.B)) {}\n', 'src/K.cs',
+                 ['FileType.Archive', 'Kind.A', 'Kind.B']),
+                # An existing chain extended: only the new member is new.
+                ("if k != 'a' and k != 'b':\n    pass\n", "if k != 'a' and k != 'b' and k != 'c':\n    pass\n", 'src/k.py', ["'c'"]),
+                # No member of a set: a derived set, null checks, sentinels, calls, typeof names, other operators.
+                ('x = 1\n', 'x = 1\nif t in SYNCED_TYPES and t is not None:\n    pass\n', 'src/k.py', []),
+                ('int a;\n', 'int a;\nif (s == String.Empty || x != null || y == Foo.Bar()) {}\n', 'src/K.cs', []),
+                ('let a = 1;\n', "let a = 1;\nif (typeof v === 'string' && a <= 'b') {}\n", 'web/k.ts', []),
+                ('x = 1\n', "x = 1\nif __name__ == '__main__' or msg == 'two words':\n    pass\n", 'src/k.py', []),
+                ('x = 1\n', 'x = 1\nlog(Level.Info, Category.Sync)\n', 'src/k.py', []),
+                # Properties of variables and framework objects are no enum members; a loop over literals is no condition.
+                ('int a;\n', 'int a;\nif (result.Errors.Count == 0 && Model.Customer == null) {}\n', 'src/K.cs', []),
+                ('int a;\n', 'int a;\nif (Response.StatusCode == 200 || User.Identity.IsAuthenticated == false) {}\n',
+                 'src/K.cs', []),
+                ('<p></p>\n', '<p></p>\n@if (Model.Customer == null) { <p>None</p> }\n', 'src/V.cshtml', []),
+                ('x = 1\n', "x = 1\nfor name in ('alpha', 'beta'):\n    print(name)\n", 'src/k.py', []),
+                # A moved line, tests and configuration files add no condition of the code base.
+                ("a = 1\nif k == 'a':\n    pass\n", "if k == 'a':\n    pass\na = 1\n", 'src/k.py', []),
+                (None, "if kind == 'a':\n    pass\n", 'tests/test_k.py', []),
+                ('on: push\n', "on: push\nif: github.event_name == 'push'\n", 'ci/build.yml', [])):
+            with self.subTest(after=after):
+                hunks = hunks_of(before, after, path, PATTERNS)
+                self.assertEqual(sorted({member for hunk in hunks for member in hunk['member_conditions']}), members)
+                for hunk in hunks:
+                    found = problems(hunk, IMPLEMENTS)
+                    self.assertEqual(any('without a valid search record' in item for item in found),
+                                     bool(hunk['member_conditions'] or hunk['new_values']), found)
+                    if hunk['member_conditions']:
+                        self.assertTrue(any('a condition on' in item for item in found), found)
+                        self.assertEqual(problems(hunk, {**IMPLEMENTS, 'search': SEARCH}), [])
+
+    def test_the_same_exclusion_or_list_of_enum_members_in_several_files_of_one_language_is_flagged(self):
+        enums = {'FileType', 'Mode', 'Role', 'Kind'}
+
+        def flagged(files, defined=lambda names: names & enums):
+            return [hunk['path'] for hunk in diff_hunks(files, PATTERNS, defined) if hunk['duplicated_values']]
+        filter_line = 'def f(items):\n    return [i for i in items if i.type != FileType.ARCHIVE]\n'
+        both = [(name, 'def f(items):\n    return items\n', filter_line) for name in ('src/a.py', 'src/b.py')]
+        hunks = diff_hunks(both, PATTERNS, lambda names: names & enums)
+        self.assertEqual([hunk['duplicated_values'] for hunk in hunks], [['a condition on FileType.ARCHIVE in 2 files']] * 2)
+        entries = {hunk['id']: {'hunk': hunk['id'], **IMPLEMENTS, 'search': SEARCH} for hunk in hunks}
+        found = justification.entry_problems(None, INTENT, entries, hunks[0], hunks)
+        self.assertTrue(any('repeats a new value or condition' in item and 'mapping' in item for item in found), found)
+        entries[hunks[0]['id']]['owner_approval'] = APPROVAL
+        self.assertEqual(justification.entry_problems(None, INTENT, entries, hunks[0], hunks), [])
+        # A template and its component share one definition; a server and a client in two languages cannot.
+        self.assertEqual(flagged([('web/a.component.html', '<p></p>\n', '<p *ngIf="mode !== Mode.Edit"></p>\n'),
+                                  ('web/b.component.ts', 'let a = 1;\n',
+                                   'let a = 1;\nif ([Mode.Edit, Mode.View].includes(mode)) {}\n')]),
+                         ['web/a.component.html', 'web/b.component.ts'])
+        self.assertEqual(flagged([('server/a.py', 'x = 1\n', 'x = 1\nif mode != Mode.EDIT:\n    pass\n'),
+                                  ('web/b.ts', 'let a = 1;\n', 'let a = 1;\nif (mode !== Mode.EDIT) {}\n')]), [])
+        self.assertEqual(flagged([(name, 'x = 1\n', 'x = 1\nif mode != Mode.EDIT:\n    pass\n')
+                                  for name in ('tests/test_a.py', 'tests/test_b.py')]), [])
+        self.assertEqual(flagged([('src/a.py', 'x = 1\n', 'x = 1\nif mode != Mode.EDIT:\n    pass\n'),
+                                  ('src/b.py', 'x = 1\n', 'x = 1\nif mode != Mode.VIEW:\n    pass\n')]), [])
+        # A single equality or a switch arm selects one case: the same one in two files is no restated set.
+        self.assertEqual(flagged([(name, 'int a;\n', 'int a;\nif (user.Role == Role.Admin) {}\n')
+                                  for name in ('src/A.cs', 'src/B.cs')]), [])
+        self.assertEqual(flagged([('src/Folders.cs', 'var f = t switch {\n};\n', 'var f = t switch {\n    FileType.Archive => "a",\n};\n'),
+                                  ('src/Icons.cs', 'switch (t) {\n}\n', 'switch (t) {\n    case FileType.Archive:\n        return;\n}\n')]),
+                         [])
+        # An OR chain over two members spells out part of the set as a list does; a switch arm with two does not.
+        self.assertEqual(flagged([(name, 'int a;\n', 'int a;\nif (t == Kind.Draft || t == Kind.Review) {}\n')
+                                  for name in ('src/A.cs', 'src/B.cs')]), ['src/A.cs', 'src/B.cs'])
+        self.assertEqual(flagged([(name, 'var f = t switch {\n};\n', 'var f = t switch {\n    Kind.Zip or Kind.Rar => "a",\n};\n')
+                                  for name in ('src/A.cs', 'src/B.cs')]), [])
+        self.assertEqual(flagged([(name, 'match t:\n    case _:\n        pass\n',
+                                   'match t:\n    case Kind.ZIP | Kind.RAR:\n        pass\n    case _:\n        pass\n')
+                                  for name in ('src/a.py', 'src/b.py')]), [])
+        # Only a type the project defines as an enum is a set: a property or a class of constants reads alike.
+        self.assertEqual(flagged([(name, 'int a;\n', 'int a;\nif (dto.TenantId != CurrentTenant.Id) return Forbid();\n')
+                                  for name in ('src/OrdersController.cs', 'src/InvoicesController.cs')]), [])
+        self.assertEqual(flagged([(name, 'form = {};\n', "form = {\n  email: ['', [Validators.required, Validators.email]],\n};\n")
+                                  for name in ('web/a.component.ts', 'web/b.component.ts')]), [])
+        self.assertEqual(flagged(both, defined=lambda names: set()), [])
+        # A diff that defines the enum itself needs no project lookup; a document that mentions one defines none.
+        self.assertEqual(flagged(both + [('src/types.py', None, 'class FileType(str, Enum):\n    ARCHIVE = "a"\n')],
+                                 defined=None), ['src/a.py', 'src/b.py'])
+        self.assertEqual(flagged(both + [('docs/notes.md', None, 'enum FileType\n')], defined=None), [])
+        # A plain string status its siblings compare inline stays inline in each place: only the search is asked.
+        plain = diff_hunks([(name, 'x = 1\n', "x = 1\nif account.status == 'suspended':\n    pass\n")
+                            for name in ('src/a.py', 'src/b.py')], PATTERNS)
+        self.assertEqual([(hunk['member_conditions'], hunk['duplicated_values']) for hunk in plain],
+                         [(["'suspended'"], [])] * 2)
+
+    def test_the_project_files_show_which_types_are_enums(self):
+        with tempfile.TemporaryDirectory() as folder:
+            files = {'src/Types.cs': 'namespace App;\n\npublic enum FileType { Document, Archive }\n',
+                     'web/mode.ts': 'export const enum Mode {\n  Edit,\n  View,\n}\n',
+                     'app/kinds.py': 'from enum import Enum\n\n\nclass Kind(str, Enum):\n    DRAFT = "draft"\n',
+                     'src/CurrentTenant.cs': 'public static class CurrentTenant\n{\n    public static int Id => 1;\n}\n',
+                     'docs/notes.md': 'enum Validators\n'}
+            for name, text in files.items():
+                (Path(folder) / name).parent.mkdir(parents=True, exist_ok=True)
+                (Path(folder) / name).write_text(text, encoding='utf-8')
+            defined = project_enums(folder, PATTERNS, list(files))
+            self.assertEqual(defined({'FileType', 'Mode', 'Kind', 'CurrentTenant', 'Validators', 'Missing'}),
+                             {'FileType', 'Mode', 'Kind'})
+            # Where Git lists nothing, only the diff's own definitions count.
+            with patch('ase.inspection.safe_git_bytes', side_effect=ValueError('not a Git checkout')):
+                self.assertEqual(project_enums(folder, PATTERNS)({'FileType'}), set())
+            # A project pattern without a group does not stop the gate; it finds nothing (group 1 holds the name).
+            self.assertEqual(project_enums(folder, {'enum_definitions': [r'\benum\s+FileType']}, list(files))({'FileType'}),
+                             set())
 
     def test_project_config_can_replace_the_value_patterns(self):
         with tempfile.TemporaryDirectory() as folder:
             config = Path(folder) / '.devframework' / 'config.toml'
             config.parent.mkdir()
-            config.write_text("[change_justification]\nnew_values = ['^\\s*limit\\((\\w+)']\n", encoding='utf-8')
+            config.write_text("[change_justification]\nnew_values = ['^\\s*limit\\((\\w+)']\nmember_conditions = []\n",
+                              encoding='utf-8')
             patterns = load_patterns(folder)
-            hunk, = hunks_of('x = 1\n', 'x = 1\nlimit(uploads)\nPAGE_SIZE = 25\n', patterns=patterns)
+            hunk, = hunks_of('x = 1\n', "x = 1\nlimit(uploads)\nPAGE_SIZE = 25\nif kind == 'a':\n    pass\n",
+                             patterns=patterns)
             self.assertEqual(hunk['new_values'], ['uploads'])
+            self.assertEqual(hunk['member_conditions'], [])
 
 
 class SessionSchemaTests(unittest.TestCase):
