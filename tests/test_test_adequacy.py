@@ -18,7 +18,7 @@ from ase.runner import Runner, verify_receipt
 from ase.state import encode, hash_value, read_record, transaction, write_record
 from ase.store import Store
 from ase.tasks import TaskService
-from test_runner import FIXTURE
+from test_runner import FIXTURE, UNHURRIED_SECONDS
 
 
 def api(case):
@@ -380,7 +380,7 @@ class AdequacyGateTests(AdequacyFixture):
                 'coverage':{'scope':'Disposable concrete test source','included':[row['path'] for row in files] if files is not None else ['tests/test_claim.py'],'missing':[]}}}
         runner=Runner({'executable':sys.executable,'executable_args':[str(self.fixture),'success','codex'],
             'trusted_cwd':str(self.trusted),'protocol_only':True},self.store.root/'tasks/adequacy/sessions')
-        receipt=runner.run(get_adapter('codex'),request,timeout=10)['receipt']
+        receipt=runner.run(get_adapter('codex'),request,timeout=UNHURRIED_SECONDS)['receipt']
         self.assertEqual(receipt['status'],'COMPLETE')
         self.requests[receipt['execution_id']]=copy.deepcopy(request)
         key='adequacy:adequacy'+(':'+stage if stage else '')

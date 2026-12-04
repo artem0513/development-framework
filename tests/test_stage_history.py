@@ -47,7 +47,7 @@ class StageHistoryTests(unittest.TestCase):
             request = self.controller._request("history", role, transport.SCHEMA, handoff)
             if role != "implementation" and alter_verifier:
                 alter_verifier(request)
-            receipt = runner.run(CodexAdapter(), request, timeout=5)["receipt"]
+            receipt = runner.run(CodexAdapter(), request, timeout=transport.UNHURRIED_SECONDS)["receipt"]
             self.assertEqual(receipt["status"], "COMPLETE")
             self.controller._save("implementation" if role == "implementation" else "verification",
                                   "history" if role == "implementation" else "history:" + role, receipt)
@@ -194,7 +194,7 @@ class StageHistoryTests(unittest.TestCase):
                                      "executable_args": [str(fixture.base / "fixture.py"), "success", "codex"],
                                      "trusted_cwd": str(fixture.base / "trusted"), "protocol_only": True},
                                     fixture.store.root / "tasks" / "history" / "sessions")
-                    receipt = runner.run(CodexAdapter(), request, timeout=5)["receipt"]
+                    receipt = runner.run(CodexAdapter(), request, timeout=transport.UNHURRIED_SECONDS)["receipt"]
                     fixture.controller._save("stage_implementation", "history:draft", receipt)
                     fixture.controller._save("stage", "history:draft", None)
                     with self.assertRaisesRegex(ValueError, "another stage/project identity"):
@@ -251,7 +251,7 @@ class StageHistoryTests(unittest.TestCase):
             calls.append(stage_id)
             for role in ("ac", "review"):
                 request = self.controller._request("history", role, transport.SCHEMA, {"stage_id": stage_id})
-                self.controller._save("verification", "history:" + role, runner.run(CodexAdapter(), request, timeout=5)["receipt"])
+                self.controller._save("verification", "history:" + role, runner.run(CodexAdapter(), request, timeout=transport.UNHURRIED_SECONDS)["receipt"])
             fingerprint = read_record(self.store.db, "checks", "history")["payload"]["fingerprint"]
             return {"status": "APPROVED", "blocked_reasons": [], "rejected_reasons": [], "fingerprint": fingerprint}
         return verify, calls

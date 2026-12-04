@@ -174,13 +174,14 @@ else:
     def judgments(self, stage_id, *, legacy=False):
         from ase.adapters import get_adapter
         from ase.workflow import AC_SCHEMA, REVIEW_SCHEMA
+        from test_runner import UNHURRIED_SECONDS
         self.requests = []
         for role, schema in (("ac", AC_SCHEMA), ("review", REVIEW_SCHEMA)):
             request = self.controller._request("context", role, schema, {"stage_id": stage_id})
             if legacy:
                 request["bindings"].pop("verification_context_sha256", None)
             self.requests.append(request)
-            receipt = self.runner.run(get_adapter("codex"), request, timeout=5)["receipt"]
+            receipt = self.runner.run(get_adapter("codex"), request, timeout=UNHURRIED_SECONDS)["receipt"]
             self.assertEqual(receipt["status"], "COMPLETE")
             self.controller._save("verification", "context:" + role, receipt)
         return self.requests
@@ -198,9 +199,10 @@ else:
     def capture_protocol_stage(self, stage_id):
         from ase.adapters import get_adapter
         from ase.workflow import EDIT_SCHEMA
+        from test_runner import UNHURRIED_SECONDS
         stage = next(s for s in self.task["contract"]["stages"] if s["id"] == stage_id)
         receipt = self.runner.run(get_adapter("codex"), self.controller._request("context", "implementation", EDIT_SCHEMA,
-            {"stage": stage}), timeout=5)["receipt"]
+            {"stage": stage}), timeout=UNHURRIED_SECONDS)["receipt"]
         self.controller._save("stage_implementation", "context:" + stage_id, receipt)
         self.judgments(stage_id)
         verdict = self.gate_at_protocol_judgment_boundary(stage_id)

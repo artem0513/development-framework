@@ -4,7 +4,7 @@ import os
 import unittest
 from pathlib import Path
 
-from test_runner import TransportFixture
+from test_runner import TransportFixture, UNHURRIED_SECONDS
 from ase.adapters import invocation
 from ase.adapters.claude import ClaudeAdapter
 from ase.protocol import packet_prompt
@@ -40,7 +40,7 @@ class ClaudeAdapterTests(TransportFixture):
         body = "x = 1\n" * 12000  # ~72 KB: rejected before as PROMPT_ARGUMENT_TOO_LARGE on Windows
         import hashlib
         request["source_packet"]["files"][0].update(content=body, sha256=hashlib.sha256(body.encode()).hexdigest())
-        outcome = Runner(self.config("claude"), self.base / "artifacts").run(ClaudeAdapter(), request, timeout=10)
+        outcome = Runner(self.config("claude"), self.base / "artifacts").run(ClaudeAdapter(), request, timeout=UNHURRIED_SECONDS)
         self.assertEqual(outcome["result"]["status"], "COMPLETE", outcome)
         captured = json.loads(Path(outcome["receipt"]["artifacts"]["request"]["path"]).read_bytes())
         stdin = Path(outcome["receipt"]["artifacts"]["stdin"]["path"]).read_bytes()
@@ -58,7 +58,7 @@ class ClaudeAdapterTests(TransportFixture):
                 return call
         artifacts = self.base / "artifacts"
         with self.assertRaisesRegex(ValueError, "^ARGUMENT_TOO_LARGE"):
-            Runner(self.config("claude"), artifacts).run(PaddedClaude(), self.request(), timeout=10)
+            Runner(self.config("claude"), artifacts).run(PaddedClaude(), self.request(), timeout=UNHURRIED_SECONDS)
         # stdin.bin is written immediately after the guard, so its absence shows the raise came first.
         self.assertEqual(list(artifacts.rglob("stdin.bin")), [])
         self.assertEqual(list(artifacts.rglob("stdout.jsonl")), [])

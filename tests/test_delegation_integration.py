@@ -233,6 +233,7 @@ class DelegationActionContextTests(unittest.TestCase):
         from ase.runner import Runner
         from ase.tasks import TaskService
         from ase.workflow import EDIT_SCHEMA
+        from test_runner import UNHURRIED_SECONDS
         tasks = TaskService(self.store)
         original = copy.deepcopy(self.fixture.task["contract"])
         b = original["stages"][1]
@@ -249,7 +250,7 @@ class DelegationActionContextTests(unittest.TestCase):
         controller.check("chain")
         for stage in task["contract"]["stages"]:
             receipt = runner.run(get_adapter("codex"), controller._request("chain", "implementation", EDIT_SCHEMA,
-                {"stage": stage}), timeout=5)["receipt"]
+                {"stage": stage}), timeout=UNHURRIED_SECONDS)["receipt"]
             self.assertEqual(receipt["status"], "COMPLETE")
             controller._save("stage_implementation", "chain:" + stage["id"], receipt)
             verdict = controller.verify("chain", stage["id"])

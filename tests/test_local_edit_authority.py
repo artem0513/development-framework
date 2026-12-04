@@ -19,7 +19,7 @@ from ase.state import encode, hash_value, read_record, transaction, write_record
 from ase.store import Store
 from ase.tasks import TaskService
 from ase.workflow import EDIT_SCHEMA, WorkflowController, _target, apply_edits
-from test_runner import FIXTURE
+from test_runner import FIXTURE, UNHURRIED_SECONDS
 
 
 class LocalEditAuthorityTests(unittest.TestCase):
@@ -76,7 +76,7 @@ class LocalEditAuthorityTests(unittest.TestCase):
         self.controller._save("cycle", "local-edit:draft", self.progress)
         request = self.controller._request("local-edit", "implementation", EDIT_SCHEMA,
             {"stage": self.stage, "candidate_id": self.progress["candidate_id"]})
-        result = runner.run(get_adapter("codex"), request, timeout=5)
+        result = runner.run(get_adapter("codex"), request, timeout=UNHURRIED_SECONDS)
         self.assertEqual(result["result"]["status"], "COMPLETE")
         self.receipt = result["receipt"]
         self.assertEqual(verify_receipt(self.receipt)["evidence_kind"], "protocol_only")

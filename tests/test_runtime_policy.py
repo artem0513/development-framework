@@ -16,7 +16,7 @@ from ase.store import Store
 from ase.tasks import TaskService, approval_for_stage
 from ase.workflow import WorkflowController, AC_SCHEMA, REVIEW_SCHEMA, EDIT_SCHEMA
 from ase.adapters import get_adapter
-from test_runner import TransportFixture
+from test_runner import TransportFixture, UNHURRIED_SECONDS
 
 
 class PolicyRequestTests(unittest.TestCase):
@@ -374,7 +374,7 @@ class PolicyTransportTests(TransportFixture):
         for backend in ('codex', 'claude', 'copilot'):
             with self.subTest(backend=backend):
                 result = Runner(self.config(backend), self.base / backend).run(
-                    get_adapter(backend), self.request(), timeout=10)
+                    get_adapter(backend), self.request(), timeout=UNHURRIED_SECONDS)
                 self.assertEqual(result['result']['status'], 'COMPLETE', result)
                 receipt = result['receipt']
                 request = json.loads(Path(receipt['artifacts']['request']['path']).read_bytes())

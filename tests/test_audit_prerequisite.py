@@ -23,7 +23,7 @@ from ase.state import read_record
 from ase.store import Store
 from ase.tasks import TaskService
 from ase.workflow import AC_SCHEMA, EDIT_SCHEMA, REVIEW_SCHEMA, WorkflowController
-from test_runner import FIXTURE
+from test_runner import FIXTURE, UNHURRIED_SECONDS
 
 
 class PrerequisiteResumeTests(unittest.TestCase):
@@ -127,7 +127,7 @@ else:
             if stage["id"] not in {"prepare", "bridge"}:
                 continue
             implementation = runner.run(get_adapter("codex"), controller._request(task["task_id"], "implementation", EDIT_SCHEMA,
-                {"stage": stage}), timeout=3)
+                {"stage": stage}), timeout=UNHURRIED_SECONDS)
             controller._save("implementation", task["task_id"], implementation["receipt"])
             checks = controller.check(task["task_id"], stage["id"])
             self.assertEqual(evaluate_contract_profiles(task["contract"],
@@ -716,7 +716,7 @@ class PrerequisiteDelegationClosureTests(unittest.TestCase):
             if stage['id'] not in {'a', 'bridge'}:
                 continue
             receipt = runner.run(get_adapter('codex'), controller._request(parent['task_id'], 'implementation',
-                EDIT_SCHEMA, {'stage': stage}), timeout=5)['receipt']
+                EDIT_SCHEMA, {'stage': stage}), timeout=UNHURRIED_SECONDS)['receipt']
             controller._save('implementation', parent['task_id'], receipt)
             controller._save('stage_implementation', parent['task_id'] + ':' + stage['id'], receipt)
             controller.check(parent['task_id'], stage['id'])
@@ -826,7 +826,7 @@ class PrerequisiteDelegationClosureTests(unittest.TestCase):
         authority = controller._stage_authority(task, stage)
         progress = {'candidate_id': reservation['candidate_id'], 'candidate_authority': authority}
         receipt = controller.runner.run(get_adapter('codex'), controller._request(task['task_id'],
-            'implementation', EDIT_SCHEMA, {'stage': stage, 'candidate_id': reservation['candidate_id']}), timeout=5)['receipt']
+            'implementation', EDIT_SCHEMA, {'stage': stage, 'candidate_id': reservation['candidate_id']}), timeout=UNHURRIED_SECONDS)['receipt']
         return progress, receipt, authority
 
     def test_late_prerequisite_dispatch_holds_candidate_admission(self):
@@ -892,7 +892,7 @@ payload = {'criteria':[]} if 'criteria' in schema['properties'] else {'findings'
     def scheduler_only_judgment(self, task_id="evidence", stage_id="deliver"):
         for role, schema in (("ac", AC_SCHEMA), ("review", REVIEW_SCHEMA)):
             result = self.runner.run(get_adapter("codex"), self.fx.controller._request(task_id, role, schema,
-                {"stage_id": stage_id}), timeout=5)
+                {"stage_id": stage_id}), timeout=UNHURRIED_SECONDS)
             self.assertEqual(result["result"]["status"], "COMPLETE")
             self.fx.controller._save("verification", task_id + ":" + role, result["receipt"])
         return {"status": "APPROVED", "blocked_reasons": [], "rejected_reasons": [],

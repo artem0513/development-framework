@@ -33,7 +33,7 @@ class DiscoveryPolicyFreshnessTests(unittest.TestCase):
         trusted.mkdir()
         runner = Runner({"executable": sys.executable, "executable_args": [str(fixture), "success", "codex"],
                          "trusted_cwd": str(trusted), "protocol_only": True}, self.base / "sessions")
-        receipt = runner.run(CodexAdapter(), request, timeout=5)["receipt"]
+        receipt = runner.run(CodexAdapter(), request, timeout=transport.UNHURRIED_SECONDS)["receipt"]
         self.assertEqual(receipt["evidence_kind"], "protocol_only")
         self.assertTrue(verify_receipt(receipt, expected_bindings=request["bindings"])["valid"])
         self.save(self.discovery(dependencies=[{"path": "policy.md", "reason": "Governs guide", "required": True}]), 1)

@@ -530,13 +530,13 @@ with closing(Store(Path(sys.argv[1]),Path(sys.argv[2]))) as s:
         from ase.adapters.codex import CodexAdapter
         from ase.runner import Runner
         from ase.workflow import WorkflowController
-        from test_runner import TransportFixture, SCHEMA
+        from test_runner import TransportFixture, SCHEMA, UNHURRIED_SECONDS
         fixture = TransportFixture()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         request = WorkflowController(self.store)._request('delegated', 'review', SCHEMA, {'stage_id': 'draft'})
         outcome = Runner(fixture.config(), self.store.root / 'tasks' / 'delegated' / 'sessions').run(
-            CodexAdapter(), request, timeout=3)
+            CodexAdapter(), request, timeout=UNHURRIED_SECONDS)
         self.assertEqual(outcome['result']['status'], 'COMPLETE')
         self.assertIsNone(read_record(self.store.db, 'verification', 'delegated:review')['payload'])
         recovered = self.service.recover('delegated')
@@ -550,7 +550,7 @@ with closing(Store(Path(sys.argv[1]),Path(sys.argv[2]))) as s:
         from ase.adapters.codex import CodexAdapter
         from ase.runner import Runner, verify_receipt
         from ase.workflow import WorkflowController
-        from test_runner import TransportFixture, SCHEMA
+        from test_runner import TransportFixture, SCHEMA, UNHURRIED_SECONDS
         fixture = TransportFixture()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
@@ -560,7 +560,7 @@ with closing(Store(Path(sys.argv[1]),Path(sys.argv[2]))) as s:
             if case == 'unavailable':
                 config['executable_args'] = ['-c', "print('unsupported CLI')"]
             outcome = Runner(config, self.store.root / 'tasks' / 'delegated' / 'sessions').run(
-                CodexAdapter(), request, timeout=3, cancel_requested=lambda: case == 'cancelled')
+                CodexAdapter(), request, timeout=UNHURRIED_SECONDS, cancel_requested=lambda: case == 'cancelled')
             with self.subTest(case=case):
                 self.assertEqual(outcome['result']['status'], 'BLOCKED', outcome)
                 with self.assertRaises(ValueError):

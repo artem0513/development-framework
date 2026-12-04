@@ -1,7 +1,7 @@
 """Transport canaries and state boundaries; see the retired-host safeguard map."""
 import os
 from pathlib import Path
-from test_runner import TransportFixture
+from test_runner import TransportFixture, UNHURRIED_SECONDS
 from ase.runner import Runner
 from ase.adapters.codex import CodexAdapter
 from ase.adapters.claude import ClaudeAdapter
@@ -44,7 +44,7 @@ class AdapterSecurityTests(TransportFixture):
             request = self.request()
             request[key] = value
             with self.subTest(key=key), self.assertRaises(ValueError):
-                Runner(self.config(), self.base / 'artifacts').run(CodexAdapter(), request, timeout=3)
+                Runner(self.config(), self.base / 'artifacts').run(CodexAdapter(), request, timeout=UNHURRIED_SECONDS)
 
     def test_state_symlink_is_rejected(self):
         outside = self.base / "outside"
@@ -76,7 +76,7 @@ class AdapterSecurityTests(TransportFixture):
         from concurrent.futures import ThreadPoolExecutor
         runner = Runner(self.config(), self.base / 'artifacts')
         with ThreadPoolExecutor(max_workers=2) as pool:
-            outcomes = list(pool.map(lambda role: runner.run(CodexAdapter(), self.request(role), timeout=3), ['ac','review']))
+            outcomes = list(pool.map(lambda role: runner.run(CodexAdapter(), self.request(role), timeout=UNHURRIED_SECONDS), ['ac','review']))
         self.assertTrue(all(o['result']['status'] == 'COMPLETE' for o in outcomes), outcomes)
         self.assertEqual(len({o['receipt']['artifact_root'] for o in outcomes}), 2)
 
@@ -95,9 +95,9 @@ class AdapterSecurityTests(TransportFixture):
         request = self.request()
         request['source_packet']['files'][0]['path'] = '../secret'
         with self.assertRaises(ValueError):
-            Runner(self.config(), self.base / 'artifacts').run(CodexAdapter(), request, timeout=3)
+            Runner(self.config(), self.base / 'artifacts').run(CodexAdapter(), request, timeout=UNHURRIED_SECONDS)
         request = self.request()
         request['source_packet']['coverage']['missing'] = ['integration configuration']
-        result = Runner(self.config(), self.base / 'artifacts').run(CodexAdapter(), request, timeout=3)
+        result = Runner(self.config(), self.base / 'artifacts').run(CodexAdapter(), request, timeout=UNHURRIED_SECONDS)
         self.assertEqual(result['result']['status'], 'BLOCKED')
         self.assertIn('integration configuration', result['result']['missing_coverage'])

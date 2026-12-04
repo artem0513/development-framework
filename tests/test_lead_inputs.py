@@ -443,7 +443,7 @@ r.record('lead',x['ticket']['handoff']['attempt_id'],x['data'],thread_id='origin
         runner = Runner({'executable': sys.executable,
             'executable_args': [str(c.base/'fixture.py'), 'success', 'codex'],
             'trusted_cwd': str(c.base/'trusted'), 'protocol_only': True}, c.store.root/'tasks/lead/sessions')
-        outcome = runner.run(CodexAdapter(), request, timeout=10)
+        outcome = runner.run(CodexAdapter(), request, timeout=transport.UNHURRIED_SECONDS)
         result, receipt = outcome['result'], outcome['receipt']
         self.assertGreater(receipt['pid'], 0); self.assertEqual(receipt['exit_code'], 0)
         self.assertEqual(receipt['evidence_kind'], 'protocol_only')

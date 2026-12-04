@@ -130,6 +130,12 @@ if case == 'exit': sys.exit(9)
 '''
 
 
+# Budget for a fixture run whose outcome is not a timeout. The runner spends one budget on three Python launches
+# (version probe, help probe, role); a loaded machine has stretched them past three seconds. Tests of the timeout
+# itself keep their own short budgets.
+UNHURRIED_SECONDS = 20
+
+
 class TransportFixture(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="ase-transport-")
@@ -155,9 +161,9 @@ class TransportFixture(unittest.TestCase):
                                "sha256": "585c93666fcb046b7b264d3fa73202aa2a38254ae82a4b3ba19e873c2d5a9886"}],
                     "coverage": {"scope": "app.py fixture", "included": ["app.py"], "missing": []}}}
 
-    def run_backend(self, adapter=None, backend="codex", case="success", **config):
+    def run_backend(self, adapter=None, backend="codex", case="success", *, timeout=UNHURRIED_SECONDS, **config):
         return Runner(self.config(backend, case, **config), self.base / "artifacts").run(
-            adapter or CodexAdapter(), self.request(), timeout=3)
+            adapter or CodexAdapter(), self.request(), timeout=timeout)
 
     def request_with_prompt_length(self, characters):
         """A request whose complete policy-bound prompt has exactly the given length."""
@@ -182,7 +188,7 @@ class RunnerTests(TransportFixture):
         request = self.request('review')
         request['project']['project_id'] = 'fixture-project'
         request['handoff'] = {'purpose': 'test_adequacy', 'stage_id': 'implement', 'test_plan_sha256': 'f' * 64}
-        run = Runner(self.config(), self.base / 'artifacts').run(CodexAdapter(), request, timeout=3)
+        run = Runner(self.config(), self.base / 'artifacts').run(CodexAdapter(), request, timeout=UNHURRIED_SECONDS)
         identity = verify_receipt(run['receipt']).get('request_identity')
         self.assertEqual(identity, {'role': 'review', 'purpose': 'test_adequacy', 'stage_id': 'implement',
             'schema_sha256': hashlib.sha256(json.dumps(SCHEMA, sort_keys=True, ensure_ascii=False,
@@ -200,7 +206,7 @@ class RunnerTests(TransportFixture):
 
     def test_two_fresh_roles_and_current_inputs(self):
         runner = Runner(self.config(), self.base / "artifacts")
-        runs = [runner.run(CodexAdapter(), self.request(role), timeout=3) for role in ("implementation", "ac", "review")]
+        runs = [runner.run(CodexAdapter(), self.request(role), timeout=UNHURRIED_SECONDS) for role in ("implementation", "ac", "review")]
         self.assertEqual(len({r["receipt"]["execution_id"] for r in runs}), 3)
         self.assertEqual(len({r["receipt"]["session_id"] for r in runs}), 3)
         wrong = {**self.request()["bindings"], "fingerprint": "f" * 64}
@@ -224,13 +230,15 @@ class RunnerTests(TransportFixture):
                 with self.assertRaises(ValueError): verify_receipt(outcome["receipt"])
 
     def test_timeout_and_output_cap_bound_real_children(self):
-        for case, config in (("sleep", {}), ("flood", {"max_output_bytes": 8192})):
+        # The sleep role and its descendant sleep 30 s. Its 10 s budget leaves the probes room on a loaded machine and
+        # still ends both well before that; 15 s allows 5 s to kill the tree. Flood must stop on its cap before that.
+        for case, config, timeout in (("sleep", {}, 10), ("flood", {"max_output_bytes": 8192}, UNHURRIED_SECONDS)):
             with self.subTest(case=case):
-                result = self.run_backend(case=case, **config)
+                result = self.run_backend(case=case, timeout=timeout, **config)
                 receipt = result["receipt"]
                 self.assertEqual(result["result"]["status"], "BLOCKED")
                 self.assertTrue(receipt["timed_out"] if case == "sleep" else receipt["output_limited"])
-                self.assertLess(receipt["duration_seconds"], 8)
+                self.assertLess(receipt["duration_seconds"], 15)
                 self.assertLessEqual(Path(receipt["artifacts"]["stdout"]["path"]).stat().st_size, config.get("max_output_bytes", 1048576))
                 if case == 'sleep':
                     pid = int((self.trusted / 'descendant.pid').read_text())
@@ -260,13 +268,13 @@ class RunnerTests(TransportFixture):
             if change == "coverage": del request["source_packet"]["coverage"]
             if change == "size": request["handoff"] = "x" * 3000000
             with self.subTest(change=change), self.assertRaises(ValueError):
-                Runner(self.config(), self.base / "artifacts").run(CodexAdapter(), request, timeout=3)
+                Runner(self.config(), self.base / "artifacts").run(CodexAdapter(), request, timeout=UNHURRIED_SECONDS)
 
     def test_large_codex_packet_uses_owned_input_and_preserves_exact_hash(self):
         request = self.request()
         content = 'value = 1\n' * 6000
         request['source_packet']['files'][0].update(content=content, sha256=hashlib.sha256(content.encode()).hexdigest())
-        result = Runner(self.config(), self.base / 'artifacts').run(CodexAdapter(), request, timeout=3)
+        result = Runner(self.config(), self.base / 'artifacts').run(CodexAdapter(), request, timeout=UNHURRIED_SECONDS)
         self.assertEqual(result['result']['status'], 'COMPLETE', result)
         receipt = result['receipt']
         prompt = Path(receipt['artifacts']['stdin']['path']).read_bytes()
@@ -282,7 +290,7 @@ class RunnerTests(TransportFixture):
 
     def test_diagnostic_role_uses_a_fresh_bounded_process(self):
         try:
-            result = Runner(self.config(), self.base / 'artifacts').run(CodexAdapter(), self.request('diagnostic'), timeout=3)
+            result = Runner(self.config(), self.base / 'artifacts').run(CodexAdapter(), self.request('diagnostic'), timeout=UNHURRIED_SECONDS)
         except ValueError as error:
             self.fail('Diagnostic role must be supported: ' + str(error))
         self.assertEqual(result['result']['status'], 'COMPLETE')
@@ -291,7 +299,7 @@ class RunnerTests(TransportFixture):
     def test_missing_absolute_cli_is_a_typed_blocker_without_role_process(self):
         config = self.config(executable=str(self.base / 'missing.exe'))
         try:
-            result = Runner(config, self.base / 'artifacts').run(CodexAdapter(), self.request(), timeout=3)
+            result = Runner(config, self.base / 'artifacts').run(CodexAdapter(), self.request(), timeout=UNHURRIED_SECONDS)
         except ValueError as error:
             self.fail('Absent CLI must produce a typed unavailable result: ' + str(error))
         self.assertEqual(result['result']['blocker'], 'CLI_NOT_INSTALLED')
@@ -306,14 +314,14 @@ class RunnerTests(TransportFixture):
     def test_structured_final_and_stream_cannot_disagree_on_json_type(self):
         request = self.request()
         request['schema'] = {'type':'object','properties':{'count':{'type':'integer'}},'required':['count'],'additionalProperties':False}
-        result = Runner(self.config(case='numeric-mismatch'), self.base / 'artifacts').run(CodexAdapter(), request, timeout=3)
+        result = Runner(self.config(case='numeric-mismatch'), self.base / 'artifacts').run(CodexAdapter(), request, timeout=UNHURRIED_SECONDS)
         self.assertEqual(result['result']['status'], 'BLOCKED')
         self.assertEqual(result['result']['blocker'], 'OUTPUT_MISMATCH')
 
     def test_model_missing_coverage_is_exposed_without_synthesizing_semantic_pass(self):
         request = self.request()
         request['schema'] = {'type':'object','properties':{'verdict':{'type':'string'},'missing_coverage':{'type':'array','items':{'type':'string'}}},'required':['verdict','missing_coverage'],'additionalProperties':False}
-        result = Runner(self.config(case='coverage'), self.base / 'artifacts').run(CodexAdapter(), request, timeout=3)
+        result = Runner(self.config(case='coverage'), self.base / 'artifacts').run(CodexAdapter(), request, timeout=UNHURRIED_SECONDS)
         self.assertEqual(result['result']['missing_coverage'], ['service integration not observed'])
         self.assertEqual(result['result']['payload']['verdict'], 'PASS')
         # COMPLETE is a protocol result. Only the parent semantic gate may approve.
@@ -355,7 +363,7 @@ class RunnerCaptureRegressionTests(TransportFixture):
                 request = self.request()
                 body = 'y' * 600000
                 request['source_packet']['files'][0].update(content=body, sha256=hashlib.sha256(body.encode()).hexdigest())
-                outcome = Runner(self.config(backend, 'close-stdin'), self.base / ('artifacts-' + backend)).run(adapter, request, timeout=20)
+                outcome = Runner(self.config(backend, 'close-stdin'), self.base / ('artifacts-' + backend)).run(adapter, request, timeout=UNHURRIED_SECONDS)
                 self.assertEqual(outcome['result']['status'], 'BLOCKED', outcome['result'])
                 self.assertIn('not fully delivered', outcome['receipt']['error'] or '')
 
@@ -372,7 +380,7 @@ class RunnerCaptureRegressionTests(TransportFixture):
         request = self.request()
         request['schema'] = {'type':'object', 'properties':{'verdict':{'type':'integer',
             'minimum':10**399, 'maximum':10**401}}, 'required':['verdict'], 'additionalProperties':False}
-        outcome = Runner(self.config(case='large-integer'), self.base / 'artifacts').run(CodexAdapter(), request, timeout=3)
+        outcome = Runner(self.config(case='large-integer'), self.base / 'artifacts').run(CodexAdapter(), request, timeout=UNHURRIED_SECONDS)
         self.assert_captured(outcome, 'COMPLETE')
         self.assertEqual(outcome['result']['payload']['verdict'], 10**400)
 
@@ -401,7 +409,7 @@ class RunnerCaptureRegressionTests(TransportFixture):
         for backend, adapter in self.adapters():
             with self.subTest(backend=backend):
                 outcome = Runner(self.config(backend), self.base / 'artifacts').run(adapter, self.request(),
-                    timeout=3, cancel_requested=lambda: True)
+                    timeout=UNHURRIED_SECONDS, cancel_requested=lambda: True)
                 self.assert_captured(outcome, 'BLOCKED')
                 self.assertEqual(outcome['result']['blocker'], 'PROCESS_CANCELLED')
                 self.assertIsNone(outcome['receipt']['pid'])
@@ -411,7 +419,7 @@ class RunnerCaptureRegressionTests(TransportFixture):
     def test_copilot_live_guard_preserves_probe_cancellation(self):
         from ase.adapters.copilot import CopilotAdapter
         outcome = Runner(self.config('copilot', protocol_only=False), self.base / 'artifacts').run(
-            CopilotAdapter(), self.request(), timeout=3, cancel_requested=lambda: True)
+            CopilotAdapter(), self.request(), timeout=UNHURRIED_SECONDS, cancel_requested=lambda: True)
         self.assert_captured(outcome, 'BLOCKED')
         self.assertEqual(outcome['result']['blocker'], 'PROCESS_CANCELLED')
         self.assertIsNone(outcome['receipt']['pid'])
@@ -420,13 +428,13 @@ class RunnerCaptureRegressionTests(TransportFixture):
         artifacts = self.base / 'artifacts'
         config = self.config(max_packet_bytes=2097152)
         with self.assertRaisesRegex(ValueError, '^CODEX_INPUT_TOO_LARGE'):
-            Runner(config, artifacts).run(CodexAdapter(), self.request_with_prompt_length(1048577), timeout=10)
+            Runner(config, artifacts).run(CodexAdapter(), self.request_with_prompt_length(1048577), timeout=UNHURRIED_SECONDS)
         self.assert_no_execution_artifacts(artifacts)
         self.assertFalse((self.trusted / 'invocations.jsonl').exists())
 
     def test_codex_prompt_at_native_limit_proceeds(self):
         config = self.config(max_packet_bytes=2097152)
-        outcome = Runner(config, self.base / 'artifacts').run(CodexAdapter(), self.request_with_prompt_length(1048576), timeout=20)
+        outcome = Runner(config, self.base / 'artifacts').run(CodexAdapter(), self.request_with_prompt_length(1048576), timeout=UNHURRIED_SECONDS)
         self.assertEqual(outcome['result']['status'], 'COMPLETE', outcome['result'])
         self.assertEqual(outcome['receipt']['artifacts']['stdin']['bytes'], 1048576)
         self.assertTrue(verify_receipt(outcome['receipt'])['valid'])
@@ -457,7 +465,7 @@ class RunnerCaptureRegressionTests(TransportFixture):
                     log = self.trusted / 'invocations.jsonl'
                     log.unlink(missing_ok=True)
                     outcome = Runner(self.config(backend, case), self.base / 'artifacts').run(adapter,
-                        self.request(), timeout=3, cancel_requested=ready.exists)
+                        self.request(), timeout=UNHURRIED_SECONDS, cancel_requested=ready.exists)
                     self.assert_captured(outcome, 'BLOCKED')
                     self.assertEqual(outcome['result']['blocker'], 'PROCESS_CANCELLED')
                     self.assertIsNone(outcome['receipt']['pid'])
@@ -477,7 +485,7 @@ class RunnerCaptureRegressionTests(TransportFixture):
             with self.subTest(backend=backend):
                 self.assertTrue(adapter.probe(self.config(backend))['available'])
                 outcome = Runner(self.config(backend, 'fitting-budget'), self.base / 'artifacts').run(adapter,
-                    self.request(), timeout=2)
+                    self.request(), timeout=UNHURRIED_SECONDS)
                 self.assert_captured(outcome, 'COMPLETE')
 
     def test_workflow_preflight_uses_and_charges_remaining_active_budget(self):

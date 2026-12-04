@@ -15,7 +15,7 @@ from ase.adapters import get_adapter
 from ase.runner import Runner
 from ase.discovery import discover_capabilities, record_discovery
 from unittest.mock import patch
-from test_runner import FIXTURE
+from test_runner import FIXTURE, UNHURRIED_SECONDS
 from test_task_contract_v2 import contract
 
 
@@ -66,7 +66,7 @@ class ProgressRecoveryTests(unittest.TestCase):
             "payload = {'cause':'Actual captured diagnostic cause','recommendation':'Run one corrective probe','requires_new_approval':False}"))
         runner = Runner({"executable": sys.executable, "executable_args": [str(fixture), "success", "codex"],
             "trusted_cwd": str(folder), "protocol_only": True}, self.store.root / "tasks" / task_id / "sessions")
-        return runner.run(get_adapter("codex"), controller._request(task_id, "diagnostic", schema or DIAGNOSTIC_SCHEMA, {"stage_id": stage_id}), timeout=3)
+        return runner.run(get_adapter("codex"), controller._request(task_id, "diagnostic", schema or DIAGNOSTIC_SCHEMA, {"stage_id": stage_id}), timeout=UNHURRIED_SECONDS)
 
     def authorize_diagnostic(self, controller, task_id, stage_id):
         diagnosis = self.captured_diagnostic(controller, task_id, stage_id)
@@ -1323,7 +1323,7 @@ class RecoveryBoundRepairTests(unittest.TestCase):
             if arbitrary:
                 request["bindings"]["verification_context_sha256"] = "f" * 64
             runner = Runner({"executable": sys.executable, "executable_args": [str(fixture), "success", "codex"], "trusted_cwd": str(trusted), "protocol_only": True}, self.store.root / "tasks/r/sessions")
-            receipt = runner.run(get_adapter("codex"), request, timeout=3)["receipt"]
+            receipt = runner.run(get_adapter("codex"), request, timeout=UNHURRIED_SECONDS)["receipt"]
             verify_receipt(receipt, expected_bindings=request["bindings"])
             self.controller._save("verification", "r:" + role, receipt)
         def semantic_boundary(receipt, *, expected_bindings):

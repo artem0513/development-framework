@@ -3,7 +3,7 @@ import os
 import subprocess
 import unittest
 
-from test_runner import TransportFixture
+from test_runner import TransportFixture, UNHURRIED_SECONDS
 from ase.adapters import WINDOWS_COMMAND_LINE_BUDGET
 from ase.adapters.copilot import CopilotAdapter
 from ase.protocol import packet_prompt
@@ -28,14 +28,14 @@ class CopilotAdapterTests(TransportFixture):
         artifacts = self.base / "artifacts"
         request = self.request_with_command_line_length(WINDOWS_COMMAND_LINE_BUDGET + 1)
         with self.assertRaisesRegex(ValueError, "^PROMPT_ARGUMENT_TOO_LARGE"):
-            Runner(self.config("copilot"), artifacts).run(CopilotAdapter(), request, timeout=10)
+            Runner(self.config("copilot"), artifacts).run(CopilotAdapter(), request, timeout=UNHURRIED_SECONDS)
         self.assert_no_execution_artifacts(artifacts)
         self.assertFalse((self.trusted / "invocations.jsonl").exists())
 
     @unittest.skipUnless(os.name == "nt", "Windows command-line limit")
     def test_copilot_prompt_at_command_line_budget_proceeds(self):
         request = self.request_with_command_line_length(WINDOWS_COMMAND_LINE_BUDGET)
-        outcome = Runner(self.config("copilot"), self.base / "artifacts").run(CopilotAdapter(), request, timeout=10)
+        outcome = Runner(self.config("copilot"), self.base / "artifacts").run(CopilotAdapter(), request, timeout=UNHURRIED_SECONDS)
         self.assertEqual(outcome["result"]["status"], "COMPLETE", outcome["result"])
 
     def test_copilot_requires_terminal_result_and_valid_schema(self):

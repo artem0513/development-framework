@@ -52,7 +52,7 @@ class _RevisionHistoryFixture(unittest.TestCase):
         for role in ("ac", "review"):
             self.fixture.write_text(transport.FIXTURE)
             request = self.controller._request("revision", role, transport.SCHEMA, {"stage_id": "draft"})
-            result = self.runner.run(CodexAdapter(), request, timeout=5)
+            result = self.runner.run(CodexAdapter(), request, timeout=transport.UNHURRIED_SECONDS)
             self.assertEqual(result["result"]["status"], "COMPLETE")
             self.controller._save("verification", "revision:" + role, result["receipt"])
         self.controller._capture_stage("revision", "draft", {"status": "APPROVED", "fingerprint": "protocol-scheduler-fixture"})
@@ -71,7 +71,7 @@ class _RevisionHistoryFixture(unittest.TestCase):
             "payload = {'edits': [], 'summary': 'Protocol proposal only'}"))
         stage = self.task["contract"]["stages"][0]
         request = self.controller._request("revision", "implementation", EDIT_SCHEMA, {"stage": stage})
-        result = self.runner.run(CodexAdapter(), request, timeout=5)
+        result = self.runner.run(CodexAdapter(), request, timeout=transport.UNHURRIED_SECONDS)
         self.assertEqual(result["result"]["status"], "COMPLETE")
         self.controller._save("stage_implementation", "revision:draft", result["receipt"])
         return result["receipt"]
@@ -119,11 +119,11 @@ class RevisionHistoryTests(_RevisionHistoryFixture):
             GateService(self.store).gate("revision", "draft")["reasons"])
         self.fixture.write_text(transport.FIXTURE)
         request = self.controller._request("revision", "ac", transport.SCHEMA, {"stage_id": "draft"})
-        fresh = self.runner.run(CodexAdapter(), request, timeout=5)
+        fresh = self.runner.run(CodexAdapter(), request, timeout=transport.UNHURRIED_SECONDS)
         self.assertEqual(fresh["result"]["status"], "COMPLETE")
         self.controller._save("verification", "revision:ac", fresh["receipt"])
         request = self.controller._request("revision", "review", transport.SCHEMA, {"stage_id": "draft"})
-        fresh_review = self.runner.run(CodexAdapter(), request, timeout=5)
+        fresh_review = self.runner.run(CodexAdapter(), request, timeout=transport.UNHURRIED_SECONDS)
         self.controller._save("verification", "revision:review", fresh_review["receipt"])
         self.capture_implementation()
         self.controller._capture_stage("revision", "draft", {"status": "APPROVED", "fingerprint": "protocol-new-plan-fixture"})

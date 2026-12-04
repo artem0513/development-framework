@@ -21,7 +21,7 @@ from ase.state import hash_value, read_record, transaction, write_record
 from ase.store import Store
 from ase.tasks import TaskService
 from ase.workflow import AC_SCHEMA, EDIT_SCHEMA, REVIEW_SCHEMA, WorkflowController, apply_edits
-from test_runner import FIXTURE
+from test_runner import FIXTURE, UNHURRIED_SECONDS
 
 
 class ActionPacketEvidenceTests(unittest.TestCase):
@@ -66,7 +66,7 @@ class ActionPacketEvidenceTests(unittest.TestCase):
         runner = Runner({"executable": sys.executable, "executable_args": [str(fixture), "success", "codex"],
             "trusted_cwd": str(trusted), "protocol_only": True}, self.store.root / "tasks/evidence/sessions")
         self.provider = runner
-        result = runner.run(get_adapter("codex"), self.controller._request("evidence", "implementation", EDIT_SCHEMA, {"stage": stage}), timeout=3)
+        result = runner.run(get_adapter("codex"), self.controller._request("evidence", "implementation", EDIT_SCHEMA, {"stage": stage}), timeout=UNHURRIED_SECONDS)
         self.assertEqual(result["result"]["status"], "COMPLETE")
         self.controller._save("implementation", "evidence", result["receipt"])
         # As in _run_stage: the task's first candidate is its pre-edit source capture.
@@ -317,7 +317,7 @@ payload = {'criteria':[]} if 'criteria' in schema['properties'] else {'findings'
 """
         fixture.write_text(FIXTURE.replace("payload = {'verdict':'PASS'}", body))
         for role, schema in (("ac", AC_SCHEMA), ("review", REVIEW_SCHEMA)):
-            result = self.provider.run(get_adapter("codex"), self.controller._request("evidence", role, schema, {"stage_id": "deliver"}), timeout=3)
+            result = self.provider.run(get_adapter("codex"), self.controller._request("evidence", role, schema, {"stage_id": "deliver"}), timeout=UNHURRIED_SECONDS)
             self.assertEqual(result["result"]["status"], "COMPLETE")
             self.controller._save("verification", "evidence:" + role, result["receipt"])
         # Historical scheduler marker is a protocol-only seam, not semantic AC.
@@ -563,7 +563,7 @@ payload = {'criteria':[]} if 'criteria' in schema['properties'] else {'findings'
         self.controller.check("evidence", "deliver")
         for role, schema in (("ac", AC_SCHEMA), ("review", REVIEW_SCHEMA)):
             receipt = runner.run(get_adapter("codex"), self.controller._request("evidence", role, schema,
-                {"stage_id": "deliver"}), timeout=5)["receipt"]
+                {"stage_id": "deliver"}), timeout=UNHURRIED_SECONDS)["receipt"]
             self.assertEqual(receipt["status"], "COMPLETE")
             self.controller._save("verification", "evidence:" + role, receipt)
         verdict = GateService(self.store).gate("evidence", "deliver")

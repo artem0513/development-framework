@@ -74,7 +74,7 @@ class LeadReviewTests(unittest.TestCase):
         request = self.controller._request('lead', role, transport.SCHEMA, {'stage': {'id': 'finish'}})
         if alter:
             alter(request)
-        receipt = runner.run(CodexAdapter(), request, timeout=10)['receipt']
+        receipt = runner.run(CodexAdapter(), request, timeout=transport.UNHURRIED_SECONDS)['receipt']
         self.controller._save('implementation', 'lead', receipt)
 
     def prepare(self):
