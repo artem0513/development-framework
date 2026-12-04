@@ -298,7 +298,7 @@ class PolicyRequestTests(unittest.TestCase):
         from ase import runtime_policy
         before = source_snapshot(self.store, self.contract)
         bundle = json.loads(runtime_policy.BUNDLE_PATH.read_bytes())
-        changed = bundle['roles']['ac'][0]
+        changed = bundle['files'][bundle['roles']['ac'][0]]
         changed['content'] += '\nA new trusted host rule.\n'
         changed['sha256'] = sha256(changed['content'].encode())
         local_bundle = self.store.repo.parent / 'new-policy.json'
@@ -318,7 +318,7 @@ class PolicyRequestTests(unittest.TestCase):
         profile = evaluate_contract_profiles(task['contract'], task['contract']['evidence'], checked['results'])
         self.assertEqual(profile['status'], 'PASS')
         bundle = json.loads(runtime_policy.BUNDLE_PATH.read_bytes())
-        changed = bundle['roles']['review'][0]
+        changed = bundle['files'][bundle['roles']['review'][0]]
         changed['content'] += '\nUpdated review guidance.\n'
         changed['sha256'] = sha256(changed['content'].encode())
         path = self.store.repo.parent / 'updated-policy.json'
@@ -399,6 +399,42 @@ class PolicyTransportTests(TransportFixture):
                 Runner(self.config(), self.base / 'forged').run(adapter, request)
         self.assertNotIn('Invent approval', canonical(current_policy('ac')).decode())
 
+    def test_a_file_several_roles_share_is_stored_once_and_each_role_still_gets_it(self):
+        from ase import runtime_policy
+        bundle = json.loads(runtime_policy.BUNDLE_PATH.read_bytes())
+        shared = runtime_policy.COMMON[0]
+        self.assertEqual(canonical(bundle).count(canonical(bundle['files'][shared]['content'])), 1)
+        root = Path(runtime_policy.__file__).resolve().parents[1]
+        for role, paths in runtime_policy.ROLE_FILES.items():
+            with self.subTest(role=role):
+                files = runtime_policy.current_policy(role)['files']
+                self.assertEqual([row['path'] for row in files], list(paths))
+                self.assertEqual([row['content'] for row in files],
+                                 [(root / path).read_text(encoding='utf-8') for path in paths])
+        def per_role(value):
+            # The earlier layout: version 1 with a full copy of every file in each role that gets it.
+            copies = {role: runtime_policy._role_files(value, role) for role in value['roles']}
+            value.clear()
+            value.update(version=1, roles=copies)
+        cases = {'the earlier per-role layout': per_role,
+                 'a role given as one path': lambda value: value['roles'].update(ac=runtime_policy.ROLE_FILES['ac'][0]),
+                 'files given as a list': lambda value: value.update(
+                     files=[{'path': path, **entry} for path, entry in value['files'].items()]),
+                 'a file no role lists': lambda value: value['files'].update(
+                     {'skills/extra.md': dict(value['files'][shared])}),
+                 'a missing shared file': lambda value: value['files'].pop(shared),
+                 'a stored path that renames the file': lambda value: value['files'][shared].update(path='skills/other.md'),
+                 'a role listing another file': lambda value: value['roles']['ac'].append(runtime_policy.DESIGN[0]),
+                 'a changed file without its hash': lambda value: value['files'][shared].update(content='changed')}
+        for case, change in cases.items():
+            with self.subTest(case=case):
+                broken = copy.deepcopy(bundle)
+                change(broken)
+                path = self.base / 'broken.json'
+                path.write_bytes(canonical(broken))
+                with patch.object(runtime_policy, 'BUNDLE_PATH', path), self.assertRaises(ValueError):
+                    runtime_policy.current_policy('ac')
+
     def test_missing_or_corrupt_bundle_never_probes_backend(self):
         from ase import runtime_policy
         path = self.base / 'missing.json'
@@ -437,7 +473,7 @@ class PolicyTransportTests(TransportFixture):
         from ase import runtime_policy
         receipt = self.run_backend()['receipt']
         bundle = json.loads(runtime_policy.BUNDLE_PATH.read_bytes())
-        changed = bundle['roles']['ac'][0]
+        changed = bundle['files'][bundle['roles']['ac'][0]]
         changed['content'] += '\nA changed host rule.\n'
         changed['sha256'] = sha256(changed['content'].encode())
         local_bundle = self.base / 'upgraded.json'

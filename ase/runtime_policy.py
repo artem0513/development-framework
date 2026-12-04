@@ -29,14 +29,18 @@ ROLE_FILES = {
 
 
 def build_bundle(source_root):
-    roles = {}
-    for role, paths in ROLE_FILES.items():
-        roles[role] = []
-        for path in paths:
-            content = (Path(source_root) / path).read_text(encoding='utf-8')
-            roles[role].append({'path': path, 'content': content,
-                'sha256': sha256(content.encode('utf-8'))})
-    return {'version': 1, 'roles': roles}
+    # Each file is stored once and each role lists its paths, so a file several roles share counts once
+    # against the bundle limit.
+    files = {}
+    for path in dict.fromkeys(path for paths in ROLE_FILES.values() for path in paths):
+        content = (Path(source_root) / path).read_text(encoding='utf-8')
+        files[path] = {'content': content, 'sha256': sha256(content.encode('utf-8'))}
+    return {'version': 2, 'files': files, 'roles': {role: list(paths) for role, paths in ROLE_FILES.items()}}
+
+
+def _role_files(bundle, role):
+    # A role's policy keeps its delivered form: one row per file, with its path.
+    return [{'path': path, **bundle['files'][path]} for path in bundle['roles'][role]]
 
 
 def _files(files):
@@ -65,14 +69,19 @@ def _bundle():
         if len(raw) > 262144:
             raise ValueError('Runtime policy bundle exceeds limit')
         value = decode_json(raw)
-        if (not isinstance(value, dict) or set(value) != {'version', 'roles'}
-                or type(value['version']) is not int or value['version'] != 1
-                or not isinstance(value['roles'], dict) or set(value['roles']) != set(ROLE_FILES)):
+        if (not isinstance(value, dict) or set(value) != {'version', 'files', 'roles'}
+                or type(value['version']) is not int or value['version'] != 2
+                or not isinstance(value['roles'], dict) or set(value['roles']) != set(ROLE_FILES)
+                or not isinstance(value['files'], dict)
+                or set(value['files']) != {path for paths in ROLE_FILES.values() for path in paths}):
             raise ValueError('Invalid runtime policy bundle')
-        for role, files in value['roles'].items():
-            _files(files)
-            if [row['path'] for row in files] != list(ROLE_FILES[role]):
+        for entry in value['files'].values():
+            if not isinstance(entry, dict) or set(entry) != {'content', 'sha256'}:
+                raise ValueError('Invalid runtime policy file')
+        for role, paths in value['roles'].items():
+            if paths != list(ROLE_FILES[role]):
                 raise ValueError('Runtime policy role files differ from the package allowlist')
+            _files(_role_files(value, role))
         return value
     except (OSError, UnicodeError, TypeError, KeyError) as error:
         raise ValueError('Runtime policy package is missing or invalid') from error
@@ -97,7 +106,7 @@ def current_policy(role):
         raise ValueError('Unknown runtime policy role')
     bundle = _bundle()
     value = {'version': 1, 'prompt_version': 1, 'role': role,
-        'policy_id': _identity(bundle), 'files': bundle['roles'][role]}
+        'policy_id': _identity(bundle), 'files': _role_files(bundle, role)}
     return {**value, 'sha256': sha256(canonical(value))}
 
 
