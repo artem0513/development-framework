@@ -337,7 +337,8 @@ class BacktestEndToEnd(unittest.TestCase):
         self.assertIn('Claude-family', report)
 
     def test_a_partial_output_resumes_in_a_fresh_work_root_and_more_judges_can_be_added(self):
-        self.assertEqual(self.run_backtest()[0], 0)
+        code, out, err = self.run_backtest()
+        self.assertEqual(code, 0, out + err)
         redo = next(iter(self.runs()))
         for folder in [self.output / 'runs' / redo, *self.output.glob(f'judgments/{redo}-*')]:
             backtest.remove_tree(folder)
