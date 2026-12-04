@@ -10,8 +10,10 @@ approval. A finding the ticket did not name (`finding:` reason) is held: its hun
 reverted, and the ledger's `held` list carries it to the owner as a question with evidence and a
 recommendation. A new file, registration or global handler without an implements chain is named
 as such. A hunk that introduces a value (a constant, a setting) or a condition over members of a known set (an enum
-or fixed set) records in its `search` where it looked for the existing source; the same new value or condition in
-several consumers is blocked until one shared component, helper, mapping or list holds it, or the owner approves. The
+or fixed set) records in its `search` where it looked for the existing source; the same new value in several
+consumers is blocked until one shared component, helper, mapping or list holds it, and the same condition until it is
+derived from the definition the project already keeps for that set, or the owner approves (where the project keeps
+none, a new shared definition is the owner's decision). The
 same search record names the callee path and sibling call sites a hunk followed for new defensive code (a catch, a
 cancellation check), the sibling members for a shared helper's new member named with a word of the task, and the
 callers checked where a throw, raise or null return appears in or disappears from an existing code file; a change of
@@ -23,7 +25,7 @@ import re
 
 from ..profiles import has_software
 from ..state import read_record, text
-from .hunks import CATEGORIES, STRUCTURAL, identifier_words
+from .hunks import CATEGORIES, REPEATED_CONDITION, STRUCTURAL, identifier_words
 from .justification_sessions import PATTERN_CITATION
 
 POLICY = {'version': 1}
@@ -217,8 +219,17 @@ def _search_problems(store, intent, hunk, entry):
                             'the callee, the callers or two or three siblings in the same file, class or module), what '
                             'you found and why the change reuses or follows it, or why it departs or there is none')
     if hunk.get('duplicated_values') and _approval_problem(store, entry.get('owner_approval')) is not None:
-        problems.append('repeats a new value or condition in several consumers (' + '; '.join(hunk['duplicated_values'])
-                        + '): set it once in the shared component, helper, mapping or list they use, or get owner_approval')
+        notes = hunk['duplicated_values']
+        fixes = []
+        if any(not note.startswith(REPEATED_CONDITION) for note in notes):
+            fixes.append('set a value once in the shared component, helper, mapping or list they use, or get '
+                         'owner_approval')
+        if any(note.startswith(REPEATED_CONDITION) for note in notes):
+            fixes.append('derive a condition from the mapping, list or helper the project already keeps for that set; '
+                         'where it keeps none, leave it inline in each place in its siblings\' style and get '
+                         'owner_approval, because adding a shared definition is the owner\'s decision')
+        problems.append('repeats a new value or condition in several consumers (' + '; '.join(notes) + '): '
+                        + '; '.join(fixes))
     return problems
 
 

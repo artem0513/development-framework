@@ -674,7 +674,8 @@ class ExistingSourceTests(unittest.TestCase):
         self.assertEqual(hunks[0]['duplicated_values'], ['maxKb = MAX_KB in 2 files'])
         entries = {hunk['id']: {'hunk': hunk['id'], **IMPLEMENTS, 'search': SEARCH} for hunk in hunks}
         found = justification.entry_problems(None, INTENT, entries, hunks[0], hunks)
-        self.assertTrue(any('repeats a new value' in item and 'shared component' in item for item in found), found)
+        self.assertTrue(any('repeats a new value' in item and 'set a value once in the shared component' in item
+                            and 'leave it inline' not in item for item in found), found)
         entries[hunks[0]['id']]['owner_approval'] = APPROVAL
         self.assertEqual(justification.entry_problems(None, INTENT, entries, hunks[0], hunks), [])
         for case, hunks in (('a literal', diff('51200', None)), ('a type member', diff('Limits.MAX_KB'))):
@@ -792,9 +793,22 @@ class ExistingSourceTests(unittest.TestCase):
         self.assertEqual([hunk['duplicated_values'] for hunk in hunks], [['a condition on FileType.ARCHIVE in 2 files']] * 2)
         entries = {hunk['id']: {'hunk': hunk['id'], **IMPLEMENTS, 'search': SEARCH} for hunk in hunks}
         found = justification.entry_problems(None, INTENT, entries, hunks[0], hunks)
-        self.assertTrue(any('repeats a new value or condition' in item and 'mapping' in item for item in found), found)
+        # Where the project keeps no definition for the set, a new shared one is the owner's call, not the fix.
+        self.assertTrue(any('repeats a new value or condition' in item and 'already keeps' in item
+                            and 'leave it inline' in item and "owner's decision" in item for item in found), found)
         entries[hunks[0]['id']]['owner_approval'] = APPROVAL
         self.assertEqual(justification.entry_problems(None, INTENT, entries, hunks[0], hunks), [])
+        # A hunk that repeats a value and a condition gets the fix for each.
+        mixed = [(name, 'def f(items, cfg):\n    return items\n',
+                  'def f(items, cfg):\n    cfg.page_size = 25\n' + filter_line.splitlines(True)[1])
+                 for name in ('src/a.py', 'src/b.py')]
+        hunks = diff_hunks(mixed, PATTERNS, lambda names: names & enums)
+        self.assertEqual(hunks[0]['duplicated_values'],
+                         ['page_size = 25 in 2 files', 'a condition on FileType.ARCHIVE in 2 files'])
+        entries = {hunk['id']: {'hunk': hunk['id'], **IMPLEMENTS, 'search': SEARCH} for hunk in hunks}
+        found = justification.entry_problems(None, INTENT, entries, hunks[0], hunks)
+        self.assertTrue(any('set a value once in the shared component' in item and 'leave it inline' in item
+                            for item in found), found)
         # A template and its component share one definition; a server and a client in two languages cannot.
         self.assertEqual(flagged([('web/a.component.html', '<p></p>\n', '<p *ngIf="mode !== Mode.Edit"></p>\n'),
                                   ('web/b.component.ts', 'let a = 1;\n',

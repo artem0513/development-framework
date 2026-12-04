@@ -360,11 +360,15 @@ def _family(path):
     return next((name for name, suffixes in LANGUAGE_FAMILIES.items() if suffix in suffixes), suffix)
 
 
+# The start of a `duplicated_values` note for a repeated condition over enum members; a repeated value reads `x = V`.
+REPEATED_CONDITION = 'a condition on '
+
+
 def _duplicated(hunks, defined):
     """Mark hunks that set one property to the same new value, or spell out the same part of the set of an enum the
     project defines (an exclusion or a membership list), in two or more code files (of one language family for a
-    set): consumers repeating a default or a set that one shared component, helper, mapping or list could hold once.
-    defined(names): those of the type names the project defines as enums."""
+    set): consumers repeating a default one shared component could hold once, or restating a set the project may
+    already define. defined(names): those of the type names the project defines as enums."""
     names = {name for hunk in hunks for name in hunk.get('new_values', [])}
     found, sets = {}, {}
     for hunk in hunks:
@@ -396,7 +400,7 @@ def _duplicated(hunks, defined):
     enums = defined({member.split('.')[0] for member, _ in repeated}) if repeated else set()
     for (member, family), paths in repeated.items():
         if member.split('.')[0] in enums:
-            found[('a condition on ' + member, family)] = paths
+            found[(REPEATED_CONDITION + member, family)] = paths
     for (label, _), paths in found.items():
         if len(paths) > 1:
             note = f'{label} in {len(paths)} files'

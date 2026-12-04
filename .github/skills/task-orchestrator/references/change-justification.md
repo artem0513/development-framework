@@ -21,7 +21,9 @@ set (a shared component, an options default).
   the new server check, so the owner approves that new refusal with the plan.
 - Single source: a value used in several places is defined once, at the source the pattern
   dictates, with one unit end to end; never repeated per consumer. A plain internal status or kind
-  its siblings compare inline, with no constant or helper for it, is not such a value.
+  its siblings compare inline, with no constant or helper for it, is not such a value. A condition
+  over enum members that several places repeat is derived from the definition the project keeps for
+  that set; where it keeps none, adding one is the owner's decision and the condition stays inline.
 - "Fully solves" includes the tiers and configuration the pattern requires: small does not mean
   client-only or hardcoded. When the pattern for the class is an inline condition at the producer,
   the change is that inline condition, with the plain internal status or kind literal its sibling
@@ -120,11 +122,14 @@ outside the repository or in an ignored folder (it is not part of the diff):
   that changes for them. Where it changes for callers outside the ticket's flow and the ticket does
   not ask for that contract to change, the owner decides (§1): hold the dependent code and record
   the reply as `owner_approval`.
-- One new value set in each consumer of a shared component or helper, or the same exclusion,
-  membership list or `||` chain over members of a type the project defines as an enum added in two
-  or more code files of one language (`duplicated_values`), is blocked: keep it once in the shared
-  component, helper, mapping or list, or get `owner_approval`. A single equality or a switch arm
-  selects one case and is not a repeat.
+- One new value set in each consumer of a shared component or helper (`duplicated_values`) is
+  blocked: keep it once in the shared component, helper, mapping or list, or get `owner_approval`.
+- The same exclusion, membership list or `||` chain over members of a type the project defines as
+  an enum, added in two or more code files of one language (`duplicated_values`), is blocked:
+  derive it from the mapping, list or helper the project already keeps for that set. Where the
+  project keeps none, it stays inline in each place in its siblings' style and needs
+  `owner_approval`: adding a shared definition is the owner's decision. A single equality or a
+  switch arm selects one case and is not a repeat.
 - `implements:Rk`, or `required_by:<hunk>` with a chain that ends in `implements` within two
   links, through hunks of the current diff. Restructuring that a requirement's change needs is
   `required_by` the hunk it serves. A statement moved into a helper the diff extracts is not a
