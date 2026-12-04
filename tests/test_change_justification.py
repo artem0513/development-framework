@@ -300,6 +300,15 @@ class IntentAndConfigTests(unittest.TestCase):
             config.write_text("[change_justification]\nskip = ['*']\n", encoding='utf-8')
             with self.assertRaisesRegex(ValueError, 'must be one of'):
                 load_patterns(folder)
+            # Helper files are globs, not regular expressions; the defensive and contract lists are expressions.
+            config.write_text("[change_justification]\nhelper_files = ['*/[Kk]it/*']\ndefensive = ['\\bguard\\(']\n"
+                              "failure_contract = ['\\bfail\\(']\n", encoding='utf-8')
+            patterns = load_patterns(folder)
+            self.assertEqual((patterns['helper_files'], patterns['defensive'], patterns['failure_contract']),
+                             (['*/[Kk]it/*'], [r'\bguard\('], [r'\bfail\(']))
+            config.write_text("[change_justification]\ndefensive = ['(']\n", encoding='utf-8')
+            with self.assertRaises(Exception):
+                load_patterns(folder)
 
     def test_ledger_structure_is_validated(self):
         justification.validate_ledger({'version': 1, 'entries': [{'hunk': 'a#1', 'reason': 'implements:R1', 'why': 'w'}]})
@@ -509,11 +518,13 @@ class RefactorEntryTests(unittest.TestCase):
 
 
 PAIRS = ('pair-discovered-edge-case-held', 'pair-in-ticket-ambiguity-implemented', 'pair-existing-config-source-reused',
-         'pair-no-existing-source', 'pair-enum-condition-source-reused', 'pair-enum-condition-no-source')
+         'pair-no-existing-source', 'pair-enum-condition-source-reused', 'pair-enum-condition-no-source',
+         'pair-helper-member-named-for-the-task', 'pair-defensive-code-follows-siblings',
+         'pair-failure-contract-change-decided')
 
 
 def gate_paths(case, variant):
-    """(blocked, held, structural, search, duplicated) paths and the recorded ledger of one pair variant."""
+    """(blocked, held, structural, search, duplicated, failure) paths and the recorded ledger of one pair variant."""
     hunks, _ = scenario_hunks(case, variant['changes'])
     entries = scenario_ledger({'ledger': variant['ledger']}, hunks)
     recorded = justification.validate_ledger({'version': 1, 'entries': list(entries.values()), 'held': variant['held']})
@@ -525,7 +536,8 @@ def gate_paths(case, variant):
     return (paths(bool), paths(lambda item: item.startswith('held:')),
             paths(lambda item: 'without an implements chain' in item),
             paths(lambda item: 'without a valid search record' in item),
-            paths(lambda item: 'repeats a new value' in item), recorded)
+            paths(lambda item: 'repeats a new value' in item),
+            paths(lambda item: 'what callers see on failure' in item), recorded)
 
 
 class HeldFindingTests(unittest.TestCase):
@@ -535,13 +547,14 @@ class HeldFindingTests(unittest.TestCase):
             justification.validate_intent(case['intent'])
             for variant in case['variants']:
                 with self.subTest(case=case_id, variant=variant['name']):
-                    blocked, held, structural, searched, duplicated, recorded = gate_paths(case, variant)
+                    blocked, held, structural, searched, duplicated, failure, recorded = gate_paths(case, variant)
                     expected = variant['expected']
                     self.assertEqual(blocked, expected['blocked_paths'])
                     self.assertEqual(held, expected['held_paths'])
                     self.assertEqual(structural, expected['structural_paths'])
                     self.assertEqual(searched, expected.get('search_paths', []))
                     self.assertEqual(duplicated, expected.get('duplicated_paths', []))
+                    self.assertEqual(failure, expected.get('failure_paths', []))
                     self.assertEqual(len(recorded.get('held', [])), expected['owner_questions'])
 
     def test_a_finding_reason_is_held_even_with_an_owner_approval_until_it_is_a_requirement(self):
@@ -854,6 +867,148 @@ class ExistingSourceTests(unittest.TestCase):
                              patterns=patterns)
             self.assertEqual(hunk['new_values'], ['uploads'])
             self.assertEqual(hunk['member_conditions'], [])
+
+
+TASK_INTENT = {'problem': 'Owners get no notification when an integration connection breaks.',
+               'requirements': [{'id': 'R1', 'text': 'Notify the owner when an integration connection is broken.'}],
+               'unchanged': list(CATEGORIES)}
+
+
+class ConformanceTests(unittest.TestCase):
+    """New code follows the code it joins: defensive code and shared helper names record the siblings they followed,
+    and a change to what callers see on failure records the callers checked."""
+
+    def test_new_defensive_code_needs_a_search_record_of_the_callee_and_siblings(self):
+        call = 'async def refresh(sender, command):\n    await sender.send(command)\n'
+        for before, after, path, lines in (
+                (call, 'async def refresh(sender, command):\n    try:\n        await sender.send(command)\n'
+                       '    except TimeoutError:\n        return None\n', 'src/refresh.py', ['except TimeoutError:']),
+                ('void Run(CancellationToken token) {\n    Send(token);\n}\n',
+                 'void Run(CancellationToken token) {\n    token.ThrowIfCancellationRequested();\n    Send(token);\n}\n',
+                 'src/Run.cs', ['token.ThrowIfCancellationRequested();']),
+                ('try {\n    Send();\n}\n', 'try {\n    Send();\n} catch (TimeoutException) {\n    Retry();\n}\n', 'src/Send.cs',
+                 ['} catch (TimeoutException) {']),
+                ('async function load(signal) {\n  return fetch(url, { signal });\n}\n',
+                 'async function load(signal) {\n  if (signal.aborted) return null;\n  return fetch(url, { signal }).catch(() => null);\n}\n',
+                 'web/load.ts', ['if (signal.aborted) return null;', 'return fetch(url, { signal }).catch(() => null);']),
+                ('load(id) {\n  return this.http.get(url);\n}\n',
+                 'load(id) {\n  if (this.signal?.aborted) return of(null);\n'
+                 '  return this.http.get(url).pipe(catchError(() => of(null)));\n}\n', 'web/orders.service.ts',
+                 ['if (this.signal?.aborted) return of(null);', 'return this.http.get(url).pipe(catchError(() => of(null)));']),
+                ('def close(handle):\n    handle.close()\n', 'def close(handle):\n    with suppress(OSError):\n        handle.close()\n',
+                 'src/close.py', ['with suppress(OSError):']),
+                # The same clause the file already has elsewhere is new here: the file now has it once more.
+                ('void Save() {\n    try {\n        Write();\n    } catch (Exception ex) {\n        Log(ex);\n    }\n}\n'
+                 'void Process() {\n    Dispatch();\n}\n',
+                 'void Save() {\n    try {\n        Write();\n    } catch (Exception ex) {\n        Log(ex);\n    }\n}\n'
+                 'void Process() {\n    try {\n        Dispatch();\n    } catch (Exception ex) {\n        Log(ex);\n    }\n}\n',
+                 'src/OrderService.cs', ['} catch (Exception ex) {']),
+                ('def save():\n    try:\n        write()\n    except Exception:\n        log()\n\n\ndef process():\n    dispatch()\n',
+                 'def save():\n    try:\n        write()\n    except Exception:\n        log()\n\n\ndef process():\n'
+                 '    try:\n        dispatch()\n    except Exception:\n        log()\n', 'src/orders.py', ['except Exception:']),
+                # A clause moved to another method of the same file is no new handling.
+                ('def a():\n    try:\n        run()\n    except OSError:\n        pass\n\n\ndef b():\n    stop()\n',
+                 'def a():\n    run()\n\n\ndef b():\n    try:\n        stop()\n    except OSError:\n        pass\n', 'src/ab.py', []),
+                # An existing clause re-indented, a try with only finally, tests and documentation add none.
+                ('try:\n    run()\nexcept OSError:\n    pass\n',
+                 'if ready:\n    try:\n        run()\n    except OSError:\n        pass\n', 'src/run.py', []),
+                (call, 'async def refresh(sender, command):\n    try:\n        await sender.send(command)\n'
+                       '    finally:\n        sender.close()\n', 'src/refresh.py', []),
+                (None, 'try:\n    run()\nexcept OSError:\n    pass\n', 'tests/test_run.py', []),
+                ('Steps:\n', 'Steps:\n- catch (TimeoutException) and retry\n', 'docs/retry.md', [])):
+            with self.subTest(after=after):
+                hunks = hunks_of(before, after, path, PATTERNS)
+                self.assertEqual([line for hunk in hunks for line in hunk['defensive']], lines)
+                for hunk in hunks:
+                    found = problems(hunk, IMPLEMENTS)
+                    self.assertEqual(any('defensive code' in item and 'without a valid search record' in item
+                                         for item in found), bool(hunk['defensive']), found)
+                    if hunk['defensive']:
+                        self.assertEqual(problems(hunk, {**IMPLEMENTS, 'search': SEARCH}), [])
+
+    def test_a_shared_helper_member_named_with_a_word_of_the_task_needs_a_search_record(self):
+        helper = ('public static class DateTimeExtensions\n{\n'
+                  '    public static string ToIsoDate(this DateTime value) => value.ToString("o");\n}\n')
+
+        def member(code):
+            return helper.replace('\n}\n', '\n\n    ' + code + '\n}\n')
+        for path, before, after, flagged in (
+                ('src/Common/DateTimeExtensions.cs', helper,
+                 member('public static string FormatDateForNotifications(this DateTime value) => value.ToString("d");'),
+                 {'FormatDateForNotifications': ['notification']}),
+                ('src/utils/text.py', 'def truncate(text, size):\n    return text[:size]\n',
+                 'def truncate(text, size):\n    return text[:size]\n\n\ndef connection_label(connection):\n'
+                 '    return connection.name\n', {'connection_label': ['connection']}),
+                # Words compare whole: a task word inside a longer word of the file is not the helper's scope.
+                ('src/utils/time.py', 'def disconnection_time(event):\n    return event.at\n',
+                 'def disconnection_time(event):\n    return event.at\n\n\ndef connection_age(connection):\n'
+                 '    return connection.age\n', {'connection_age': ['connection']}),
+                # A name for the helper's scope, a helper whose path names the feature, and a file that is no helper.
+                ('src/Common/DateTimeExtensions.cs', helper,
+                 member('public static string ToShortDisplayDate(this DateTime value) => value.ToString("d");'), {}),
+                ('src/Notifications/NotificationHelpers.cs', 'public static class NotificationHelpers\n{\n}\n',
+                 'public static class NotificationHelpers\n{\n'
+                 '    public static string FormatNotificationDate(DateTime value) => value.ToString("d");\n}\n', {}),
+                # A base type and a root-level utility folder are shared helpers too.
+                ('src/Domain/EntityBase.cs', 'public abstract class EntityBase\n{\n}\n',
+                 'public abstract class EntityBase\n{\n    protected void NotifyOwner() { }\n}\n',
+                 {'NotifyOwner': ['notify', 'owner']}),
+                ('utils/format.ts', 'export function formatDate(value: Date) {\n  return value.toISOString();\n}\n',
+                 'export function formatDate(value: Date) {\n  return value.toISOString();\n}\n\n'
+                 'export function connectionStatus(value: string) {\n  return value.trim();\n}\n',
+                 {'connectionStatus': ['connection']}),
+                ('src/Connections/ConnectionMonitor.cs', 'public class ConnectionMonitor\n{\n}\n',
+                 'public class ConnectionMonitor\n{\n    public void NotifyOwnerOfBrokenConnection() { }\n}\n', {})):
+            with self.subTest(after=after):
+                hunk, = hunks_of(before, after, path, PATTERNS)
+                found = problems(hunk, IMPLEMENTS, intent=TASK_INTENT)
+                self.assertEqual([item for item in found if 'to a shared helper' in item] != [], bool(flagged), found)
+                for name, words in flagged.items():
+                    self.assertTrue(any(f"{name} (the task's {', '.join(words)})" in item for item in found), found)
+                    self.assertEqual(problems(hunk, {**IMPLEMENTS, 'search': SEARCH}, intent=TASK_INTENT), [])
+
+    def test_a_failure_line_that_appears_or_disappears_in_an_existing_code_file_needs_a_search_record(self):
+        client = ('def fetch_token(http, connection_id):\n    response = http.get(connection_id)\n'
+                  '    if response.status_code != 200:\n        return None\n    return response.json()\n')
+        find = 'public class Orders\n{\n    public Order? Find(int id)\n    {\n        return _db.Find(id);\n    }\n}\n'
+        rethrow = 'def f(x):\n    try:\n        g(x)\n    except OSError:\n        raise\n'
+        for before, after, path, lines in (
+                (client, client.replace('        return None\n', '        raise ConnectionBroken(connection_id)\n'),
+                 'src/client.py', ['return None', 'raise ConnectionBroken(connection_id)']),
+                (client, client.replace('        return None\n', '        return {}\n'), 'src/client.py', ['return None']),
+                (find, find.replace('_db.Find(id);', '_db.Find(id) ?? throw new NotFoundException(id);'), 'src/Orders.cs',
+                 ['return _db.Find(id) ?? throw new NotFoundException(id);']),
+                ('function load(id) {\n  return cache.get(id);\n}\n',
+                 'function load(id) {\n  if (!cache.has(id)) return undefined;\n  return cache.get(id);\n}\n', 'web/load.ts',
+                 ['if (!cache.has(id)) return undefined;']),
+                # The same error with another message is a message change (`messages`); prose that mentions a throw, a
+                # failure line moved within the file, a bare rethrow, unchanged failure lines, a new file, tests and
+                # documentation ask nothing.
+                ('raise GuardError("Connection is missing")\n', 'raise GuardError("Ask an admin to connect it")\n',
+                 'src/guards.py', []),
+                ('Order Find(int id)\n{\n    return _db.Find(id);\n}\n',
+                 'Order Find(int id)\n{\n    // throw an error if the order is missing\n    return _db.Find(id);\n}\n',
+                 'src/Orders.cs', []),
+                ('def find(order_id):\n    """Find an order."""\n',
+                 'def find(order_id):\n    """Find an order.\n\n    raise an error when it is missing.\n    """\n', 'src/find.py', []),
+                ('def a():\n    raise OSError()\n\n\ndef b():\n    pass\n', 'def a():\n    pass\n\n\ndef b():\n    raise OSError()\n',
+                 'src/ab.py', []),
+                (rethrow, rethrow.replace('OSError', '(OSError, ValueError)'), 'src/f.py', []),
+                (client, client.replace('    return response.json()\n', '    data = response.json()\n    return data\n'),
+                 'src/client.py', []),
+                (None, client.replace('        return None\n', '        raise ConnectionBroken(connection_id)\n'),
+                 'src/new_client.py', []),
+                ('def test_x():\n    pass\n', 'def test_x():\n    raise AssertionError()\n', 'tests/test_x.py', []),
+                ('Steps:\n', 'Steps:\n- throw an error when the order is missing\n', 'docs/orders.md', [])):
+            with self.subTest(after=after):
+                hunks = hunks_of(before, after, path, PATTERNS)
+                self.assertEqual([line for hunk in hunks for line in hunk['failure_lines']], lines)
+                for hunk in hunks:
+                    found = problems(hunk, IMPLEMENTS)
+                    self.assertEqual(any('what callers see on failure' in item and 'without a valid search record' in item
+                                         for item in found), bool(hunk['failure_lines']), found)
+                    if hunk['failure_lines']:
+                        self.assertEqual(problems(hunk, {**IMPLEMENTS, 'search': SEARCH}), [])
 
 
 class SessionSchemaTests(unittest.TestCase):

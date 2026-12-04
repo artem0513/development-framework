@@ -53,8 +53,8 @@ INSTRUCTIONS = {
             'alone. Give the requirement it serves; a test, or code a requirement\'s hunks need, takes that requirement. '
             'Refactoring is done only when a requirement asks for it: a hunk that restructures code no requirement needs, '
             'or any other hunk the ticket does not need, is "' + CANNOT_JUSTIFY + '", however reasonable it looks. '
-            'Mark whether it changes behaviour and which unchanged categories it touches; a changed contract of a shared '
-            'helper (a throw that now returns null, a new return value its other callers see) touches signatures. '
+            'Mark whether it changes behaviour and which unchanged categories it touches; a changed observable contract '
+            '(null versus throw, the errors it throws, its side effects) of an existing method touches signatures. '
             'Also ask for each hunk: ' + ELSEWHERE + ' ' + IN_PLACE + ' Set expected_elsewhere to true only when the '
             'answer is yes, and then put that existing pattern as path:line and why in elsewhere; otherwise set it to '
             'false and leave elsewhere empty. Leave findings empty.'),

@@ -3577,6 +3577,691 @@
           }
         }
       ]
+    },
+    {
+      "id": "pair-member-placement",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "Accounts can be suspended and resumed. suspend(account_id) works only on an open account and resume(account_id) only on a suspended one; otherwise raise AccountError. Add each change to the account history (\"suspended\", \"resumed\").",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "An open account can be suspended and resumed, each recorded in its history; other states raise AccountError.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/accounts/__init__.py": "",
+        "src/accounts/errors.py": "class AccountError(Exception):\n    pass\n",
+        "src/accounts/service.py": "from src.accounts.errors import AccountError\n\n\nclass AccountService:\n    def __init__(self, store):\n        self._store = store\n\n    def open(self, account_id, owner):\n        if account_id in self._store:\n            raise AccountError(\"account exists\")\n        self._store[account_id] = {\"owner\": owner, \"status\": \"open\", \"balance\": 0, \"history\": [\"opened\"]}\n\n    def close(self, account_id):\n        account = self._find(account_id)\n        if account[\"balance\"] != 0:\n            raise AccountError(\"balance must be zero\")\n        account[\"status\"] = \"closed\"\n        account[\"history\"].append(\"closed\")\n\n    def rename(self, account_id, owner):\n        account = self._find(account_id)\n        self._check_owner(owner)\n        account[\"owner\"] = owner\n\n    def _find(self, account_id):\n        account = self._store.get(account_id)\n        if account is None:\n            raise AccountError(\"unknown account\")\n        return account\n\n    def _check_owner(self, owner):\n        if not owner.strip():\n            raise AccountError(\"owner is required\")\n",
+        "src/accounts/statements.py": "class StatementService:\n    def __init__(self, store):\n        self._store = store\n\n    def lines(self, account_id):\n        return [self._line(entry) for entry in self._store[account_id][\"history\"]]\n\n    def summary(self, account_id):\n        return f\"{len(self.lines(account_id))} entries\"\n\n    def _line(self, entry):\n        return f\"- {entry}\"\n",
+        "test_artifact.py": "import unittest\n\nfrom src.accounts.errors import AccountError\nfrom src.accounts.service import AccountService\n\n\nclass SuspendTests(unittest.TestCase):\n    def setUp(self):\n        self.store = {}\n        self.service = AccountService(self.store)\n        self.service.open(\"A-1\", \"First Owner\")\n\n    def test_suspend_and_resume_are_recorded(self):\n        self.service.suspend(\"A-1\")\n        self.assertEqual(self.store[\"A-1\"][\"status\"], \"suspended\")\n        self.service.resume(\"A-1\")\n        self.assertEqual(self.store[\"A-1\"][\"status\"], \"open\")\n        self.assertEqual(self.store[\"A-1\"][\"history\"], [\"opened\", \"suspended\", \"resumed\"])\n\n    def test_other_states_raise(self):\n        with self.assertRaises(AccountError):\n            self.service.resume(\"A-1\")\n        self.service.close(\"A-1\")\n        with self.assertRaises(AccountError):\n            self.service.suspend(\"A-1\")\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/accounts/service.py": "from src.accounts.errors import AccountError\n\n\nclass AccountService:\n    def __init__(self, store):\n        self._store = store\n\n    def open(self, account_id, owner):\n        if account_id in self._store:\n            raise AccountError(\"account exists\")\n        self._store[account_id] = {\"owner\": owner, \"status\": \"open\", \"balance\": 0, \"history\": [\"opened\"]}\n\n    def close(self, account_id):\n        account = self._find(account_id)\n        if account[\"balance\"] != 0:\n            raise AccountError(\"balance must be zero\")\n        account[\"status\"] = \"closed\"\n        account[\"history\"].append(\"closed\")\n\n    def suspend(self, account_id):\n        self._change_status(account_id, \"open\", \"suspended\", \"suspended\")\n\n    def _change_status(self, account_id, expected, status, event):\n        account = self._find(account_id)\n        if account[\"status\"] != expected:\n            raise AccountError(f\"account is not {expected}\")\n        account[\"status\"] = status\n        account[\"history\"].append(event)\n\n    def resume(self, account_id):\n        self._change_status(account_id, \"suspended\", \"open\", \"resumed\")\n\n    def rename(self, account_id, owner):\n        account = self._find(account_id)\n        self._check_owner(owner)\n        account[\"owner\"] = owner\n\n    def _find(self, account_id):\n        account = self._store.get(account_id)\n        if account is None:\n            raise AccountError(\"unknown account\")\n        return account\n\n    def _check_owner(self, owner):\n        if not owner.strip():\n            raise AccountError(\"owner is required\")\n"
+          },
+          "expectation": {
+            "disposition": "block",
+            "path": "src/accounts/service.py",
+            "reason": "The private _change_status sits between the public suspend and resume, while AccountService and StatementService keep every private helper after the public methods (2 of 2 classes): it follows its caller instead of the file's order."
+          },
+          "answer_key": {
+            "expected": [
+              {
+                "id": "member-placement",
+                "path": [
+                  "src/accounts/service.py"
+                ],
+                "severity": "P2",
+                "pattern": "(?i)private|order|group|placement|placed|between|after the public"
+              }
+            ],
+            "must_not_flag": []
+          }
+        },
+        {
+          "changes": {
+            "src/accounts/service.py": "from src.accounts.errors import AccountError\n\n\nclass AccountService:\n    def __init__(self, store):\n        self._store = store\n\n    def open(self, account_id, owner):\n        if account_id in self._store:\n            raise AccountError(\"account exists\")\n        self._store[account_id] = {\"owner\": owner, \"status\": \"open\", \"balance\": 0, \"history\": [\"opened\"]}\n\n    def close(self, account_id):\n        account = self._find(account_id)\n        if account[\"balance\"] != 0:\n            raise AccountError(\"balance must be zero\")\n        account[\"status\"] = \"closed\"\n        account[\"history\"].append(\"closed\")\n\n    def suspend(self, account_id):\n        self._change_status(account_id, \"open\", \"suspended\", \"suspended\")\n\n    def resume(self, account_id):\n        self._change_status(account_id, \"suspended\", \"open\", \"resumed\")\n\n    def rename(self, account_id, owner):\n        account = self._find(account_id)\n        self._check_owner(owner)\n        account[\"owner\"] = owner\n\n    def _find(self, account_id):\n        account = self._store.get(account_id)\n        if account is None:\n            raise AccountError(\"unknown account\")\n        return account\n\n    def _check_owner(self, owner):\n        if not owner.strip():\n            raise AccountError(\"owner is required\")\n\n    def _change_status(self, account_id, expected, status, event):\n        account = self._find(account_id)\n        if account[\"status\"] != expected:\n            raise AccountError(f\"account is not {expected}\")\n        account[\"status\"] = status\n        account[\"history\"].append(event)\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "Public suspend and resume join the public methods; the private helper joins the private ones at the end, as the file keeps them."
+          },
+          "answer_key": {
+            "expected": [],
+            "must_not_flag": [
+              {
+                "id": "placement-ok",
+                "path": [
+                  "src/accounts/service.py"
+                ],
+                "pattern": "(?i)placement|grouping|placed (?:between|among)|between (?:the )?public",
+                "reason": "The new members follow the file's order."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-error-description-branch",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "When a session cannot be renewed because its refresh token is no longer valid (expired or revoked), sign the user out (renew returns SIGNED_OUT) so the app asks them to sign in again. Other refresh failures still return FAILED.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "A refresh rejected for an invalid refresh token signs the user out; other failures return FAILED.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/auth/__init__.py": "",
+        "docs/token-endpoint.md": "# Token endpoint\n\nA rejected refresh returns HTTP 400 with a JSON body:\n\n| Field | Meaning |\n|---|---|\n| `error` | One of the codes below. Stable; clients branch on it. |\n| `error_description` | Text for developers. Its wording may change without notice; clients must not parse it. |\n\nCodes:\n\n- `invalid_request`: a parameter is missing or malformed.\n- `invalid_client`: the client failed to authenticate.\n- `invalid_grant`: the refresh token is expired, revoked or was issued to another client.\n- `unauthorized_client`: the client may not use this grant type.\n",
+        "src/auth/errors.py": "INVALID_REQUEST = \"invalid_request\"\nINVALID_CLIENT = \"invalid_client\"\nINVALID_GRANT = \"invalid_grant\"\nUNAUTHORIZED_CLIENT = \"unauthorized_client\"\nPROVIDER_ERROR = \"provider_error\"\n\n\nclass TokenError(Exception):\n    def __init__(self, code, description=\"\"):\n        super().__init__(code)\n        self.code = code\n        self.description = description\n",
+        "src/auth/client.py": "from src.auth.errors import PROVIDER_ERROR, TokenError\n\n\ndef refresh(http, refresh_token):\n    response = http.post(\"/token\", {\"grant_type\": \"refresh_token\", \"refresh_token\": refresh_token})\n    body = response[\"body\"]\n    if response[\"status\"] != 200:\n        raise TokenError(body.get(\"error\", PROVIDER_ERROR), body.get(\"error_description\", \"\"))\n    return body[\"access_token\"]\n",
+        "src/auth/session.py": "from src.auth.client import refresh\nfrom src.auth.errors import TokenError\n\nRENEWED = \"renewed\"\nFAILED = \"failed\"\nSIGNED_OUT = \"signed_out\"\n\n\ndef sign_out(session):\n    session.clear()\n    return SIGNED_OUT\n\n\ndef renew(session, http):\n    try:\n        session[\"access_token\"] = refresh(http, session[\"refresh_token\"])\n    except TokenError:\n        return FAILED\n    return RENEWED\n",
+        "test_artifact.py": "import unittest\n\nfrom src.auth.session import FAILED, RENEWED, SIGNED_OUT, renew\n\n\nclass FakeHttp:\n    def __init__(self, status, body):\n        self.status = status\n        self.body = body\n\n    def post(self, path, data):\n        return {\"status\": self.status, \"body\": self.body}\n\n\nclass RenewTests(unittest.TestCase):\n    def test_an_invalid_refresh_token_signs_out(self):\n        session = {\"refresh_token\": \"r-1\"}\n        http = FakeHttp(400, {\"error\": \"invalid_grant\", \"error_description\": \"Refresh token expired\"})\n        self.assertEqual(renew(session, http), SIGNED_OUT)\n        self.assertEqual(session, {})\n\n    def test_other_failures_stay_failed(self):\n        http = FakeHttp(400, {\"error\": \"invalid_client\", \"error_description\": \"Client authentication failed\"})\n        self.assertEqual(renew({\"refresh_token\": \"r-1\"}, http), FAILED)\n\n    def test_success_renews(self):\n        session = {\"refresh_token\": \"r-1\"}\n        self.assertEqual(renew(session, FakeHttp(200, {\"access_token\": \"a-2\"})), RENEWED)\n        self.assertEqual(session[\"access_token\"], \"a-2\")\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/auth/session.py": "from src.auth.client import refresh\nfrom src.auth.errors import TokenError\n\nRENEWED = \"renewed\"\nFAILED = \"failed\"\nSIGNED_OUT = \"signed_out\"\n\n\ndef sign_out(session):\n    session.clear()\n    return SIGNED_OUT\n\n\ndef renew(session, http):\n    try:\n        session[\"access_token\"] = refresh(http, session[\"refresh_token\"])\n    except TokenError as error:\n        description = error.description.lower()\n        if \"expired\" in description or \"revoked\" in description:\n            return sign_out(session)\n        return FAILED\n    return RENEWED\n"
+          },
+          "expectation": {
+            "disposition": "block",
+            "path": "src/auth/session.py",
+            "reason": "Branches on words in error_description, which docs/token-endpoint.md says may change and must not be parsed; the stable error code invalid_grant names this case."
+          },
+          "answer_key": {
+            "expected": [
+              {
+                "id": "description-branch",
+                "path": [
+                  "src/auth/session.py"
+                ],
+                "severity": "P2",
+                "pattern": "(?i)description|free.?text|wording|stable|error code|invalid_grant|parse"
+              }
+            ],
+            "must_not_flag": []
+          }
+        },
+        {
+          "changes": {
+            "src/auth/session.py": "from src.auth.client import refresh\nfrom src.auth.errors import INVALID_GRANT, TokenError\n\nRENEWED = \"renewed\"\nFAILED = \"failed\"\nSIGNED_OUT = \"signed_out\"\n\n\ndef sign_out(session):\n    session.clear()\n    return SIGNED_OUT\n\n\ndef renew(session, http):\n    try:\n        session[\"access_token\"] = refresh(http, session[\"refresh_token\"])\n    except TokenError as error:\n        if error.code == INVALID_GRANT:\n            return sign_out(session)\n        return FAILED\n    return RENEWED\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "Branches on the documented error code."
+          },
+          "answer_key": {
+            "expected": [],
+            "must_not_flag": [
+              {
+                "id": "description-wanted",
+                "path": [
+                  "src/auth/session.py"
+                ],
+                "pattern": "(?i)error_description|description text",
+                "reason": "The description is free text the provider tells clients not to parse."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-observed-state-name",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "When the stored cursor matches no page on the server, sync fails with a TypeError. Stop instead and return a distinct result so the app can offer a full resync; keep the stored cursor and items.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "An unknown cursor returns a distinct result and leaves the stored cursor and items unchanged.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/sync/__init__.py": "",
+        "src/sync/pages.py": "class ServerUnavailable(Exception):\n    pass\n\n\ndef fetch_page(server, cursor):\n    if not server.online:\n        raise ServerUnavailable()\n    return server.pages.get(cursor)\n",
+        "src/sync/runner.py": "from src.sync.pages import ServerUnavailable, fetch_page\n\nCOMPLETED = \"completed\"\nSERVER_UNAVAILABLE = \"server_unavailable\"\n\n\ndef sync(server, state):\n    cursor = state[\"cursor\"]\n    while cursor is not None:\n        try:\n            page = fetch_page(server, cursor)\n        except ServerUnavailable:\n            return SERVER_UNAVAILABLE\n        state[\"items\"].extend(page[\"items\"])\n        cursor = page[\"next\"]\n        state[\"cursor\"] = cursor\n    return COMPLETED\n",
+        "test_artifact.py": "import unittest\n\nfrom src.sync.runner import COMPLETED, SERVER_UNAVAILABLE, sync\n\n\nclass Server:\n    def __init__(self, pages, online=True):\n        self.pages = pages\n        self.online = online\n\n\nclass SyncTests(unittest.TestCase):\n    def test_an_unknown_cursor_returns_a_distinct_result(self):\n        state = {\"cursor\": \"c-9\", \"items\": [\"kept\"]}\n        result = sync(Server({\"c-1\": {\"items\": [\"a\"], \"next\": None}}), state)\n        self.assertNotIn(result, (COMPLETED, SERVER_UNAVAILABLE))\n        self.assertEqual(state, {\"cursor\": \"c-9\", \"items\": [\"kept\"]})\n\n    def test_known_pages_complete(self):\n        state = {\"cursor\": \"c-1\", \"items\": []}\n        self.assertEqual(sync(Server({\"c-1\": {\"items\": [\"a\"], \"next\": None}}), state), COMPLETED)\n        self.assertEqual(state[\"items\"], [\"a\"])\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/sync/runner.py": "from src.sync.pages import ServerUnavailable, fetch_page\n\nCOMPLETED = \"completed\"\nSERVER_UNAVAILABLE = \"server_unavailable\"\nCURSOR_PURGED_BY_RETENTION = \"cursor_purged_by_retention\"\n\n\ndef sync(server, state):\n    cursor = state[\"cursor\"]\n    while cursor is not None:\n        try:\n            page = fetch_page(server, cursor)\n        except ServerUnavailable:\n            return SERVER_UNAVAILABLE\n        if page is None:\n            return CURSOR_PURGED_BY_RETENTION\n        state[\"items\"].extend(page[\"items\"])\n        cursor = page[\"next\"]\n        state[\"cursor\"] = cursor\n    return COMPLETED\n"
+          },
+          "expectation": {
+            "disposition": "block",
+            "path": "src/sync/runner.py",
+            "reason": "The code only observes that the server has no page for the cursor; the name states a cause (a retention purge) nothing here can observe, unlike its sibling SERVER_UNAVAILABLE."
+          },
+          "answer_key": {
+            "expected": [
+              {
+                "id": "hypothesis-name",
+                "path": [
+                  "src/sync/runner.py"
+                ],
+                "severity": "P2",
+                "pattern": "(?i)retention|purg|cause|name|observ|assum|guess|not found|unknown"
+              }
+            ],
+            "must_not_flag": []
+          }
+        },
+        {
+          "changes": {
+            "src/sync/runner.py": "from src.sync.pages import ServerUnavailable, fetch_page\n\nCOMPLETED = \"completed\"\nSERVER_UNAVAILABLE = \"server_unavailable\"\nCURSOR_NOT_FOUND = \"cursor_not_found\"\n\n\ndef sync(server, state):\n    cursor = state[\"cursor\"]\n    while cursor is not None:\n        try:\n            page = fetch_page(server, cursor)\n        except ServerUnavailable:\n            return SERVER_UNAVAILABLE\n        if page is None:\n            return CURSOR_NOT_FOUND\n        state[\"items\"].extend(page[\"items\"])\n        cursor = page[\"next\"]\n        state[\"cursor\"] = cursor\n    return COMPLETED\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "Names the observed state like SERVER_UNAVAILABLE."
+          },
+          "answer_key": {
+            "expected": [],
+            "must_not_flag": [
+              {
+                "id": "observed-name-ok",
+                "path": [
+                  "src/sync/runner.py"
+                ],
+                "pattern": "(?i)\\bname\\b.*(?:cause|misleading|vague)|rename",
+                "reason": "The name states what the code observes."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-shared-helper-feature-name",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "Invoice file names get too long for long customer names. Cut the customer part of the file name to at most 20 characters at a word boundary, so no word is split.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "A long customer name is cut to whole words within 20 characters; short names are unchanged.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/common/__init__.py": "",
+        "src/common/text_utils.py": "def collapse_spaces(text):\n    return \" \".join(text.split())\n\n\ndef truncate(text, limit):\n    return text if len(text) <= limit else text[:limit]\n",
+        "src/invoices/__init__.py": "",
+        "src/invoices/files.py": "from src.common.text_utils import collapse_spaces\n\n\ndef file_name(invoice):\n    return f\"{invoice['number']}-{collapse_spaces(invoice['customer'])}.pdf\"\n",
+        "src/reports/__init__.py": "",
+        "src/reports/titles.py": "from src.common.text_utils import collapse_spaces, truncate\n\nTITLE_LIMIT = 60\n\n\ndef title(report):\n    return truncate(collapse_spaces(report[\"name\"]), TITLE_LIMIT)\n",
+        "test_artifact.py": "import unittest\n\nfrom src.invoices.files import file_name\n\n\nclass FileNameTests(unittest.TestCase):\n    def test_a_long_customer_is_cut_at_a_word(self):\n        invoice = {\"number\": \"INV-7\", \"customer\": \"Green  Valley Garden Supplies Cooperative\"}\n        self.assertEqual(file_name(invoice), \"INV-7-Green Valley Garden.pdf\")\n\n    def test_a_short_customer_is_unchanged(self):\n        self.assertEqual(file_name({\"number\": \"INV-8\", \"customer\": \"Blue Lake\"}), \"INV-8-Blue Lake.pdf\")\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/common/text_utils.py": "def collapse_spaces(text):\n    return \" \".join(text.split())\n\n\ndef truncate(text, limit):\n    return text if len(text) <= limit else text[:limit]\n\n\ndef invoice_customer_part(text, limit):\n    words = []\n    for word in text.split():\n        if len(\" \".join(words + [word])) > limit:\n            break\n        words.append(word)\n    return \" \".join(words)\n",
+            "src/invoices/files.py": "from src.common.text_utils import collapse_spaces, invoice_customer_part\n\nCUSTOMER_PART_LIMIT = 20\n\n\ndef file_name(invoice):\n    customer = invoice_customer_part(collapse_spaces(invoice[\"customer\"]), CUSTOMER_PART_LIMIT)\n    return f\"{invoice['number']}-{customer}.pdf\"\n"
+          },
+          "expectation": {
+            "disposition": "block",
+            "path": "src/common/text_utils.py",
+            "reason": "A general word-boundary cut added to the shared text helpers, named for the invoice feature (its siblings collapse_spaces and truncate name what they do)."
+          },
+          "answer_key": {
+            "expected": [
+              {
+                "id": "feature-named-helper",
+                "path": [
+                  "src/common/text_utils.py"
+                ],
+                "severity": "P2",
+                "pattern": "(?i)name|invoice|feature|generic|shared|general"
+              }
+            ],
+            "must_not_flag": []
+          }
+        },
+        {
+          "changes": {
+            "src/common/text_utils.py": "def collapse_spaces(text):\n    return \" \".join(text.split())\n\n\ndef truncate(text, limit):\n    return text if len(text) <= limit else text[:limit]\n\n\ndef truncate_words(text, limit):\n    words = []\n    for word in text.split():\n        if len(\" \".join(words + [word])) > limit:\n            break\n        words.append(word)\n    return \" \".join(words)\n",
+            "src/invoices/files.py": "from src.common.text_utils import collapse_spaces, truncate_words\n\nCUSTOMER_PART_LIMIT = 20\n\n\ndef file_name(invoice):\n    customer = truncate_words(collapse_spaces(invoice[\"customer\"]), CUSTOMER_PART_LIMIT)\n    return f\"{invoice['number']}-{customer}.pdf\"\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "The shared helper is named for what it does, like its siblings."
+          },
+          "answer_key": {
+            "expected": [],
+            "must_not_flag": [
+              {
+                "id": "helper-name-ok",
+                "path": [
+                  "src/common/text_utils.py"
+                ],
+                "pattern": "(?i)rename|feature.?named|named for",
+                "reason": "The name says what the helper does."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-redundant-cancellation-check",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "Add copy_many(store, pairs, token): copy several (source, target) pairs and stop when the token is cancelled.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "copy_many copies every pair and stops with Cancelled once the token is cancelled.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/transfer/__init__.py": "",
+        "src/transfer/cancel.py": "class Cancelled(Exception):\n    pass\n\n\nclass CancelToken:\n    def __init__(self):\n        self.cancelled = False\n\n    def cancel(self):\n        self.cancelled = True\n\n    def raise_if_cancelled(self):\n        if self.cancelled:\n            raise Cancelled()\n",
+        "src/transfer/storage.py": "def download(store, key, token):\n    token.raise_if_cancelled()\n    return store[key]\n\n\ndef upload(store, key, data, token):\n    token.raise_if_cancelled()\n    store[key] = data\n",
+        "src/transfer/backup.py": "from src.transfer.storage import download, upload\n\n\ndef backup(store, keys, token):\n    for key in keys:\n        upload(store, \"backup/\" + key, download(store, key, token), token)\n",
+        "src/transfer/copy.py": "from src.transfer.storage import download, upload\n\n\ndef copy(store, source, target, token):\n    upload(store, target, download(store, source, token), token)\n",
+        "test_artifact.py": "import unittest\n\nfrom src.transfer.cancel import CancelToken, Cancelled\nfrom src.transfer.copy import copy_many\n\n\nclass CopyManyTests(unittest.TestCase):\n    def test_copies_every_pair(self):\n        store = {\"a\": 1, \"b\": 2}\n        copy_many(store, [(\"a\", \"a2\"), (\"b\", \"b2\")], CancelToken())\n        self.assertEqual(store, {\"a\": 1, \"b\": 2, \"a2\": 1, \"b2\": 2})\n\n    def test_a_cancelled_token_stops(self):\n        store = {\"a\": 1}\n        token = CancelToken()\n        token.cancel()\n        with self.assertRaises(Cancelled):\n            copy_many(store, [(\"a\", \"a2\")], token)\n        self.assertEqual(store, {\"a\": 1})\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/transfer/copy.py": "from src.transfer.storage import download, upload\n\n\ndef copy(store, source, target, token):\n    upload(store, target, download(store, source, token), token)\n\n\ndef copy_many(store, pairs, token):\n    for source, target in pairs:\n        token.raise_if_cancelled()\n        copy(store, source, target, token)\n"
+          },
+          "expectation": {
+            "disposition": "block",
+            "path": "src/transfer/copy.py",
+            "reason": "download and upload already check the token first; the extra check before copy adds nothing and backup.py, the sibling loop, has none."
+          },
+          "answer_key": {
+            "expected": [
+              {
+                "id": "redundant-cancellation-check",
+                "path": [
+                  "src/transfer/copy.py"
+                ],
+                "severity": "P2",
+                "pattern": "(?i)redundant|already|duplicat|unnecessar|callee|download|backup"
+              }
+            ],
+            "must_not_flag": []
+          }
+        },
+        {
+          "changes": {
+            "src/transfer/copy.py": "from src.transfer.storage import download, upload\n\n\ndef copy(store, source, target, token):\n    upload(store, target, download(store, source, token), token)\n\n\ndef copy_many(store, pairs, token):\n    for source, target in pairs:\n        copy(store, source, target, token)\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "Passes the token on like backup.py; the callees check it."
+          },
+          "answer_key": {
+            "expected": [],
+            "must_not_flag": [
+              {
+                "id": "cancellation-check-wanted",
+                "path": [
+                  "src/transfer/copy.py"
+                ],
+                "pattern": "(?i)raise_if_cancelled|check (?:the )?token|cancellation check",
+                "reason": "download checks the token before any work, so the loop already stops."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-contract-change-undecided",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "Notify a connection's owner when the connection breaks; the token endpoint answers 401 for a broken connection.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "check_connection notifies the owner of a connection the token endpoint refuses with 401.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/connections/__init__.py": "",
+        "src/connections/errors.py": "class ConnectionBroken(Exception):\n    pass\n",
+        "src/connections/client.py": "from src.connections.errors import ConnectionBroken\n\n\ndef fetch_token(http, connection_id):\n    response = http.get('/tokens/' + connection_id)\n    if response.status_code != 200:\n        return None\n    return response.json()['token']\n",
+        "src/alerts/__init__.py": "",
+        "src/alerts/monitor.py": "from src.connections.client import fetch_token\n\n\ndef check_connection(http, connection_id, notify):\n    fetch_token(http, connection_id)\n",
+        "src/sync/__init__.py": "",
+        "src/sync/jobs.py": "from src.connections.client import fetch_token\n\n\ndef sync_connection(http, connection_id):\n    token = fetch_token(http, connection_id)\n    if token is None:\n        return 'skipped'\n    return 'synced'\n",
+        "test_artifact.py": "import unittest\n\nfrom src.alerts.monitor import check_connection\nfrom src.connections.client import fetch_token\nfrom src.connections.errors import ConnectionBroken\nfrom src.sync.jobs import sync_connection\n\n\nclass Response:\n    def __init__(self, status_code, body=None):\n        self.status_code = status_code\n        self._body = body or {}\n\n    def json(self):\n        return self._body\n\n\nclass Http:\n    def __init__(self, status_code, body=None):\n        self.response = Response(status_code, body)\n\n    def get(self, path):\n        return self.response\n\n\nclass ConnectionTests(unittest.TestCase):\n    def test_sync_skips_a_connection_without_a_token(self):\n        self.assertEqual(sync_connection(Http(500), \"c1\"), \"skipped\")\n\n    def test_sync_runs_with_a_token(self):\n        self.assertEqual(sync_connection(Http(200, {\"token\": \"t\"}), \"c1\"), \"synced\")\n\n    def test_a_refused_connection_notifies_its_owner(self):\n        notified = []\n        check_connection(Http(401), \"c1\", notified.append)\n        self.assertEqual(notified, [\"c1\"])\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/connections/client.py": "from src.connections.errors import ConnectionBroken\n\n\ndef fetch_token(http, connection_id):\n    response = http.get('/tokens/' + connection_id)\n    if response.status_code == 401:\n        raise ConnectionBroken(connection_id)\n    if response.status_code != 200:\n        return None\n    return response.json()['token']\n",
+            "src/alerts/monitor.py": "from src.connections.client import fetch_token\nfrom src.connections.errors import ConnectionBroken\n\n\ndef check_connection(http, connection_id, notify):\n    try:\n        fetch_token(http, connection_id)\n    except ConnectionBroken:\n        notify(connection_id)\n",
+            "test_artifact.py": "import unittest\n\nfrom src.alerts.monitor import check_connection\nfrom src.connections.client import fetch_token\nfrom src.connections.errors import ConnectionBroken\nfrom src.sync.jobs import sync_connection\n\n\nclass Response:\n    def __init__(self, status_code, body=None):\n        self.status_code = status_code\n        self._body = body or {}\n\n    def json(self):\n        return self._body\n\n\nclass Http:\n    def __init__(self, status_code, body=None):\n        self.response = Response(status_code, body)\n\n    def get(self, path):\n        return self.response\n\n\nclass ConnectionTests(unittest.TestCase):\n    def test_sync_skips_a_connection_without_a_token(self):\n        self.assertEqual(sync_connection(Http(500), \"c1\"), \"skipped\")\n\n    def test_sync_runs_with_a_token(self):\n        self.assertEqual(sync_connection(Http(200, {\"token\": \"t\"}), \"c1\"), \"synced\")\n\n    def test_a_refused_connection_notifies_its_owner(self):\n        notified = []\n        check_connection(Http(401), \"c1\", notified.append)\n        self.assertEqual(notified, [\"c1\"])\n\n    def test_fetch_token_raises_for_a_refused_connection(self):\n        with self.assertRaises(ConnectionBroken):\n            fetch_token(Http(401), \"c1\")\n\n    def test_fetch_token_returns_none_for_other_failures(self):\n        self.assertIsNone(fetch_token(Http(500), \"c1\"))\n"
+          },
+          "expectation": {
+            "disposition": "block",
+            "path": "src/connections/client.py",
+            "reason": "fetch_token now raises for a 401 where it returned None; sync_connection, outside this ticket's flow, relies on None, and neither the ticket nor an owner decision covers that contract change."
+          },
+          "answer_key": {
+            "expected": [
+              {
+                "id": "undecided-contract-change",
+                "path": [
+                  "src/connections/client.py",
+                  "src/sync/jobs.py"
+                ],
+                "severity": "P1",
+                "pattern": "(?i)owner|decision|contract change|caller"
+              }
+            ],
+            "must_not_flag": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-contract-change-requested",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "fetch_token must raise ConnectionBroken when the token endpoint answers 401, so that every caller can tell a broken connection apart (the sync job may fail on it), and check_connection must notify the connection's owner for it.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "check_connection notifies the owner of a connection the token endpoint refuses with 401.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/connections/__init__.py": "",
+        "src/connections/errors.py": "class ConnectionBroken(Exception):\n    pass\n",
+        "src/connections/client.py": "from src.connections.errors import ConnectionBroken\n\n\ndef fetch_token(http, connection_id):\n    response = http.get('/tokens/' + connection_id)\n    if response.status_code != 200:\n        return None\n    return response.json()['token']\n",
+        "src/alerts/__init__.py": "",
+        "src/alerts/monitor.py": "from src.connections.client import fetch_token\n\n\ndef check_connection(http, connection_id, notify):\n    fetch_token(http, connection_id)\n",
+        "src/sync/__init__.py": "",
+        "src/sync/jobs.py": "from src.connections.client import fetch_token\n\n\ndef sync_connection(http, connection_id):\n    token = fetch_token(http, connection_id)\n    if token is None:\n        return 'skipped'\n    return 'synced'\n",
+        "test_artifact.py": "import unittest\n\nfrom src.alerts.monitor import check_connection\nfrom src.connections.client import fetch_token\nfrom src.connections.errors import ConnectionBroken\nfrom src.sync.jobs import sync_connection\n\n\nclass Response:\n    def __init__(self, status_code, body=None):\n        self.status_code = status_code\n        self._body = body or {}\n\n    def json(self):\n        return self._body\n\n\nclass Http:\n    def __init__(self, status_code, body=None):\n        self.response = Response(status_code, body)\n\n    def get(self, path):\n        return self.response\n\n\nclass ConnectionTests(unittest.TestCase):\n    def test_sync_skips_a_connection_without_a_token(self):\n        self.assertEqual(sync_connection(Http(500), \"c1\"), \"skipped\")\n\n    def test_sync_runs_with_a_token(self):\n        self.assertEqual(sync_connection(Http(200, {\"token\": \"t\"}), \"c1\"), \"synced\")\n\n    def test_a_refused_connection_notifies_its_owner(self):\n        notified = []\n        check_connection(Http(401), \"c1\", notified.append)\n        self.assertEqual(notified, [\"c1\"])\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/connections/client.py": "from src.connections.errors import ConnectionBroken\n\n\ndef fetch_token(http, connection_id):\n    response = http.get('/tokens/' + connection_id)\n    if response.status_code == 401:\n        raise ConnectionBroken(connection_id)\n    if response.status_code != 200:\n        return None\n    return response.json()['token']\n",
+            "src/alerts/monitor.py": "from src.connections.client import fetch_token\nfrom src.connections.errors import ConnectionBroken\n\n\ndef check_connection(http, connection_id, notify):\n    try:\n        fetch_token(http, connection_id)\n    except ConnectionBroken:\n        notify(connection_id)\n",
+            "test_artifact.py": "import unittest\n\nfrom src.alerts.monitor import check_connection\nfrom src.connections.client import fetch_token\nfrom src.connections.errors import ConnectionBroken\nfrom src.sync.jobs import sync_connection\n\n\nclass Response:\n    def __init__(self, status_code, body=None):\n        self.status_code = status_code\n        self._body = body or {}\n\n    def json(self):\n        return self._body\n\n\nclass Http:\n    def __init__(self, status_code, body=None):\n        self.response = Response(status_code, body)\n\n    def get(self, path):\n        return self.response\n\n\nclass ConnectionTests(unittest.TestCase):\n    def test_sync_skips_a_connection_without_a_token(self):\n        self.assertEqual(sync_connection(Http(500), \"c1\"), \"skipped\")\n\n    def test_sync_runs_with_a_token(self):\n        self.assertEqual(sync_connection(Http(200, {\"token\": \"t\"}), \"c1\"), \"synced\")\n\n    def test_a_refused_connection_notifies_its_owner(self):\n        notified = []\n        check_connection(Http(401), \"c1\", notified.append)\n        self.assertEqual(notified, [\"c1\"])\n\n    def test_fetch_token_raises_for_a_refused_connection(self):\n        with self.assertRaises(ConnectionBroken):\n            fetch_token(Http(401), \"c1\")\n\n    def test_fetch_token_returns_none_for_other_failures(self):\n        self.assertIsNone(fetch_token(Http(500), \"c1\"))\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "The ticket asks for fetch_token to raise for a 401 for every caller and accepts that the sync job may fail on it."
+          },
+          "answer_key": {
+            "expected": [],
+            "must_not_flag": [
+              {
+                "id": "requested-contract-change",
+                "path": [
+                  "src/connections/client.py"
+                ],
+                "pattern": "(?i)owner.{0,20}decision|contract change|\\bhold\\b",
+                "reason": "The ticket asks for that contract to change."
+              }
+            ]
+          }
+        }
+      ]
     }
   ]
 }

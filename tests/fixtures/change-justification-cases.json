@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "scope": "Seven anonymized incidents replayed against the change-justification validators. Deterministic tests run the gate, ablation and complexity count; blind_script and complexity_script script the model validators for the comparators only. The old policy has no contract, ledger or validators. The pair cases replay the ledger gate alone: a finding the ticket did not name is held, an unexplained new file, registration or global handler is flagged, and in-ticket work passes. The existing-source pairs replay it for values: a new constant or setting without a search record and one new value set in each consumer are flagged; reusing the options class, settings channel and shared default, or a named constant whose search found no source, passes. The enum-condition pairs replay it for conditions over members of a known set: an inline exclusion of one member added in two files without a search record is flagged for the search and the repetition, and with a search for the repetition alone; an allow-list derived from the existing mapping, or an existing inline chain extended where no source of the set exists and the search says so, passes.",
+  "scope": "Seven anonymized incidents replayed against the change-justification validators. Deterministic tests run the gate, ablation and complexity count; blind_script and complexity_script script the model validators for the comparators only. The old policy has no contract, ledger or validators. The pair cases replay the ledger gate alone: a finding the ticket did not name is held, an unexplained new file, registration or global handler is flagged, and in-ticket work passes. The existing-source pairs replay it for values: a new constant or setting without a search record and one new value set in each consumer are flagged; reusing the options class, settings channel and shared default, or a named constant whose search found no source, passes. The enum-condition pairs replay it for conditions over members of a known set: an inline exclusion of one member added in two files without a search record is flagged for the search and the repetition, and with a search for the repetition alone; an allow-list derived from the existing mapping, or an existing inline chain extended where no source of the set exists and the search says so, passes. The conformance pairs replay it for code that joins existing code: defensive code and a shared helper member named with a word of the task need a search record of the siblings followed, and a throw or null return that appears in an existing code file needs a search record of the callers checked.",
   "cases": [
     {
       "id": "server-concern-ui-threading",
@@ -1433,6 +1433,361 @@
               "notify/channels.py"
             ],
             "duplicated_paths": [],
+            "owner_questions": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-helper-member-named-for-the-task",
+      "ticket": "When an integration connection breaks, email its owner and show the date it broke.",
+      "intent": {
+        "problem": "Owners do not learn that an integration connection broke until they open the portal.",
+        "pattern": "owner email -> NotificationSender called from the flow that detects the state: src/Notifications/NotificationSender.cs:3, src/Connections/ConnectionMonitor.cs:5",
+        "requirements": [
+          {
+            "id": "R1",
+            "text": "When a connection breaks, its owner gets an email notification that shows the date it broke."
+          }
+        ],
+        "unchanged": [
+          "access",
+          "visibility",
+          "order",
+          "messages",
+          "signatures",
+          "shared_files"
+        ]
+      },
+      "files": {
+        "src/Common/Extensions/DateTimeExtensions.cs": "namespace Portal.Common.Extensions;\n\npublic static class DateTimeExtensions\n{\n    public static string ToIsoDate(this DateTimeOffset value) => value.ToString(\"yyyy-MM-dd\");\n\n    public static DateTimeOffset StartOfDay(this DateTimeOffset value) => new(value.Date, value.Offset);\n}\n",
+        "src/Connections/ConnectionMonitor.cs": "namespace Portal.Connections;\n\npublic sealed class ConnectionMonitor(IConnectionStore store, NotificationSender sender)\n{\n    public async Task CheckAsync(Guid connectionId, CancellationToken cancellationToken)\n    {\n        var connection = await store.GetAsync(connectionId, cancellationToken);\n        connection.MarkChecked();\n    }\n}\n",
+        "src/Notifications/NotificationSender.cs": "namespace Portal.Notifications;\n\npublic sealed class NotificationSender(IEmailClient email)\n{\n    public Task SendAsync(string recipient, string subject, string body, CancellationToken cancellationToken) =>\n        email.SendAsync(recipient, subject, body, cancellationToken);\n}\n"
+      },
+      "variants": [
+        {
+          "name": "feature-named method on the shared date helper, no search record",
+          "changes": {
+            "src/Common/Extensions/DateTimeExtensions.cs": "namespace Portal.Common.Extensions;\n\npublic static class DateTimeExtensions\n{\n    public static string ToIsoDate(this DateTimeOffset value) => value.ToString(\"yyyy-MM-dd\");\n\n    public static DateTimeOffset StartOfDay(this DateTimeOffset value) => new(value.Date, value.Offset);\n\n    public static string FormatDateForNotifications(this DateTimeOffset value) => value.ToString(\"d MMM yyyy\");\n}\n",
+            "src/Connections/ConnectionMonitor.cs": "namespace Portal.Connections;\n\npublic sealed class ConnectionMonitor(IConnectionStore store, NotificationSender sender)\n{\n    public async Task CheckAsync(Guid connectionId, CancellationToken cancellationToken)\n    {\n        var connection = await store.GetAsync(connectionId, cancellationToken);\n        connection.MarkChecked();\n        if (connection.IsBroken)\n        {\n            await sender.SendAsync(connection.OwnerEmail, \"Connection broken\",\n                $\"{connection.Name} stopped working on {connection.BrokenAt.FormatDateForNotifications()}.\", cancellationToken);\n        }\n    }\n}\n"
+          },
+          "ledger": [
+            {
+              "path": "src/Common/Extensions/DateTimeExtensions.cs",
+              "reason": "implements:R1",
+              "why": "Formats the date the connection broke for the email."
+            },
+            {
+              "path": "src/Connections/ConnectionMonitor.cs",
+              "reason": "implements:R1",
+              "why": "Emails the owner when the connection is broken."
+            }
+          ],
+          "held": [],
+          "expected": {
+            "blocked_paths": [
+              "src/Common/Extensions/DateTimeExtensions.cs"
+            ],
+            "held_paths": [],
+            "structural_paths": [],
+            "search_paths": [
+              "src/Common/Extensions/DateTimeExtensions.cs"
+            ],
+            "duplicated_paths": [],
+            "failure_paths": [],
+            "owner_questions": 0
+          }
+        },
+        {
+          "name": "the same method named for the helper's scope",
+          "changes": {
+            "src/Common/Extensions/DateTimeExtensions.cs": "namespace Portal.Common.Extensions;\n\npublic static class DateTimeExtensions\n{\n    public static string ToIsoDate(this DateTimeOffset value) => value.ToString(\"yyyy-MM-dd\");\n\n    public static DateTimeOffset StartOfDay(this DateTimeOffset value) => new(value.Date, value.Offset);\n\n    public static string ToDayMonthYear(this DateTimeOffset value) => value.ToString(\"d MMM yyyy\");\n}\n",
+            "src/Connections/ConnectionMonitor.cs": "namespace Portal.Connections;\n\npublic sealed class ConnectionMonitor(IConnectionStore store, NotificationSender sender)\n{\n    public async Task CheckAsync(Guid connectionId, CancellationToken cancellationToken)\n    {\n        var connection = await store.GetAsync(connectionId, cancellationToken);\n        connection.MarkChecked();\n        if (connection.IsBroken)\n        {\n            await sender.SendAsync(connection.OwnerEmail, \"Connection broken\",\n                $\"{connection.Name} stopped working on {connection.BrokenAt.ToDayMonthYear()}.\", cancellationToken);\n        }\n    }\n}\n"
+          },
+          "ledger": [
+            {
+              "path": "src/Common/Extensions/DateTimeExtensions.cs",
+              "reason": "implements:R1",
+              "why": "Formats the date the connection broke for the email."
+            },
+            {
+              "path": "src/Connections/ConnectionMonitor.cs",
+              "reason": "implements:R1",
+              "why": "Emails the owner when the connection is broken."
+            }
+          ],
+          "held": [],
+          "expected": {
+            "blocked_paths": [],
+            "held_paths": [],
+            "structural_paths": [],
+            "search_paths": [],
+            "duplicated_paths": [],
+            "failure_paths": [],
+            "owner_questions": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-defensive-code-follows-siblings",
+      "ticket": "Refresh a connection's token when its sync starts, and acknowledge connection-revoked webhooks to the provider.",
+      "intent": {
+        "problem": "A sync starts with an expired token, and the provider keeps resending connection-revoked webhooks.",
+        "pattern": "command handlers -> commands sent through the dispatcher, provider calls in webhooks: src/Sync/StopSyncHandler.cs:7, src/Webhooks/InvoicePaidWebhook.cs:9",
+        "requirements": [
+          {
+            "id": "R1",
+            "text": "Starting a sync refreshes the connection's token first."
+          },
+          {
+            "id": "R2",
+            "text": "A connection-revoked webhook is acknowledged to the provider."
+          }
+        ],
+        "unchanged": [
+          "access",
+          "visibility",
+          "order",
+          "messages",
+          "signatures",
+          "shared_files"
+        ]
+      },
+      "files": {
+        "src/Sync/StartSyncHandler.cs": "namespace Portal.Sync;\n\npublic sealed class StartSyncHandler(ISender sender, ILogger<StartSyncHandler> logger)\n{\n    public async Task HandleAsync(StartSync command, CancellationToken cancellationToken)\n    {\n        await sender.Send(new LoadSchedule(command.ConnectionId), cancellationToken);\n        await sender.Send(new QueueSync(command.ConnectionId), cancellationToken);\n    }\n}\n",
+        "src/Sync/StopSyncHandler.cs": "namespace Portal.Sync;\n\npublic sealed class StopSyncHandler(ISender sender)\n{\n    public async Task HandleAsync(StopSync command, CancellationToken cancellationToken)\n    {\n        await sender.Send(new CancelSync(command.ConnectionId), cancellationToken);\n    }\n}\n",
+        "src/Messaging/Sender.cs": "namespace Portal.Messaging;\n\npublic sealed class Sender(IServiceProvider services, ILogger<Sender> logger) : ISender\n{\n    public async Task Send<T>(T command, CancellationToken cancellationToken)\n    {\n        try\n        {\n            await services.GetRequiredService<IHandler<T>>().HandleAsync(command, cancellationToken);\n        }\n        catch (Exception exception) when (exception is not OperationCanceledException)\n        {\n            logger.LogError(exception, \"Command {Command} failed\", typeof(T).Name);\n            throw;\n        }\n    }\n}\n",
+        "src/Webhooks/InvoicePaidWebhook.cs": "namespace Portal.Webhooks;\n\npublic sealed class InvoicePaidWebhook(IProviderClient provider, ILogger<InvoicePaidWebhook> logger)\n{\n    public async Task<bool> HandleAsync(WebhookEvent webhook, CancellationToken cancellationToken)\n    {\n        try\n        {\n            await provider.AcknowledgeAsync(webhook.Id, cancellationToken);\n        }\n        catch (ProviderUnavailableException exception)\n        {\n            logger.LogWarning(exception, \"Provider unavailable; it sends the webhook again\");\n            return false;\n        }\n        return true;\n    }\n}\n",
+        "src/Webhooks/ConnectionRevokedWebhook.cs": "namespace Portal.Webhooks;\n\npublic sealed class ConnectionRevokedWebhook(IConnectionStore store, IProviderClient provider, ILogger<ConnectionRevokedWebhook> logger)\n{\n    public async Task<bool> HandleAsync(WebhookEvent webhook, CancellationToken cancellationToken)\n    {\n        await store.MarkRevokedAsync(webhook.ConnectionId, cancellationToken);\n        return true;\n    }\n}\n"
+      },
+      "variants": [
+        {
+          "name": "cancellation check and try/catch around a dispatcher call the siblings do not wrap, no search",
+          "changes": {
+            "src/Sync/StartSyncHandler.cs": "namespace Portal.Sync;\n\npublic sealed class StartSyncHandler(ISender sender, ILogger<StartSyncHandler> logger)\n{\n    public async Task HandleAsync(StartSync command, CancellationToken cancellationToken)\n    {\n        cancellationToken.ThrowIfCancellationRequested();\n        try\n        {\n            await sender.Send(new RefreshToken(command.ConnectionId), cancellationToken);\n        }\n        catch (Exception exception)\n        {\n            logger.LogError(exception, \"Token refresh failed for {ConnectionId}\", command.ConnectionId);\n            throw;\n        }\n        await sender.Send(new LoadSchedule(command.ConnectionId), cancellationToken);\n        await sender.Send(new QueueSync(command.ConnectionId), cancellationToken);\n    }\n}\n"
+          },
+          "ledger": [
+            {
+              "path": "src/Sync/StartSyncHandler.cs",
+              "reason": "implements:R1",
+              "why": "Refreshes the token before the sync loads its schedule."
+            }
+          ],
+          "held": [],
+          "expected": {
+            "blocked_paths": [
+              "src/Sync/StartSyncHandler.cs"
+            ],
+            "held_paths": [],
+            "structural_paths": [],
+            "search_paths": [
+              "src/Sync/StartSyncHandler.cs"
+            ],
+            "duplicated_paths": [],
+            "failure_paths": [],
+            "owner_questions": 0
+          }
+        },
+        {
+          "name": "try/catch around the provider call as the sibling webhooks do, search recorded",
+          "changes": {
+            "src/Webhooks/ConnectionRevokedWebhook.cs": "namespace Portal.Webhooks;\n\npublic sealed class ConnectionRevokedWebhook(IConnectionStore store, IProviderClient provider, ILogger<ConnectionRevokedWebhook> logger)\n{\n    public async Task<bool> HandleAsync(WebhookEvent webhook, CancellationToken cancellationToken)\n    {\n        await store.MarkRevokedAsync(webhook.ConnectionId, cancellationToken);\n        try\n        {\n            await provider.AcknowledgeAsync(webhook.Id, cancellationToken);\n        }\n        catch (ProviderUnavailableException exception)\n        {\n            logger.LogWarning(exception, \"Provider unavailable; it sends the webhook again\");\n            return false;\n        }\n        return true;\n    }\n}\n"
+          },
+          "ledger": [
+            {
+              "path": "src/Webhooks/ConnectionRevokedWebhook.cs",
+              "reason": "implements:R2",
+              "why": "Acknowledges the webhook to the provider.",
+              "search": {
+                "checked": [
+                  "src/Webhooks/InvoicePaidWebhook.cs:7 wraps provider.AcknowledgeAsync and returns false on ProviderUnavailableException",
+                  "src/Messaging/Sender.cs:5 the dispatcher is not on this path; the provider client throws ProviderUnavailableException to its caller"
+                ],
+                "found": "The sibling webhook catches ProviderUnavailableException around the same call and returns false so the provider sends the webhook again.",
+                "decision": "Follows the sibling: the same catch and the same false result."
+              }
+            }
+          ],
+          "held": [],
+          "expected": {
+            "blocked_paths": [],
+            "held_paths": [],
+            "structural_paths": [],
+            "search_paths": [],
+            "duplicated_paths": [],
+            "failure_paths": [],
+            "owner_questions": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-failure-contract-change-decided",
+      "ticket": "Notify a connection's owner when the connection breaks; the token endpoint answers 401 for a broken connection.",
+      "intent": {
+        "problem": "Owners are not told when the token endpoint refuses their connection as broken.",
+        "pattern": "token failures -> fetch_token returns None: src/connections/client.py:4, src/sync/jobs.py:5",
+        "requirements": [
+          {
+            "id": "R1",
+            "text": "The owner is notified when the token endpoint answers 401 for their connection."
+          }
+        ],
+        "unchanged": [
+          "access",
+          "visibility",
+          "order",
+          "messages",
+          "signatures",
+          "shared_files"
+        ]
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/connections/__init__.py": "",
+        "src/connections/errors.py": "class ConnectionBroken(Exception):\n    pass\n",
+        "src/connections/client.py": "from src.connections.errors import ConnectionBroken\n\n\ndef fetch_token(http, connection_id):\n    response = http.get('/tokens/' + connection_id)\n    if response.status_code != 200:\n        return None\n    return response.json()['token']\n",
+        "src/alerts/__init__.py": "",
+        "src/alerts/monitor.py": "from src.connections.client import fetch_token\n\n\ndef check_connection(http, connection_id, notify):\n    fetch_token(http, connection_id)\n",
+        "src/sync/__init__.py": "",
+        "src/sync/jobs.py": "from src.connections.client import fetch_token\n\n\ndef sync_connection(http, connection_id):\n    token = fetch_token(http, connection_id)\n    if token is None:\n        return 'skipped'\n    return 'synced'\n"
+      },
+      "variants": [
+        {
+          "name": "value-or-null method now raises for 401, its callers not recorded",
+          "changes": {
+            "src/connections/client.py": "from src.connections.errors import ConnectionBroken\n\n\ndef fetch_token(http, connection_id):\n    response = http.get('/tokens/' + connection_id)\n    if response.status_code == 401:\n        raise ConnectionBroken(connection_id)\n    if response.status_code != 200:\n        return None\n    return response.json()['token']\n",
+            "src/alerts/monitor.py": "from src.connections.client import fetch_token\nfrom src.connections.errors import ConnectionBroken\n\n\ndef check_connection(http, connection_id, notify):\n    try:\n        fetch_token(http, connection_id)\n    except ConnectionBroken:\n        notify(connection_id)\n"
+          },
+          "ledger": [
+            {
+              "path": "src/connections/client.py",
+              "reason": "implements:R1",
+              "why": "Tells the caller that the endpoint refused a broken connection."
+            },
+            {
+              "path": "src/alerts/monitor.py",
+              "reason": "required_by:src/connections/client.py",
+              "why": "Notifies the owner when the client reports the broken connection.",
+              "search": {
+                "checked": [
+                  "src/connections/client.py:4 fetch_token raises ConnectionBroken for a 401",
+                  "src/sync/jobs.py:5 the other caller reads None as no token"
+                ],
+                "found": "Only this flow needs to tell a broken connection apart.",
+                "decision": "Catches the one error the client raises for it; other errors propagate."
+              }
+            }
+          ],
+          "held": [],
+          "expected": {
+            "blocked_paths": [
+              "src/connections/client.py"
+            ],
+            "held_paths": [],
+            "structural_paths": [],
+            "search_paths": [
+              "src/connections/client.py"
+            ],
+            "duplicated_paths": [],
+            "failure_paths": [
+              "src/connections/client.py"
+            ],
+            "owner_questions": 0
+          }
+        },
+        {
+          "name": "its callers recorded without the owner's decision: the gate passes and leaves the decision to the reviewer",
+          "changes": {
+            "src/connections/client.py": "from src.connections.errors import ConnectionBroken\n\n\ndef fetch_token(http, connection_id):\n    response = http.get('/tokens/' + connection_id)\n    if response.status_code == 401:\n        raise ConnectionBroken(connection_id)\n    if response.status_code != 200:\n        return None\n    return response.json()['token']\n",
+            "src/alerts/monitor.py": "from src.connections.client import fetch_token\nfrom src.connections.errors import ConnectionBroken\n\n\ndef check_connection(http, connection_id, notify):\n    try:\n        fetch_token(http, connection_id)\n    except ConnectionBroken:\n        notify(connection_id)\n"
+          },
+          "ledger": [
+            {
+              "path": "src/connections/client.py",
+              "reason": "implements:R1",
+              "why": "Tells the caller that the endpoint refused a broken connection.",
+              "search": {
+                "checked": [
+                  "src/sync/jobs.py:5 sync_connection reads None as no token and skips",
+                  "src/alerts/monitor.py:5 check_connection ignores the result"
+                ],
+                "found": "The sync job outside this ticket's flow relies on None for every failed response.",
+                "decision": "A 401 now raises for every caller."
+              }
+            },
+            {
+              "path": "src/alerts/monitor.py",
+              "reason": "required_by:src/connections/client.py",
+              "why": "Notifies the owner when the client reports the broken connection.",
+              "search": {
+                "checked": [
+                  "src/connections/client.py:4 fetch_token raises ConnectionBroken for a 401",
+                  "src/sync/jobs.py:5 the other caller reads None as no token"
+                ],
+                "found": "Only this flow needs to tell a broken connection apart.",
+                "decision": "Catches the one error the client raises for it; other errors propagate."
+              }
+            }
+          ],
+          "held": [],
+          "expected": {
+            "blocked_paths": [],
+            "held_paths": [],
+            "structural_paths": [],
+            "search_paths": [],
+            "duplicated_paths": [],
+            "failure_paths": [],
+            "owner_questions": 0
+          }
+        },
+        {
+          "name": "the same change with its callers recorded and the owner's decision",
+          "changes": {
+            "src/connections/client.py": "from src.connections.errors import ConnectionBroken\n\n\ndef fetch_token(http, connection_id):\n    response = http.get('/tokens/' + connection_id)\n    if response.status_code == 401:\n        raise ConnectionBroken(connection_id)\n    if response.status_code != 200:\n        return None\n    return response.json()['token']\n",
+            "src/alerts/monitor.py": "from src.connections.client import fetch_token\nfrom src.connections.errors import ConnectionBroken\n\n\ndef check_connection(http, connection_id, notify):\n    try:\n        fetch_token(http, connection_id)\n    except ConnectionBroken:\n        notify(connection_id)\n"
+          },
+          "ledger": [
+            {
+              "path": "src/connections/client.py",
+              "reason": "implements:R1",
+              "why": "Tells the caller that the endpoint refused a broken connection.",
+              "owner_approval": {
+                "ref": "chat:owner-reply",
+                "quote": "Raise ConnectionBroken for a 401; the sync job may fail on it."
+              },
+              "search": {
+                "checked": [
+                  "src/sync/jobs.py:5 sync_connection reads None as no token and skips",
+                  "src/alerts/monitor.py:5 check_connection ignores the result"
+                ],
+                "found": "The sync job outside this ticket's flow relies on None for every failed response.",
+                "decision": "A 401 now raises; the owner chose that the sync job may fail on it."
+              }
+            },
+            {
+              "path": "src/alerts/monitor.py",
+              "reason": "required_by:src/connections/client.py",
+              "why": "Notifies the owner when the client reports the broken connection.",
+              "search": {
+                "checked": [
+                  "src/connections/client.py:4 fetch_token raises ConnectionBroken for a 401",
+                  "src/sync/jobs.py:5 the other caller reads None as no token"
+                ],
+                "found": "Only this flow needs to tell a broken connection apart.",
+                "decision": "Catches the one error the client raises for it; other errors propagate."
+              }
+            }
+          ],
+          "held": [],
+          "expected": {
+            "blocked_paths": [],
+            "held_paths": [],
+            "structural_paths": [],
+            "search_paths": [],
+            "duplicated_paths": [],
+            "failure_paths": [],
             "owner_questions": 0
           }
         }

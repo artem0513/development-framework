@@ -11,7 +11,11 @@ reverted, and the ledger's `held` list carries it to the owner as a question wit
 recommendation. A new file, registration or global handler without an implements chain is named
 as such. A hunk that introduces a value (a constant, a setting) or a condition over members of a known set (an enum
 or fixed set) records in its `search` where it looked for the existing source; the same new value or condition in
-several consumers is blocked until one shared component, helper, mapping or list holds it, or the owner approves. Independent blind justification, hunk ablation and the skeptical-lead pass add
+several consumers is blocked until one shared component, helper, mapping or list holds it, or the owner approves. The
+same search record names the callee path and sibling call sites a hunk followed for new defensive code (a catch, a
+cancellation check), the sibling members for a shared helper's new member named with a word of the task, and the
+callers checked where a throw, raise or null return appears in or disappears from an existing code file; a change of
+what those callers see is the owner's decision. Independent blind justification, hunk ablation and the skeptical-lead pass add
 their own verdicts (see review/justification_sessions.py and review/ablation.py).
 Opt in with `change_justification: {"version": 1}`; new CLI tasks set it.
 """
@@ -19,7 +23,7 @@ import re
 
 from ..profiles import has_software
 from ..state import read_record, text
-from .hunks import CATEGORIES, STRUCTURAL
+from .hunks import CATEGORIES, STRUCTURAL, identifier_words
 from .justification_sessions import PATTERN_CITATION
 
 POLICY = {'version': 1}
@@ -165,23 +169,53 @@ def validate_search(value):
     return value
 
 
-def _values(store, hunk, entry):
-    """Problems of a hunk that introduces a value or a condition over members of a known set without a search
-    record, or repeats a new value or such a condition per consumer."""
+def _task_words(intent):
+    """The words of the task as its intent states it (problem and requirements), compared like identifier words."""
+    texts = [intent.get('problem', '')] + [row.get('text', '') for row in intent.get('requirements', [])]
+    return {word for text in texts for token in re.findall(r'[A-Za-z]+', text) for word in identifier_words(token)}
+
+
+def _search_problems(store, intent, hunk, entry):
+    """Problems of a hunk that introduces a value, a condition over members of a known set, defensive code, a
+    task-named member of a shared helper or a change to what callers see on failure without a search record, or
+    repeats a new value or such a condition per consumer."""
     problems = []
-    added = ([f'the value {", ".join(hunk["new_values"])}'] if hunk.get('new_values') else []) + (
-        [f'a condition on {", ".join(hunk["member_conditions"])}'] if hunk.get('member_conditions') else [])
+    added, guidance = [], []
+    if hunk.get('new_values') or hunk.get('member_conditions'):
+        added += ([f'the value {", ".join(hunk["new_values"])}'] if hunk.get('new_values') else []) + (
+            [f'a condition on {", ".join(hunk["member_conditions"])}'] if hunk.get('member_conditions') else [])
+        guidance.append('before adding a value or a condition over members of a set, look for its existing source '
+                        '(options or configuration classes, settings endpoints and services, shared components or '
+                        'helpers; for a set, the mapping, switch, list or helper that already defines it; a settings '
+                        'channel or options class that already carries values of this kind is that source, even '
+                        'before it carries this one)')
+    if hunk.get('defensive'):
+        added.append('defensive code (' + ', '.join(hunk['defensive']) + ')')
+        guidance.append('before adding defensive code, read how two or three sibling call sites and the callee path '
+                        'handle the condition; follow what the siblings share, and beyond that add it only where the '
+                        'callee path does not handle it and a requirement needs it')
+    task = _task_words(intent) if hunk.get('helper_names') else set()
+    named = {name: sorted(set(words) & task) for name, words in (hunk.get('helper_names') or {}).items()}
+    named = {name: words for name, words in named.items() if words}
+    if named:
+        added.append('to a shared helper ' + ', '.join(f'{name} (the task\'s {", ".join(words)})'
+                                                       for name, words in sorted(named.items())))
+        guidance.append('name a member of a shared or base-type helper for the scope where it is declared (what it '
+                        'does to its type), not for the caller or the task, or place it where the feature lives')
+    if hunk.get('failure_lines'):
+        added.append('a change to what callers see on failure (' + ', '.join(hunk['failure_lines']) + ')')
+        guidance.append("before changing what code returns or throws on failure, find its callers and what they rely "
+                        "on; a change for callers outside the ticket's flow is the owner's decision unless the ticket "
+                        "asks for that contract to change: name those callers and the options with their trade-offs, "
+                        "hold the dependent code and record the reply as owner_approval")
     if added:
         try:
             validate_search(entry.get('search'))
         except ValueError as error:
-            problems.append('adds ' + ' and '.join(added) + ' without a valid search record (' + str(error)
-                            + '): before adding a value or a condition over members of a set, look for its existing source '
-                            '(options or configuration classes, settings endpoints and services, shared components or '
-                            'helpers; for a set, the mapping, switch, list or helper that already defines it; a settings '
-                            'channel or options class that already carries values of this kind is that source, even '
-                            'before it carries this one) and record in the entry\'s search where you looked, what you '
-                            'found and why that source is reused (the condition derived from it) or why there is none')
+            problems.append('adds ' + ' and '.join(added) + ' without a valid search record (' + str(error) + '): '
+                            + '; '.join(guidance) + '; record in the entry\'s search where you looked (the source, '
+                            'the callee, the callers or two or three siblings in the same file, class or module), what '
+                            'you found and why the change reuses or follows it, or why it departs or there is none')
     if hunk.get('duplicated_values') and _approval_problem(store, entry.get('owner_approval')) is not None:
         problems.append('repeats a new value or condition in several consumers (' + '; '.join(hunk['duplicated_values'])
                         + '): set it once in the shared component, helper, mapping or list they use, or get owner_approval')
@@ -201,7 +235,7 @@ def entry_problems(store, intent, entries, hunk, hunks=None):
     """Why this hunk's ledger entry does not justify it ([] when it does). hunks: the whole current diff."""
     entry = entries.get(hunk['id'])
     if entry is None:
-        return ['no ledger entry'] + _structural(hunk) + _values(store, hunk, {})
+        return ['no ledger entry'] + _structural(hunk) + _search_problems(store, intent, hunk, {})
     problems = []
     why = entry['why'].strip()
     if len(why) > MAX_WHY_CHARACTERS or FREE_FORM_WHY.fullmatch(why):
@@ -210,7 +244,7 @@ def entry_problems(store, intent, entries, hunk, hunks=None):
         return problems + ['refactoring is done only when the owner asks for it (record that request as a requirement); revert this hunk and name the place as a suggestion in the report']
     if FINDING.match(entry['reason'].strip()):
         return problems + [HELD]
-    problems += _values(store, hunk, entry)
+    problems += _search_problems(store, intent, hunk, entry)
     requirements = {row['id']: row for row in intent['requirements']}
     reason, chain, implemented = entry['reason'].strip(), [hunk['id']], None
     while True:

@@ -615,7 +615,8 @@ def _justification_command(store, tasks, task, action, args):
     entries = justification.current_entries(store, task_id, hunks)
     rows = [{"id": hunk["id"], "header": hunk["header"], "categories": hunk["categories"],
              "structural": hunk.get("structural", []), "new_values": hunk.get("new_values", []),
-             "member_conditions": hunk.get("member_conditions", []),
+             "member_conditions": hunk.get("member_conditions", []), "defensive": hunk.get("defensive", []),
+             "helper_names": hunk.get("helper_names", {}), "failure_lines": hunk.get("failure_lines", []),
              "duplicated_values": hunk.get("duplicated_values", []),
              "removed": hunk["removed"][:20], "added": hunk["added"][:20],
              "ledger": entries.get(hunk["id"]),

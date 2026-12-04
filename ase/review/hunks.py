@@ -3,10 +3,12 @@
 The engine is language-agnostic: categories are found by line patterns and path globs that a
 project can tune in `.devframework/config.toml` under `[change_justification]`. Detection only
 decides which hunks need an owner approval in the change ledger, which add a file, a registration or a
-global handler (each needs an implements chain), which introduce a value or a condition over members of a known set
-(each needs a search record) and which repeat such a value or condition in several files; it never approves anything.
+global handler (each needs an implements chain), which introduce a value, a condition over members of a known set,
+defensive code or a task-named member of a shared helper, or change a failure line (each needs a search record) and
+which repeat such a value or condition in several files; it never approves anything.
 A false positive is resolved by an approval or by tuning the project patterns, never by a skip.
 """
+from collections import Counter
 import difflib
 import fnmatch
 import hashlib
@@ -28,6 +30,8 @@ CONFIG_SECTION = 'change_justification'
 CONFIG_LIMIT_BYTES = 65536
 # A project file larger than this is a generated bundle or data, not where the project defines an enum type.
 ENUM_SOURCE_LIMIT_BYTES = 1048576
+# Shorter words of a name (get, set, for, to) say nothing about the scope it was named for.
+MIN_NAME_WORD = 4
 
 # The categories every intent contract keeps unchanged unless a requirement names them.
 CATEGORIES = {
@@ -148,6 +152,22 @@ DEFAULT_PATTERNS = {
     # `CurrentTenant.Id` or `Validators.required` read like enum members too.
     'enum_definitions': [r'\benum\s+(?:class\s+)?([A-Z]\w*)',
                          r'^\s*class\s+([A-Z]\w*)\s*\([^)]*\b(?:Enum|IntEnum|StrEnum|Flag|IntFlag)\s*[,)]'],
+    # Added lines that handle a failure or a cancellation the callee path may already handle: a catch or except
+    # clause, a promise catch, an explicit cancellation check. Whether one is needed is read from that path and the
+    # sibling call sites, so a hunk with one records that search.
+    'defensive': [r'^\s*(?:\}\s*)?catch\b', r'^\s*except\b', r'\.\s*catch\s*\(', r'\bcatchError\s*\(', r'\bsuppress\s*\(',
+                  r'\bThrowIfCancellationRequested\s*\(', r'\bIsCancellationRequested\b', r'\bthrowIfAborted\s*\(',
+                  r'\??\.\s*aborted\b'],
+    # Lines that decide what callers see when code fails: a throw or raise statement that names an error (a bare
+    # rethrow keeps what they see; prose that mentions a throw names none) and a null-like return. One that appears in
+    # or disappears from an existing code file asks for a search record of the callers that rely on it.
+    'failure_contract': [r'\bthrow\s+(?:new\s+)?[A-Za-z_$][\w$.]*\s*(?:[(;]|$)', r'^\s*raise\s+[A-Za-z_][\w.]*\s*(?:\(|$|from\s)',
+                         r'\breturn\s+(?:null|None|undefined|nil|default)\s*;?\s*$', r'\breturn\s+default\s*\([^)]*\)\s*;?\s*$'],
+    # Shared helper files (globs): extension classes, utility or helper modules and base types whose members serve
+    # every caller.
+    'helper_files': ['*Extensions.*', '*Helper.*', '*Helpers.*', '*Util.*', '*Utils.*', '*Utilities.*', '*helper.*',
+                     '*helpers.*', '*util.*', '*utils.*', '*/Extensions/*', '*/Helpers/*', '*/helpers/*', '*/Utils/*',
+                     '*/utils/*', '*/common/*', '*/Common/*', '*/shared/*', '*/Shared/*', '*Base.*', '*/base.*'],
 }
 # What a hunk adds to the structure of the code base; without an implements chain it is flagged at the gate.
 STRUCTURAL = ('new_file', 'registration', 'global_handler')
@@ -176,7 +196,7 @@ def load_patterns(project_root):
         if key not in patterns or not isinstance(value, list) or not all(isinstance(item, str) for item in value):
             raise ValueError('change_justification.' + key + ' must be one of ' + ', '.join(sorted(patterns))
                              + ' and a list of strings')
-        if key not in ('shared_files', 'ablation_links'):
+        if key not in ('shared_files', 'ablation_links', 'helper_files'):
             for item in value:
                 re.compile(item)
         patterns[key] = list(value)
@@ -232,6 +252,13 @@ def _definitions(patterns, lines):
 
 def _literals(patterns, lines):
     return {match.group(0) for pattern in patterns for line in lines for match in re.finditer(pattern, line)}
+
+
+def _without_messages(patterns, line):
+    """A stripped line with its message literals blanked."""
+    for pattern in patterns.get('messages', ()):
+        line = re.sub(pattern, '""', line)
+    return line.strip()
 
 
 def _value_exempt(path):
@@ -508,10 +535,25 @@ def categorize(hunks, patterns, *, new_file=False, before=None, after=None):
     exempt = not hunks or _value_exempt(hunks[0]['path'])
     # Configuration files hold conditions of their own tools (a pipeline step, a build target), not code's sets.
     exempt_conditions = exempt or bool(CONFIGURATION_FILE.search(hunks[0]['path']))
-    old_lines = (before or '').splitlines()
+    old_lines, new_lines = (before or '').splitlines(), (after or '').splitlines()
     # A name the file already binds, or a line it already has with other numbers, is an existing value changed.
     existing, shapes = {_value_name(value_patterns, line) for line in old_lines} - {None}, {_shape(line) for line in old_lines}
     old_texts = {line.strip() for line in old_lines}
+    # A line the file has more often than before is new there, one it has less often is gone; one that only moved or
+    # was re-indented is neither.
+    appeared = Counter(line.strip() for line in new_lines) - Counter(line.strip() for line in old_lines)
+    # What callers see on failure is the error raised or the null returned; the text it carries is a message, judged
+    # as one (`messages`). Such a line the file has more or less often than before changes what they see.
+    failure = patterns.get('failure_contract', ())
+    old_failures, new_failures = (Counter(_without_messages(patterns, line) for line in lines if _matches(failure, [line]))
+                                  for lines in (old_lines, new_lines))
+    failing, unfailing = new_failures - old_failures, old_failures - new_failures
+    definitions = patterns['definitions']
+    old_definitions = set(_definitions(definitions, old_lines))
+    # A word the helper's path or existing text uses names its scope; any other word in a new member's name is new.
+    helper = not exempt and any(fnmatch.fnmatchcase(hunks[0]['path'], glob) or fnmatch.fnmatchcase('/' + hunks[0]['path'], glob)
+                                for glob in patterns.get('helper_files', ()))
+    scope = identifier_words(hunks[0]['path'] + '\n' + (before or '')) if helper else set()
     for hunk in hunks:
         changed = hunk['removed'] + hunk['added']
         found = set()
@@ -554,7 +596,26 @@ def categorize(hunks, patterns, *, new_file=False, before=None, after=None):
         # Repeats are counted for enum members only: a plain string status or kind with no constant or helper is
         # compared inline wherever it is needed, while a typed member's set has a definition one list can sit beside.
         hunk['set_conditions'] = sorted(member for member, spelled in new.items() if spelled and not member.startswith("'"))
+        hunk['defensive'] = [] if exempt_conditions else [
+            line.strip() for line in added if line.strip() in appeared and _matches(patterns.get('defensive', ()), [line])]
+        hunk['helper_names'] = {name: words for name, words in (
+            (name, sorted(identifier_words(name) - scope))
+            for name in (_definitions(definitions, added) if helper else ()) if name not in old_definitions) if words}
+        hunk['failure_lines'] = [] if exempt_conditions or new_file else [
+            line.strip() for lines, counted in ((hunk['removed'], unfailing), (hunk['added'], failing))
+            for line in lines if _matches(failure, [line]) and _without_messages(patterns, line) in counted]
     return hunks
+
+
+def identifier_words(name):
+    """Lowercase words of an identifier or text token (FormatDateForAlerts, format_date, formatDate), each without a
+    plural s, so the same word in a name and in a sentence compares equal."""
+    words = re.findall(r'[A-Z]+(?![a-z])|[A-Z]?[a-z]+', name)
+    return {_singular(word.lower()) for word in words if len(word) >= MIN_NAME_WORD}
+
+
+def _singular(word):
+    return word[:-1] if word.endswith('s') and not word.endswith('ss') else word
 
 
 def diff_hunks(files, patterns, defined=None):

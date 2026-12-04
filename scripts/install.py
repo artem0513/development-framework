@@ -445,7 +445,11 @@ SOURCE_FIRST_RULE = ('When you investigate a fault or recommend a fix, also as a
                      'callee/source already handles the same condition (sibling paths, fallbacks) and recommend fixing it there; '
                      'treat a lead\'s suggested fix as a hypothesis. No consumer-side retry, wait, timeout or compensation as the '
                      'fix for a source fault while the source can be fixed, unless a requirement or documented contract prescribes it. ')
-FAILURE_DECISION_RULE = ('Hold a patch that depends on an unresolved owner decision. Only when the change itself can '
+FAILURE_DECISION_RULE = ('Hold a patch that depends on an unresolved owner decision, such as a change to the observable '
+                         'contract (null versus throw, the errors it throws, its side effects) of an existing method that '
+                         "callers outside the ticket's flow rely on, where the ticket does not ask for that method's "
+                         "contract to change (a ticket asking for one flow's behaviour does not): name those callers and "
+                         'the options with their trade-offs, the fix at the source among them. Only when the change itself can '
                          'raise a new error after a write commits, check what persisted and what retry does; a new edge '
                          'case the ticket did not mention goes to the owner as a question. A similar call elsewhere does not '
                          'authorize a new failure in this flow. For a failure this change introduces, unless the flow has an '

@@ -28,8 +28,12 @@ set (a shared component, an options default).
   checks already compare inline (no constant or helper exists for it; never a conversion or an
   external-system code or number).
 - A condition derived from an existing mapping or other single source of truth fits the codebase;
-  it is not over-engineering. Changing a shared helper's contract (a throw that now returns null, a
-  new return value its other callers see) still needs the ticket or the pattern as its reason.
+  it is not over-engineering. Changing the observable contract (null versus throw, the errors it
+  throws, its side effects) of an existing method that callers outside the ticket's flow rely on is
+  an owner decision unless the ticket asks for that method's contract to change (a ticket asking
+  for one flow's behaviour does not): name the affected callers, give the options with their
+  trade-offs, the fix at the source among them, and hold the dependent code until the owner
+  chooses (the hunk touches `signatures`).
 - Discovery is read-only and short: a few searches and the two or three references. It adopts
   what exists and never by itself justifies a new abstraction.
 
@@ -99,6 +103,23 @@ outside the repository or in an ignored folder (it is not part of the diff):
   `decision` says whether the new condition is derived from that source or why it cannot be.
   Extending an existing inline chain in its existing style is fine when the search shows no source
   of that set, as is comparing a plain string status inline where its siblings do.
+- New code follows the code it joins: for a new identifier, new defensive code (try/catch,
+  cancellation check, retry, null or validity guard, fallback) or a new member, the record names two
+  or three siblings in the same file, class or module that it follows, and for defensive code the
+  callee path (each `path:line`); `found` says what they do; `decision` says the change follows
+  them or why it departs (the callee path does not handle the condition and a requirement needs
+  it; a condition the callee path already handles needs no handling of its own).
+  The gate requires it for a hunk that adds a `catch` or `except` clause, an error-catching
+  operator or a cancellation check (`defensive`), and for a new member of a shared helper file (an
+  extension class, a helper, utility or common module, a base type) whose name uses a word of the
+  task that the file and its path do not (`helper_names`): name it for what it does to its type,
+  not for the feature.
+- A change to what callers see on failure: where a throw or raise of an error, or a null-like
+  return, appears in or disappears from an existing code file (`failure_lines`), the record names
+  the callers of that code that were checked (each `path:line`), what they rely on, and whether
+  that changes for them. Where it changes for callers outside the ticket's flow and the ticket does
+  not ask for that contract to change, the owner decides (§1): hold the dependent code and record
+  the reply as `owner_approval`.
 - One new value set in each consumer of a shared component or helper, or the same exclusion,
   membership list or `||` chain over members of a type the project defines as an enum added in two
   or more code files of one language (`duplicated_values`), is blocked: keep it once in the shared
@@ -135,14 +156,18 @@ outside the repository or in an ignored folder (it is not part of the diff):
    entry; hunks in unchanged categories carry an approval. Heuristics: authorization attributes
    and role checks, visibility conditions, moved statements, signature and parameter changes,
    new exception types, shared-file globs; a new file, registration or global handler without an
-   implements chain is named as such; a new value or member condition without a search record, and
-   one new value or member condition repeated in several consumers, are blocked. Tuned per project
+   implements chain is named as such; a new value, member condition, defensive clause or
+   task-named shared helper member without a search record, and one new value or member condition
+   repeated in several consumers, are blocked. So is a failure line (`failure_lines`) that appears
+   in or disappears from an existing code file without a search record of the callers checked: the
+   gate only asks; whether callers outside the ticket's flow see a different result is judged from
+   that record by the implementer and the reviewer. Tuned per project
    in `.devframework/config.toml` under `[change_justification]`; never skipped. Keys (regular
    expressions unless noted): `access`, `access_predicates`, `conditions`, `visibility`,
    `signatures`, `definitions`, `error_types`, `messages`, `statuses`, `registrations`,
    `global_handlers`, `new_values`, `member_conditions` (group 1 holds the members),
-   `enum_definitions` (group 1 holds the enum type's name); `shared_files` and
-   `ablation_links` (globs and folders);
+   `enum_definitions` (group 1 holds the enum type's name), `defensive`, `failure_contract`;
+   `shared_files`, `helper_files` and `ablation_links` (globs and folders);
    `similar_line_ratio` (0.5-1; 1 means only exact moves count as reordering); and the complexity
    counters `new_types`, `new_flags`, `new_conditions`, `new_endpoints`, `new_extension_points`.
 2. **Blind reader** (session): explains each hunk from the ticket alone. `cannot justify`
@@ -190,4 +215,7 @@ PR only after every validator passes.
   such rules on the server;
 - an inline exclusion of one member of a set added in several places where an existing mapping or
   list already defines that set;
+- code that departs from the code it joins without a recorded reason: handling the callee path
+  already provides, a shared helper's member named for one feature, or what callers see on failure
+  changed without the owner's decision;
 - handling of an edge case (partial results, new UI states) the ticket did not name and the change did not introduce.
