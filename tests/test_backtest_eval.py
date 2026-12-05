@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import unittest
 from unittest import mock
 
@@ -428,6 +429,7 @@ class BacktestEndToEnd(unittest.TestCase):
                                                              'remaining': 0}])
             report = (self.output / 'report.md').read_text(encoding='utf-8')
             self.assertIn('## Re-audited runs', report)
+            self.assertIn("or a file tool's reading of that file's folder", report)
             self.assertIn(f't1 new {rows["new"]["id"]}: dropped 2, 2 remain', report)
             code, out, err = run_main(*judge)  # a second re-audit finds nothing more to drop
             self.assertEqual(code, 0, out + err)
@@ -532,6 +534,22 @@ class BacktestInputs(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.fx = Fixture(self.temp.name)
+
+    @unittest.skipUnless(os.name == 'nt', 'only Windows refuses to rename a folder while a file in it is open')
+    def test_a_finished_run_folder_waits_for_a_brief_hold_on_a_file_in_it(self):
+        source, target = self.fx.root / 'r1.partial', self.fx.root / 'r1'
+        source.mkdir()
+        (source / 'stream.jsonl').write_text('{}', encoding='utf-8')
+        held = open(source / 'stream.jsonl', 'rb')  # as a scanner holds a file the run just wrote
+        self.addCleanup(held.close)
+        with mock.patch.object(backtest, 'RENAME_ATTEMPTS', 2), self.assertRaises(PermissionError):
+            backtest.rename_folder(source, target)  # a hold that outlasts the wait still fails the run
+        release = threading.Timer(0.3, held.close)
+        release.start()
+        self.addCleanup(release.cancel)
+        backtest.rename_folder(source, target)
+        self.assertEqual((target / 'stream.jsonl').read_text(encoding='utf-8'), '{}')
+        self.assertFalse(source.exists())
 
     def test_the_implementer_may_run_only_the_deterministic_ase_commands(self):
         ctx = mock.Mock(claude=['claude'], model=None, model_flags=lambda model: [])

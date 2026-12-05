@@ -38,6 +38,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 
 HERE = Path(__file__).resolve().parent
@@ -1203,6 +1204,24 @@ def claude_command(path):
     return [sys.executable, path] if path.endswith('.py') else [path]
 
 
+# On Windows a folder cannot be renamed while another process (a scanner or indexer that opens a file the run just
+# wrote) holds a file in it; the hold is brief, so the rename waits as long as the runtime does before it replaces
+# its credential store (ase/credentials.py).
+RENAME_ATTEMPTS = 40
+RENAME_DELAY = 0.05
+
+
+def rename_folder(source, target):
+    """Rename a folder, retrying briefly on Windows while another process holds a file in it."""
+    for attempt in range(RENAME_ATTEMPTS):
+        try:
+            return Path(source).rename(target)
+        except PermissionError:
+            if os.name != 'nt' or attempt == RENAME_ATTEMPTS - 1:
+                raise
+            time.sleep(RENAME_DELAY)
+
+
 def discard(path):
     """Remove a disposable folder; one still held by another process is only left behind."""
     try:
@@ -1327,7 +1346,7 @@ def implement_one(ctx, job, task, framework):
             discard(run_dir)
     try:
         discard(final_dir)
-        folder.rename(final_dir)
+        rename_folder(folder, final_dir)
     except OSError as error:
         return {**record, 'status': 'error', 'error': f'could not finish {folder}: {error}'}
     return record
@@ -2109,8 +2128,8 @@ def report_text(summary):
                  for arm, version in task['versions'].items() for row in version.get('reaudited') or []]
     if reaudited:
         lines += ['', '## Re-audited runs', '', 'An earlier audit counted reading the file the CLI saved a large tool '
-                  "output in, named in the session's own tool result, as leaving the copy. The re-audit dropped only "
-                  'those escapes:', '']
+                  "output in, named in the session's own tool result, or a file tool's reading of that file's folder, "
+                  'as leaving the copy. The re-audit dropped only those escapes:', '']
         lines += [f'- {task_id} {arm} {row["run"]}: dropped {len(row["dropped"])}, {row["remaining"]} remain: '
                   + '; '.join(row['dropped']) for task_id, arm, row in reaudited]
     if gaps:
