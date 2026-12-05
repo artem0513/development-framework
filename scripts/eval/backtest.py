@@ -1631,11 +1631,19 @@ def judged(run):
     return run.get('status') in EXECUTED and not run.get('escapes')
 
 
+def finished_runs(output):
+    """The run.json of each planned run that finished, read as the report reads them: a run whose folder rename
+    failed keeps the `.partial` name, so it is neither re-audited nor judged, as the report counts it not run."""
+    output = Path(output)
+    paths = [output / 'runs' / job['id'] / 'run.json' for job in read_json(output / 'plan.json')]
+    return sorted(path for path in paths if path.is_file())
+
+
 def reaudit_runs(ctx):
     """Drop the stored escapes that the CLI's own spill files explain: audits before that rule counted a read of the
     file the CLI saved a large tool output in, or of its folder, as leaving the copy. A stored escape goes only when
     the audit finds it without the rule and not with it; every other one stays. run.json records what was dropped."""
-    for path in sorted(ctx.output.glob('runs/*/run.json')):
+    for path in finished_runs(ctx.output):
         run = read_json(path)
         stream = path.parent / 'stream.jsonl'
         if not run.get('escapes') or not stream.is_file():
@@ -1842,7 +1850,7 @@ def judge_all(ctx, judges):
     ctx.repository = Path(config['repository'])
     tasks = {task_id: read_json(ctx.output / 'tasks' / task_id / 'task.json') for task_id in config['tasks']}
     reaudit_runs(ctx)
-    runs = [read_json(path) for path in sorted(ctx.output.glob('runs/*/run.json'))]
+    runs = [read_json(path) for path in finished_runs(ctx.output)]
     items, failures = {}, []
     for task_id, task in tasks.items():
         if any(run['task'] == task_id and judged(run) for run in runs):

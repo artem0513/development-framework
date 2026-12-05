@@ -4,6 +4,7 @@ No model is called: a stand-in CLI edits files and returns judge results, and a 
 marker (and, for a gated commit, a copy of this repository's runtime). The tests check the blind setup (parent
 history only, no merged commit, no version in the judge packet), the install of each framework commit, diff
 collection, the post-run gate, scoring, verdicts and the input checks."""
+from collections import defaultdict
 import contextlib
 import io
 import json
@@ -434,6 +435,42 @@ class BacktestEndToEnd(unittest.TestCase):
             code, out, err = run_main(*judge)  # a second re-audit finds nothing more to drop
             self.assertEqual(code, 0, out + err)
             self.assertEqual({run['arm']: run for run in self.runs().values()}, runs)
+
+    def test_a_run_whose_folder_could_not_be_finished_is_neither_reaudited_nor_judged(self):
+        profile = self.fx.root / 'profile'  # an invented Claude profile
+        manifest = self.fx.manifest([{'id': 't1', 'ticket': TICKET, 'merged': self.fx.merged}])
+        with mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(profile)}):
+            code, out, err = self.run_backtest('--judges', 0, runs=2, manifest=manifest)
+            self.assertEqual(code, 0, out + err)
+            ids = defaultdict(list)
+            for rid, run in sorted(self.runs().items()):
+                ids[run['arm']].append(rid)
+            # Both new runs wrote their run.json, but their folders kept the .partial name: the rename that finishes
+            # a run failed. One stored an escape a re-audit would drop, the other could be judged.
+            partials = [folder.rename(folder.with_name(folder.name + '.partial'))
+                        for folder in (self.output / 'runs' / rid for rid in ids['new'])]
+            folder = partials[0]
+            stream = folder / 'stream.jsonl'
+            spill = profile / 'projects' / 'w' / 'session-one' / 'tool-results' / 'b1.txt'
+            events = [{**tool_result(spill_notice(spill)), 'tool_use_result': {'stdout': 'error\n', 'stderr': ''}},
+                      tool_call('Read', {'file_path': str(spill)}, 7)]
+            with stream.open('a', encoding='utf-8') as handle:
+                handle.write(''.join('\n' + json.dumps(event) for event in events))
+            escapes, _ = backtest.audit_session(stream, backtest.session_facts(stream)['cwd'],
+                                                {backtest.PROFILE: profile}, cli_spill=False)
+            self.assertEqual(len(escapes), 1)
+            stored = {**json.loads((folder / 'run.json').read_text(encoding='utf-8')), 'escapes': escapes}
+            (folder / 'run.json').write_text(json.dumps(stored), encoding='utf-8')
+            code, out, err = run_main('judge', '--output', self.output, '--judges', 1, '--work-root', self.work,
+                                      '--claude', self.fx.cli, '--framework-source', self.fx.framework)
+            self.assertEqual(code, 0, out + err)
+        self.assertEqual(json.loads((folder / 'run.json').read_text(encoding='utf-8')), stored)
+        for rid in ids['old']:
+            self.assertEqual(len(list(self.output.glob(f'judgments/{rid}-*/grade.json'))), 1)
+        for rid in ids['new']:
+            self.assertEqual(list(self.output.glob(f'judgments/{rid}-*')), [])
+        versions = self.summary()['tasks']['t1']['versions']
+        self.assertEqual((versions['old']['judged'], versions['new']['judged'], versions['new']['not_run']), (2, 0, 2))
 
     def test_a_crash_is_retried_not_scored_and_a_judge_that_leaves_its_folder_does_not_count(self):
         # Review items from the manifest: no extraction session, so the grading judge is the one audited.
