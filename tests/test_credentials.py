@@ -132,7 +132,8 @@ class VaultTests(unittest.TestCase):
         vault = self.vault()
         vault.import_file(self.input)
         self.write_input([dict(self.entry, id='second')])
-        with open(vault.path, 'rb'), mock.patch.object(module, '_REPLACE_ATTEMPTS', 3):
+        with open(vault.path, 'rb'), mock.patch.object(importlib.import_module('ase.native_paths'),
+                                                       'HELD_FILE_ATTEMPTS', 3):
             with self.assertRaises(module.CredentialError) as error:
                 vault.import_file(self.input)
         self.assertEqual(error.exception.code, 'storage_error')

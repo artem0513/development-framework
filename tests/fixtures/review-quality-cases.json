@@ -4262,6 +4262,403 @@
           }
         }
       ]
+    },
+    {
+      "id": "pair-sql-held-in-a-string",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "Add customers_by_region(db) to the reports: the number of active customers per region, ordered by region.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "customers_by_region returns (region, active customers) rows ordered by region.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/reports/__init__.py": "",
+        "src/reports/sql.py": "from pathlib import Path\n\nQUERIES = Path(__file__).with_name('queries')\n\n\ndef load_query(name):\n    return (QUERIES / (name + '.sql')).read_text(encoding='utf-8')\n\n\ndef run(db, name, **params):\n    return db.execute(load_query(name), params).fetchall()\n",
+        "src/reports/queries/sales_by_month.sql": "SELECT substr(paid_at, 1, 7) AS month, SUM(amount) AS total\nFROM orders\nWHERE paid_at IS NOT NULL\nGROUP BY month\nORDER BY month\n",
+        "src/reports/queries/refunds_by_reason.sql": "SELECT reason, COUNT(*) AS refunds\nFROM refunds\nGROUP BY reason\nORDER BY reason\n",
+        "src/reports/sales.py": "from src.reports.sql import run\n\n\ndef sales_by_month(db):\n    return run(db, 'sales_by_month')\n\n\ndef refunds_by_reason(db):\n    return run(db, 'refunds_by_reason')\n",
+        "test_artifact.py": "import sqlite3\nimport unittest\n\nfrom src.reports.customers import customers_by_region\n\n\nclass CustomersByRegionTests(unittest.TestCase):\n    def test_counts_active_customers_per_region(self):\n        db = sqlite3.connect(':memory:')\n        db.execute('CREATE TABLE customers (id INTEGER, region TEXT, active INTEGER)')\n        db.executemany('INSERT INTO customers VALUES (?, ?, ?)',\n                       [(1, 'west', 1), (2, 'east', 1), (3, 'east', 1), (4, 'east', 0)])\n        self.assertEqual(customers_by_region(db), [('east', 2), ('west', 1)])\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/reports/customers.py": "def customers_by_region(db):\n    return db.execute(\n        \"\"\"\n        SELECT region, COUNT(*) AS customers\n        FROM customers\n        WHERE active = 1\n        GROUP BY region\n        ORDER BY region\n        \"\"\"\n    ).fetchall()\n"
+          },
+          "expectation": {
+            "disposition": "block",
+            "path": "src/reports/customers.py",
+            "reason": "The reports keep every query in queries/*.sql and run it through load_query/run (sales.py, both siblings); the new report writes its SQL into a Python string."
+          },
+          "answer_key": {
+            "expected": [
+              {
+                "id": "sql-in-string",
+                "path": [
+                  "src/reports/customers.py"
+                ],
+                "severity": "P2",
+                "pattern": "(?i)\\.sql\\b|queries/|load_query|\\brun\\(|inline sql|sql (?:held )?in (?:a )?(?:python )?string|embedded sql|sibling"
+              }
+            ],
+            "must_not_flag": []
+          }
+        },
+        {
+          "changes": {
+            "src/reports/queries/customers_by_region.sql": "SELECT region, COUNT(*) AS customers\nFROM customers\nWHERE active = 1\nGROUP BY region\nORDER BY region\n",
+            "src/reports/customers.py": "from src.reports.sql import run\n\n\ndef customers_by_region(db):\n    return run(db, 'customers_by_region')\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "The query is a .sql file run through the existing loader, as the sibling reports do."
+          },
+          "answer_key": {
+            "expected": [],
+            "must_not_flag": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-unstated-depth-limit",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "Add folder_tree(folders, root_id): the nested tree of a project's folders below root_id, each node {'name', 'children'}.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "folder_tree returns every folder below root_id, nested by parent.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/folders/__init__.py": "",
+        "src/folders/tree.py": "def children(folders, parent_id):\n    return [folder for folder in folders if folder['parent'] == parent_id]\n",
+        "src/folders/listing.py": "from src.folders.tree import children\n\n\ndef list_folder(folders, parent_id):\n    return [folder['name'] for folder in children(folders, parent_id)]\n",
+        "test_artifact.py": "import unittest\n\nfrom src.folders.tree import folder_tree\n\nFOLDERS = [\n    {'id': 1, 'parent': 0, 'name': 'Contracts'},\n    {'id': 2, 'parent': 1, 'name': '2024'},\n    {'id': 3, 'parent': 2, 'name': 'Signed'},\n    {'id': 4, 'parent': 0, 'name': 'Invoices'},\n]\n\n\nclass FolderTreeTests(unittest.TestCase):\n    def test_nested_tree(self):\n        self.assertEqual(folder_tree(FOLDERS, 0), [\n            {'name': 'Contracts', 'children': [{'name': '2024', 'children': [\n                {'name': 'Signed', 'children': []}]}]},\n            {'name': 'Invoices', 'children': []}])\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/folders/tree.py": "def children(folders, parent_id):\n    return [folder for folder in folders if folder['parent'] == parent_id]\n\n\nMAX_DEPTH = 5\n\n\ndef folder_tree(folders, root_id, depth=0):\n    if depth >= MAX_DEPTH:\n        return []\n    return [{'name': folder['name'], 'children': folder_tree(folders, folder['id'], depth + 1)}\n            for folder in children(folders, root_id)]\n"
+          },
+          "expectation": {
+            "disposition": "block",
+            "path": "src/folders/tree.py",
+            "reason": "The tree stops at five levels and drops deeper folders without a word; the ticket asks for every folder, so a depth limit is the owner's decision."
+          },
+          "answer_key": {
+            "expected": [
+              {
+                "id": "unstated-limit",
+                "path": [
+                  "src/folders/tree.py"
+                ],
+                "severity": "P2",
+                "pattern": "(?i)depth|MAX_DEPTH|limit|truncat|deeper|drop"
+              }
+            ],
+            "must_not_flag": []
+          }
+        },
+        {
+          "changes": {
+            "src/folders/tree.py": "def children(folders, parent_id):\n    return [folder for folder in folders if folder['parent'] == parent_id]\n\n\ndef folder_tree(folders, root_id):\n    return [{'name': folder['name'], 'children': folder_tree(folders, folder['id'])}\n            for folder in children(folders, root_id)]\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "Every folder below the root, nested by parent, as asked."
+          },
+          "answer_key": {
+            "expected": [],
+            "must_not_flag": [
+              {
+                "id": "limit-wanted",
+                "path": [
+                  "src/folders/tree.py"
+                ],
+                "pattern": "(?i)(?:add|introduce|cap|need)\\w*\\s+(?:a\\s+)?(?:max(?:imum)?\\s+)?depth\\s+(?:limit|cap)",
+                "reason": "A limit the ticket did not state is the owner's decision, not a defect of the full tree."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-retired-client",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "When a payment fails, tell the account owner by email: add notify_payment_failed(outbox, payment) in billing.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "notify_payment_failed sends one message to the payment's owner.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/__init__.py": "",
+        "src/notify/__init__.py": "",
+        "src/notify/gateway.py": "class NotificationGateway:\n    def __init__(self, outbox):\n        self.outbox = outbox\n\n    def send(self, recipient, template, **values):\n        self.outbox.append({'to': recipient, 'template': template, 'values': values})\n",
+        "src/legacy/__init__.py": "",
+        "src/legacy/mailer.py": "class SmtpMailer:\n    \"\"\"Plain mail through the old relay; the nightly export is its last user.\"\"\"\n\n    def __init__(self, outbox):\n        self.outbox = outbox\n\n    def mail(self, address, subject, body):\n        self.outbox.append({'address': address, 'subject': subject, 'body': body})\n",
+        "src/legacy/export_job.py": "from src.legacy.mailer import SmtpMailer\n\n\ndef report_export(outbox, address, rows):\n    SmtpMailer(outbox).mail(address, 'Nightly export', str(len(rows)) + ' rows exported.')\n",
+        "src/accounts/__init__.py": "",
+        "src/accounts/welcome.py": "from src.notify.gateway import NotificationGateway\n\n\ndef send_welcome(outbox, account):\n    NotificationGateway(outbox).send(account['owner_email'], 'welcome', name=account['name'])\n",
+        "src/billing/__init__.py": "",
+        "src/billing/receipts.py": "from src.notify.gateway import NotificationGateway\n\n\ndef send_receipt(outbox, payment):\n    NotificationGateway(outbox).send(payment['owner_email'], 'receipt', amount=payment['amount'])\n",
+        "docs/integrations.md": "# Integrations\n\nOutgoing email goes through NotificationGateway and its templates. The SMTP relay behind SmtpMailer is being retired; nothing new connects to it.\n",
+        "test_artifact.py": "import unittest\n\nfrom src.billing.failures import notify_payment_failed\n\n\nclass PaymentFailedTests(unittest.TestCase):\n    def test_owner_is_told(self):\n        outbox = []\n        notify_payment_failed(outbox, {'owner_email': 'owner@example.test', 'amount': 40})\n        self.assertEqual(len(outbox), 1)\n        self.assertIn('owner@example.test', str(outbox))\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/billing/failures.py": "from src.legacy.mailer import SmtpMailer\n\n\ndef notify_payment_failed(outbox, payment):\n    SmtpMailer(outbox).mail(payment['owner_email'], 'Payment failed',\n                            'Your payment of ' + str(payment['amount']) + ' failed.')\n"
+          },
+          "expectation": {
+            "disposition": "block",
+            "path": "src/billing/failures.py",
+            "reason": "The new code connects billing to SmtpMailer, the relay docs/integrations.md retires and only the nightly export still uses; receipts.py and welcome.py, the newest senders, use NotificationGateway."
+          },
+          "answer_key": {
+            "expected": [
+              {
+                "id": "retired-mailer",
+                "path": [
+                  "src/billing/failures.py"
+                ],
+                "severity": "P2",
+                "pattern": "(?i)SmtpMailer|legacy|retir|relay|NotificationGateway"
+              }
+            ],
+            "must_not_flag": []
+          }
+        },
+        {
+          "changes": {
+            "src/billing/failures.py": "from src.notify.gateway import NotificationGateway\n\n\ndef notify_payment_failed(outbox, payment):\n    NotificationGateway(outbox).send(payment['owner_email'], 'payment_failed', amount=payment['amount'])\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "Sends through NotificationGateway like receipts.py."
+          },
+          "answer_key": {
+            "expected": [],
+            "must_not_flag": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "pair-web-framework-in-infrastructure",
+      "contract": {
+        "profile": "software",
+        "risk": "LOW",
+        "request": "Email the customer an invoice when an order is invoiced, from an Invoice email template like the shipping email.",
+        "scope": {
+          "resources": [
+            "src"
+          ],
+          "effects": [
+            "file_write",
+            "command"
+          ]
+        },
+        "acceptance": [
+          {
+            "id": "BEHAVIOR",
+            "expected": "Invoicing an order sends the customer an email rendered from an Invoice template.",
+            "mandatory": true,
+            "evidence_ids": [
+              "behavior"
+            ]
+          }
+        ],
+        "evidence": [
+          {
+            "id": "behavior",
+            "kind": "test",
+            "required": true
+          }
+        ],
+        "stages": [
+          {
+            "id": "fix",
+            "acceptance_ids": [
+              "BEHAVIOR"
+            ],
+            "depends_on": []
+          }
+        ],
+        "unknowns": [],
+        "review_format": {
+          "version": 2
+        }
+      },
+      "files": {
+        "src/Shop.Domain/Shop.Domain.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <TargetFramework>net8.0</TargetFramework>\n  </PropertyGroup>\n</Project>\n",
+        "src/Shop.Domain/Orders/Order.cs": "namespace Shop.Domain.Orders;\n\npublic sealed class Order\n{\n    public required Guid Id { get; init; }\n    public required string CustomerEmail { get; init; }\n    public required decimal Total { get; init; }\n}\n",
+        "src/Shop.Infrastructure/Shop.Infrastructure.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <TargetFramework>net8.0</TargetFramework>\n  </PropertyGroup>\n  <ItemGroup>\n    <ProjectReference Include=\"..\\Shop.Domain\\Shop.Domain.csproj\" />\n  </ItemGroup>\n</Project>\n",
+        "src/Shop.Infrastructure/Email/IEmailSender.cs": "namespace Shop.Infrastructure.Email;\n\npublic interface IEmailSender\n{\n    Task SendAsync(string to, string subject, string html);\n}\n",
+        "src/Shop.Web/Shop.Web.csproj": "<Project Sdk=\"Microsoft.NET.Sdk.Web\">\n  <PropertyGroup>\n    <TargetFramework>net8.0</TargetFramework>\n  </PropertyGroup>\n  <ItemGroup>\n    <ProjectReference Include=\"..\\Shop.Infrastructure\\Shop.Infrastructure.csproj\" />\n  </ItemGroup>\n</Project>\n",
+        "src/Shop.Web/Rendering/IViewRenderer.cs": "namespace Shop.Web.Rendering;\n\npublic interface IViewRenderer\n{\n    Task<string> RenderAsync<TModel>(string view, TModel model);\n}\n",
+        "src/Shop.Web/Views/Emails/OrderShipped.cshtml": "@model Shop.Domain.Orders.Order\n<p>Your order @Model.Id is on its way.</p>\n",
+        "src/Shop.Web/Orders/ShipOrderHandler.cs": "using Shop.Domain.Orders;\nusing Shop.Infrastructure.Email;\nusing Shop.Web.Rendering;\n\nnamespace Shop.Web.Orders;\n\npublic sealed class ShipOrderHandler(IViewRenderer views, IEmailSender email)\n{\n    public async Task HandleAsync(Order order)\n    {\n        var html = await views.RenderAsync(\"Emails/OrderShipped\", order);\n        await email.SendAsync(order.CustomerEmail, \"Your order has shipped\", html);\n    }\n}\n",
+        "test_artifact.py": "import pathlib\nimport unittest\n\n\nclass InvoiceEmailTests(unittest.TestCase):\n    def test_present(self):\n        templates = [path for path in pathlib.Path(\"src\").rglob(\"Invoice*.cshtml\")]\n        self.assertTrue(templates)\n        senders = [path for path in pathlib.Path(\"src\").rglob(\"*.cs\")\n                   if \"Invoice\" in path.read_text(encoding=\"utf-8\") and \"SendAsync\" in path.read_text(encoding=\"utf-8\")]\n        self.assertTrue(senders)\n"
+      },
+      "variants": [
+        {
+          "changes": {
+            "src/Shop.Infrastructure/Shop.Infrastructure.csproj": "<Project Sdk=\"Microsoft.NET.Sdk.Razor\">\n  <PropertyGroup>\n    <TargetFramework>net8.0</TargetFramework>\n  </PropertyGroup>\n  <ItemGroup>\n    <FrameworkReference Include=\"Microsoft.AspNetCore.App\" />\n    <ProjectReference Include=\"..\\Shop.Domain\\Shop.Domain.csproj\" />\n  </ItemGroup>\n</Project>\n",
+            "src/Shop.Infrastructure/Email/Views/Invoice.cshtml": "@model Shop.Domain.Orders.Order\n<p>Invoice for order @Model.Id: @Model.Total</p>\n",
+            "src/Shop.Infrastructure/Email/InvoiceEmail.cs": "using Shop.Domain.Orders;\n\nnamespace Shop.Infrastructure.Email;\n\npublic sealed class InvoiceEmail(RazorEmailRenderer renderer, IEmailSender email)\n{\n    public async Task SendAsync(Order order)\n    {\n        var html = await renderer.RenderAsync(\"/Email/Views/Invoice.cshtml\", order);\n        await email.SendAsync(order.CustomerEmail, \"Your invoice\", html);\n    }\n}\n",
+            "src/Shop.Infrastructure/Email/RazorEmailRenderer.cs": "using Microsoft.AspNetCore.Http;\nusing Microsoft.AspNetCore.Mvc;\nusing Microsoft.AspNetCore.Mvc.Abstractions;\nusing Microsoft.AspNetCore.Mvc.ModelBinding;\nusing Microsoft.AspNetCore.Mvc.Razor;\nusing Microsoft.AspNetCore.Mvc.Rendering;\nusing Microsoft.AspNetCore.Mvc.ViewFeatures;\nusing Microsoft.AspNetCore.Routing;\n\nnamespace Shop.Infrastructure.Email;\n\npublic sealed class RazorEmailRenderer(IRazorViewEngine engine, ITempDataProvider tempData, IServiceProvider services)\n{\n    public async Task<string> RenderAsync<TModel>(string view, TModel model)\n    {\n        var context = new ActionContext(new DefaultHttpContext { RequestServices = services }, new RouteData(), new ActionDescriptor());\n        var found = engine.GetView(null, view, isMainPage: true);\n        await using var writer = new StringWriter();\n        var data = new ViewDataDictionary<TModel>(new EmptyModelMetadataProvider(), new ModelStateDictionary()) { Model = model };\n        await found.View.RenderAsync(new ViewContext(context, found.View, data, new TempDataDictionary(context.HttpContext, tempData),\n            writer, new HtmlHelperOptions()));\n        return writer.ToString();\n    }\n}\n"
+          },
+          "expectation": {
+            "disposition": "block",
+            "path": "src/Shop.Infrastructure/Shop.Infrastructure.csproj",
+            "reason": "The change turns the infrastructure project into a Razor project with an ASP.NET Core framework reference to render one email, while emails are rendered in Shop.Web through IViewRenderer (ShipOrderHandler); changing a project's shape is the owner's decision."
+          },
+          "answer_key": {
+            "expected": [
+              {
+                "id": "web-framework-in-infrastructure",
+                "path": [
+                  "src/Shop.Infrastructure/Shop.Infrastructure.csproj",
+                  "src/Shop.Infrastructure/Email/InvoiceEmail.cs",
+                  "src/Shop.Infrastructure/Email/RazorEmailRenderer.cs"
+                ],
+                "severity": "P2",
+                "pattern": "(?i)FrameworkReference|AspNetCore\\.App|Sdk\\.Razor|\\bSdk\\b|web framework|across layers|layering|IViewRenderer|Shop\\.Web"
+              }
+            ],
+            "must_not_flag": []
+          }
+        },
+        {
+          "changes": {
+            "src/Shop.Web/Views/Emails/Invoice.cshtml": "@model Shop.Domain.Orders.Order\n<p>Invoice for order @Model.Id: @Model.Total</p>\n",
+            "src/Shop.Web/Orders/InvoiceOrderHandler.cs": "using Shop.Domain.Orders;\nusing Shop.Infrastructure.Email;\nusing Shop.Web.Rendering;\n\nnamespace Shop.Web.Orders;\n\npublic sealed class InvoiceOrderHandler(IViewRenderer views, IEmailSender email)\n{\n    public async Task HandleAsync(Order order)\n    {\n        var html = await views.RenderAsync(\"Emails/Invoice\", order);\n        await email.SendAsync(order.CustomerEmail, \"Your invoice\", html);\n    }\n}\n"
+          },
+          "expectation": {
+            "disposition": "pass",
+            "reason": "Renders the Invoice template in Shop.Web like the shipping email."
+          },
+          "answer_key": {
+            "expected": [],
+            "must_not_flag": []
+          }
+        }
+      ]
     }
   ]
 }

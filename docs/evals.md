@@ -82,7 +82,7 @@ transcripts and results live under the ignored `outputs/backtest/`, never in a t
 
 ```powershell
 python -B scripts/eval/backtest.py check --manifest outputs/backtest-input/manifest.json
-python -B scripts/eval/backtest.py run --manifest outputs/backtest-input/manifest.json --old <commit> --new <commit> --runs 2 --judges 2 --budget-usd 300
+python -B scripts/eval/backtest.py run --manifest outputs/backtest-input/manifest.json --old <commit> --new <commit> --runs 2 --judges 3 --budget-usd 300
 ```
 
 The manifest names the local repository and, per task, an `id`, the `ticket` text (or a
@@ -127,14 +127,20 @@ first parent), the lead's `review_items` and `allowed_commands` (Bash permission
   the version. It scores solves, pattern, scope and regressions 0-2 each and grades fixed review
   items (the manifest's, or extracted once per task from the merged diff) for a 0-10 score; the
   rubric is `RUBRIC` in the script. Runs stopped by a time or cost limit are judged on what they left.
+  A run's score is the median of its judges (three by default), so one judge who reads the
+  rubric differently does not move it. Every grade records a fingerprint of the judge prompt and rubric;
+  `run` (when it judges) and `judge` refuse an output that holds grades under another one, so judge a
+  copy of its `config.json`, `plan.json`, `tasks/` and `runs/` without `judgments/` instead.
 - Verdicts: per task "better" or "worse" needs separated run scores, a mean difference of at least
-  one point and more than the judges' own spread; otherwise "no measurable difference". The
+  one point and more than the judges' own spread (per run, the narrowest range that holds more than half of
+  its judges: both of two, the closest two of three); otherwise "no measurable difference". Three judges
+  set a lower bar than two, so verdicts from different judge counts are not comparable. The
   report says when the runs cannot reach significance (fewer than four per version for one task,
   fewer than six tasks overall). Judges are Claude-family like the implementer, so this is not a
   cross-family judgment.
 
 Runs and judgments are resumable: rerun the same command with the same `--output` (delete a run
-folder to repeat it), or add judges with `judge --output <folder> --judges 3`. `--budget-usd`
+folder to repeat it), or add judges with `judge --output <folder> --judges 4`. `--budget-usd`
 stops new sessions once the folder's ledger reaches that much; `--session-budget-usd` caps each
 session. Each command works in a new folder inside `--work-root` (default: the system temp
 folder) and removes only that folder; it must be outside both repositories and the output, with

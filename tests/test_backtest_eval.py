@@ -22,6 +22,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts' / 'eval'))
 import backtest  # noqa: E402
+from ase import native_paths  # noqa: E402
 
 INSTALLER = '''
 import argparse, json, pathlib, shutil
@@ -353,11 +354,43 @@ class BacktestEndToEnd(unittest.TestCase):
                                   '--claude', self.fx.cli, '--framework-source', self.fx.framework)
         self.assertEqual(code, 0, out + err)
         self.assertEqual(len(list(self.output.glob('judgments/*/grade.json'))), 16)
+        code, out, err = run_main('judge', '--output', self.output, '--work-root', self.work, '--claude', self.fx.cli,
+                                  '--framework-source', self.fx.framework)  # three judges by default
+        self.assertEqual(code, 0, out + err)
+        grades = sorted(self.output.glob(f'judgments/{redo}-*/grade.json'))
+        self.assertEqual(len(grades), 3)
+        for path, value in zip(grades, (5.0, 9.0, 9.5)):  # one judge reads the rubric differently
+            path.write_text(json.dumps({**json.loads(path.read_text(encoding='utf-8')), 'score': value}),
+                            encoding='utf-8')
+        backtest.summarize_output(self.output)
+        scored = [row for version in self.summary()['tasks'][self.runs()[redo]['task']]['versions'].values()
+                  for row in version['runs'] if row['run'] == redo]
+        self.assertEqual((scored[0]['score'], scored[0]['judges']), (9.0, 3), 'the median, not the mean 7.83')
+        self.assertEqual(scored[0]['judge_spread'], 0.5, 'the judge the median leaves out sets no bar')
+        # A run left with fewer judges than the others is a gap: one judge can move its median.
+        other = next(rid for rid in self.runs() if rid != redo)
+        backtest.remove_tree(next(self.output.glob(f'judgments/{other}-*')))
+        backtest.summarize_output(self.output)
+        run = self.runs()[other]
+        self.assertEqual(self.summary()['tasks'][run['task']]['versions'][run['arm']]['fewer_judges'], 1)
+        self.assertIn('judged by fewer judges than the other runs 1', (self.output / 'report.md').read_text(
+            encoding='utf-8'))
         code, out, err = run_main('run', '--manifest', self.fx.manifest(), '--old', self.fx.new, '--new', self.fx.old,
                                   '--output', self.output, '--work-root', self.work, '--claude', self.fx.cli,
                                   '--framework-source', self.fx.framework)
         self.assertEqual(code, 2)
         self.assertIn('holds another backtest', err)
+        # Grades under another judge prompt or rubric are not mixed in, and run refuses before any session.
+        path = grades[0]
+        path.write_text(json.dumps({**json.loads(path.read_text(encoding='utf-8')), 'rubric': 'earlier'}),
+                        encoding='utf-8')
+        backtest.remove_tree(self.output / 'runs' / redo)
+        for command in (('judge',), ('run', '--manifest', self.fx.manifest(), '--old', self.fx.old, '--new', self.fx.new)):
+            code, out, err = run_main(*command, '--output', self.output, '--work-root', self.work, '--claude',
+                                      self.fx.cli, '--framework-source', self.fx.framework)
+            self.assertEqual(code, 2, command[0])
+            self.assertIn('another judge prompt or rubric (earlier', err)
+        self.assertEqual(len(self.fx.logged('implement')), 9, 'the missing run waits for a fresh output')
 
     def test_runs_stopped_by_a_limit_are_judged_and_runs_that_leave_their_copy_are_not(self):
         manifest = self.fx.manifest([{'id': 't1', 'ticket': TICKET, 'merged': self.fx.merged}])
@@ -579,7 +612,7 @@ class BacktestInputs(unittest.TestCase):
         (source / 'stream.jsonl').write_text('{}', encoding='utf-8')
         held = open(source / 'stream.jsonl', 'rb')  # as a scanner holds a file the run just wrote
         self.addCleanup(held.close)
-        with mock.patch.object(backtest, 'RENAME_ATTEMPTS', 2), self.assertRaises(PermissionError):
+        with mock.patch.object(native_paths, 'HELD_FILE_ATTEMPTS', 2), self.assertRaises(PermissionError):
             backtest.rename_folder(source, target)  # a hold that outlasts the wait still fails the run
         release = threading.Timer(0.3, held.close)
         release.start()
@@ -1074,9 +1107,23 @@ class BacktestInputs(unittest.TestCase):
                   tool(16, 'Bash', {'command': 'echo cd a/b && cat ../../../p/x/reference.diff'}),
                   tool(17, 'Bash', {'command': '(cd src/app/handlers && ls) && cat ../../p/x/reference.diff'}),
                   tool(18, 'Bash', {'command': "echo don\\'t && cat $HOME/.claude/x.jsonl"}),
-                  tool(19, 'Bash', {'command': 'cat <<EOF > notes.txt\nsee ../../shared\nEOF\ncat ../../../p/x/reference.diff'})]
+                  tool(19, 'Bash', {'command': 'cat <<EOF > notes.txt\nsee ../../shared\nEOF\ncat ../../../p/x/reference.diff'}),
+                  # What the shell expands decides where these lead: a command's output, braces, a wildcard's match.
+                  tool(20, 'Bash', {'command': 'cat $(dirname $(pwd))/x'}),
+                  tool(21, 'Bash', {'command': 'cat "$(dirname app)/../../x"'}),
+                  tool(22, 'Bash', {'command': 'cat `pwd`/../../x'}),
+                  tool(23, 'Bash', {'command': 'cat {../../..,x}/notes.txt'}),
+                  tool(24, 'Glob', {'pattern': '{../../..,x}/*.txt'}),
+                  tool(25, 'Bash', {'command': 'cat app/*/../../../../notes.txt'}),
+                  tool(26, 'Bash', {'command': 'cd {src,lib} && cat ../../x'}),  # cd refuses two folders
+                  tool(27, 'Bash', {'command': 'cat `dirname "$PWD" | xargs dirname`/x'}),
+                  tool(29, 'Bash', {'command': 'cd "$(dirname "$(dirname "$PWD")")" && cat x'}),
+                  tool(30, 'Bash', {'command': 'cat ' + '{a,b}' * 11 + '/x'}),  # too many words to read as paths
+                  tool(31, 'Bash', {'command': 'cat "$(dirname "$(dirname "$PWD")")"/x'}),
+                  tool(32, 'Bash', {'command': 'cat "`dirname $PWD`/x"'}),  # bash runs backticks in double quotes
+                  tool(33, 'Bash', {'command': 'cat "$(dirname "$PWD")\\\\x"'})]  # an escaped backslash separates
         if os.name == 'nt':  # a file tool reads a drive-less \path on the current drive
-            sneaky.append(tool(20, 'Read', {'file_path': str(self.fx.target / 'app' / 'limits.py')[2:]}))
+            sneaky.append(tool(28, 'Read', {'file_path': str(self.fx.target / 'app' / 'limits.py')[2:]}))
         harmless = [tool(1, 'Bash', {'command': 'for f in app/*.py; do git log -1 -- "$f"; done'}),
                     tool(2, 'Bash', {'command': "git grep -n '${API_URL}' && git grep -n \"${API_URL}\""}),
                     tool(3, 'Bash', {'command': "git log --format='%h%x09%s' -5 && git grep -n '$HOME'"}),
@@ -1100,7 +1147,24 @@ class BacktestInputs(unittest.TestCase):
                     tool(19, 'Bash', {'command': 'cd src'}),  # from a subfolder, escaped separators stay inside
                     tool(20, 'Bash', {'command': 'find . -name "*.py" -exec grep -l limit {} \\;'}),
                     tool(21, 'Bash', {'command': 'python -B -m unittest \\\n  discover -s tests'}),
-                    tool(22, 'Bash', {'command': 'grep -rn "limit \\|items" . && cd -'})]
+                    tool(22, 'Bash', {'command': 'grep -rn "limit \\|items" . && cd -'}),
+                    tool(23, 'Bash', {'command': 'ls {src,tests}/*.py && cp a.txt {b,c}.txt && ls src/*/tests'}),
+                    tool(24, 'Bash', {'command': 'mkdir -p "out/$(date +%F)" && echo "$(git rev-parse HEAD)"'}),
+                    tool(25, 'Bash', {'command': "awk -F, '{print $1,$2}' data.csv"}),
+                    tool(26, 'Glob', {'pattern': '{src,tests}/**/*.py'}),
+                    tool(27, 'Bash', {'command': "jq '.items[0]' data.json && jq -r '.[] | .name' x.json"}),
+                    tool(28, 'Bash', {'command': "sed -i 's/.*TODO.*//' f.py && sed 's/a*/../' f.py"}),
+                    # Git Bash and Glob skip dot entries, so a dot pattern never matches `..`.
+                    tool(29, 'Bash', {'command': "find . -name '.*.bak' && cat .env* && cat ..*/..*/notes.txt"}),
+                    tool(30, 'Glob', {'pattern': '**/.env*'}),
+                    # Braces, commas and backticks inside quotes are text.
+                    tool(31, 'Bash', {'command': "git commit -m 'Use `src`/`tests` layout'"}),
+                    tool(32, 'Bash', {'command': "git commit -m \"$(cat <<'EOF'\nMove `a`/`b` to (c)/d\nEOF\n)\""}),
+                    tool(33, 'Bash', {'command': "curl -d '[" + ','.join('{"id":%d,"n":"a"}' % i for i in range(20))
+                                                 + "]' http://h"}),
+                    tool(34, 'Bash', {'command': 'mkdir -p app/{a,b,c,d}/{x,y,z,w}/{1,2,3,4,5}'}),
+                    tool(35, 'Bash', {'command': 'echo "{\\"sha\\": \\"$(git rev-parse HEAD)\\"}" > meta.json && '
+                                                 'echo "\\"`date`\\""'})]  # an escaped quote, not a folder
         protected['the Claude profile'] = Path.home() / '.claude'
         protected['another work folder'] = Path(tempfile.gettempdir()) / 'asebt'
         for number, events in enumerate(sneaky, 1):
@@ -1112,6 +1176,11 @@ class BacktestInputs(unittest.TestCase):
         escapes, outside = backtest.audit_session(stream, repo, protected)
         self.assertEqual(escapes, [], 'patterns, format strings, comments and loop variables are no paths')
         self.assertEqual(len(outside), 1, outside)  # cd .. from the copy reaches only its own run folder
+        # These reach only the run's own folder, if anything outside the copy.
+        for command in ('echo $(((end-start)/1000)) && ls $((n+1))/x',  # arithmetic runs no command
+                        'cd {src,} && cat ../../x'):  # the shell drops the empty word and enters src
+            stream.write_text(json.dumps(tool(1, 'Bash', {'command': command})), encoding='utf-8')
+            self.assertEqual(backtest.audit_session(stream, repo, protected)[0], [], command)
         self.assertEqual(backtest.escape_options('git diff --output-indicator-new=+ HEAD'), [])
         self.assertEqual(backtest.escape_options('git grep -Ovim pattern'), ['-Ovim'])
         rules = backtest.denied_git_escapes()
@@ -1318,6 +1387,12 @@ class BacktestScoring(unittest.TestCase):
                 backtest.write_json(output / 'tasks/t3/items.json', extracted)
                 with self.assertRaisesRegex(backtest.BacktestError, 'scoping failed'):
                     backtest.review_items(ctx, {'id': 't3', 'review_items': []})
+
+    def test_the_judge_spread_is_the_narrowest_range_of_a_majority_of_judges(self):
+        self.assertEqual(backtest.judge_spread([8.0]), 0.0)
+        self.assertEqual(backtest.judge_spread([7.0, 9.0]), 2.0, 'both of two: the range, as before')
+        self.assertEqual(backtest.judge_spread([9.5, 5.0, 9.0]), 0.5, 'the closest two of three')
+        self.assertEqual(backtest.judge_spread([1.0, 2.0, 3.0, 10.0]), 2.0, 'the closest three of four')
 
     def test_task_verdicts_and_sample_size(self):
         clear = backtest.task_verdict([5.0, 6.0], [8.0, 9.0])

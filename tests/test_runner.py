@@ -50,7 +50,10 @@ def patched_verify_receipt(**double):
                     module.verify_receipt = real
 
 
-FIXTURE = r'''
+# A probe the deadline must cut short: a runner that waited for it to end would take this long, far beyond what a
+# loaded machine adds to a cut launch.
+SLOW_PROBE_SECONDS = 30
+FIXTURE = f'SLOW_PROBE_SECONDS = {SLOW_PROBE_SECONDS}\n' + r'''
 import json, os, pathlib, subprocess, sys, time, uuid
 case, backend, *args = sys.argv[1:]
 with pathlib.Path('invocations.jsonl').open('a') as log:
@@ -65,12 +68,12 @@ flags = {
 if args == ['--version']:
  if case in {'cancel-version','slow-probes','shared-budget','fitting-budget'}:
   if case == 'cancel-version': pathlib.Path('probe.ready').touch()
-  time.sleep(0.35 if case in {'cancel-version','slow-probes'} else 0.1 if case == 'shared-budget' else 0.02)
+  time.sleep(SLOW_PROBE_SECONDS if case == 'slow-probes' else 0.35 if case == 'cancel-version' else 0.1 if case == 'shared-budget' else 0.02)
  print(backend + ' protocol-fixture-1'); sys.exit()
 if args == (['exec','--help'] if backend == 'codex' else ['--help']):
  if case in {'cancel-help','slow-probes','shared-budget','fitting-budget'}:
   if case == 'cancel-help': pathlib.Path('probe.ready').touch()
-  time.sleep(0.35 if case in {'cancel-help','slow-probes'} else 0.1 if case == 'shared-budget' else 0.02)
+  time.sleep(SLOW_PROBE_SECONDS if case == 'slow-probes' else 0.35 if case == 'cancel-help' else 0.1 if case == 'shared-budget' else 0.02)
  print(flags[backend]); sys.exit()
 if case == 'close-stdin':
  sys.stdin.close(); os.close(0); time.sleep(0.5); input_text = 'REQUEST (unread)'
@@ -454,7 +457,8 @@ class RunnerCaptureRegressionTests(TransportFixture):
                 # The deadline may kill startup before the fixture writes its first log.
                 calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
                 self.assertIn(calls, ([], [['--version']]))
-                self.assertLess(time.monotonic() - began, 1.2)
+                # The deadline cut the probe: waiting for it would take SLOW_PROBE_SECONDS.
+                self.assertLess(time.monotonic() - began, SLOW_PROBE_SECONDS / 2)
 
     def test_cancel_during_version_or_help_never_launches_next_process(self):
         for backend, adapter in self.adapters():

@@ -122,6 +122,10 @@ outside the repository or in an ignored folder (it is not part of the diff):
   that changes for them. Where it changes for callers outside the ticket's flow and the ticket does
   not ask for that contract to change, the owner decides (§1): hold the dependent code and record
   the reply as `owner_approval`.
+- Code in another language held in a string: two or more added lines of SQL, CSS declarations or
+  HTML elements in a file of another language (`embedded_code`). The record names where the project
+  keeps code in that language (procedures, migrations, query files, style sheets, view templates)
+  and whether the change follows it; a fallback forced by missing access is the owner's decision.
 - One new value set in each consumer of a shared component or helper (`duplicated_values`) is
   blocked: keep it once in the shared component, helper, mapping or list, or get `owner_approval`.
 - The same exclusion, membership list or `||` chain over members of a type the project defines as
@@ -160,10 +164,15 @@ outside the repository or in an ignored folder (it is not part of the diff):
 1. **Deterministic gate** (`ase` script, part of the whole-task gate): every hunk has a valid
    entry; hunks in unchanged categories carry an approval. Heuristics: authorization attributes
    and role checks, visibility conditions, moved statements, signature and parameter changes,
-   new exception types, shared-file globs; a new file, registration or global handler without an
-   implements chain is named as such; a new value, member condition, defensive clause or
-   task-named shared helper member without a search record, and one new value or member condition
-   repeated in several consumers, are blocked. So is a failure line (`failure_lines`) that appears
+   new exception types, shared-file globs; a new file, registration, global handler or change to a
+   project's shape (SDK, target framework, framework reference, internals exposed to a non-test
+   assembly) without an implements chain is named as such; a new value, member condition, defensive
+   clause, task-named shared helper member or block of another language in a string without a
+   search record, and one new value or member condition repeated in several consumers, are blocked.
+   So is a code comment a hunk adds, commented-out code included (`comments`, by the comment syntax
+   of the file's language; generated code, tool directives such as build constraints and lint or
+   type pragmas, a test's Arrange/Act/Assert markers and a comment that only moved are left out),
+   unless the entry carries `owner_approval`. So is a failure line (`failure_lines`) that appears
    in or disappears from an existing code file without a search record of the callers checked: the
    gate only asks; whether callers outside the ticket's flow see a different result is judged from
    that record by the implementer and the reviewer. Tuned per project
@@ -171,7 +180,10 @@ outside the repository or in an ignored folder (it is not part of the diff):
    expressions unless noted): `access`, `access_predicates`, `conditions`, `visibility`,
    `signatures`, `definitions`, `error_types`, `messages`, `statuses`, `registrations`,
    `global_handlers`, `new_values`, `member_conditions` (group 1 holds the members),
-   `enum_definitions` (group 1 holds the enum type's name), `defensive`, `failure_contract`;
+   `enum_definitions` (group 1 holds the enum type's name), `defensive`, `failure_contract`,
+   `slash_comments`, `hash_comments`, `markup_comments`, `sql_comments`, `test_markers`,
+   `comment_directives`, `embedded_code`, `project_shapes` (an empty list turns a check off; for
+   `test_markers` and `comment_directives` it removes the exemption);
    `shared_files`, `helper_files` and `ablation_links` (globs and folders);
    `similar_line_ratio` (0.5-1; 1 means only exact moves count as reordering); and the complexity
    counters `new_types`, `new_flags`, `new_conditions`, `new_endpoints`, `new_extension_points`.

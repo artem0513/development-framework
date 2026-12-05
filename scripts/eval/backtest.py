@@ -4,7 +4,7 @@ It answers "did this framework change make the implementer better or worse on re
 
 usage:
   python -B scripts/eval/backtest.py check  --manifest M.json
-  python -B scripts/eval/backtest.py run    --manifest M.json --old OLD --new NEW [--runs 2] [--judges 2]
+  python -B scripts/eval/backtest.py run    --manifest M.json --old OLD --new NEW [--runs 2] [--judges 3]
                                             [--output DIR] [--work-root DIR] [--workers 4] [--budget-usd X]
   python -B scripts/eval/backtest.py judge  --output DIR [--judges N]   # judge candidates that lack grades
   python -B scripts/eval/backtest.py report --output DIR
@@ -38,7 +38,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import uuid
 
 HERE = Path(__file__).resolve().parent
@@ -49,6 +48,7 @@ sys.path.insert(0, str(FRAMEWORK))
 from harness import CLAUDE, summarize  # noqa: E402  the decision evals' CLI location and stream reader
 from publish_public import remove_tree  # noqa: E402  removes Git's read-only object files on Windows
 from ase.runner import capture_process  # noqa: E402  ends the whole process tree on a timeout
+from ase.native_paths import while_held  # noqa: E402  waits out a scanner's brief hold on a file
 
 OUTPUT_ROOT = FRAMEWORK / 'outputs' / 'backtest'
 GIT = ('git', '-c', 'core.autocrlf=false', '-c', 'core.logAllRefUpdates=false', '-c', 'core.longpaths=true')
@@ -236,6 +236,10 @@ GRADE_SCHEMA = {'type': 'object', 'additionalProperties': False,
                                    'properties': {'id': {'type': 'string'}, 'evidence': {'type': 'string'},
                                                   'status': {'enum': sorted(ITEM_CREDIT)}}}},
                                'scope': _criterion(), 'regressions': _criterion(), 'summary': {'type': 'string'}}}
+# Stored with every grade: grades under another prompt, rubric, schema or item credit are not comparable, so one
+# output holds one.
+RUBRIC_ID = hashlib.sha256(json.dumps([JUDGE_PROMPT, RUBRIC, GRADE_SCHEMA, ITEM_CREDIT], sort_keys=True)
+                           .encode('utf-8')).hexdigest()[:12]
 ITEMS_SCHEMA = {'type': 'object', 'additionalProperties': False, 'required': ['pattern_class', 'items'],
                 'properties': {'pattern_class': {'type': 'string'},
                                'items': {'type': 'array', 'minItems': 1, 'maxItems': 6, 'items': {
@@ -594,7 +598,7 @@ LOOP = re.compile(r'\bfor\s+([A-Za-z_]\w*)\s+in\s+([^;\n]*)')
 WILDCARD = re.compile(r'[*?\[]')
 # Stand-ins for characters the shell takes literally (quoted, or after a backslash); restored before a path check.
 LITERALS = {'$': '\x00', '%': '\x01', '(': '\x02', ')': '\x03', ';': '\x04', '|': '\x05', '&': '\x06',
-            '\n': '\x07'}
+            '\n': '\x07', '{': '\x10', '}': '\x11', ',': '\x12', '`': '\x13'}
 RESTORED = {ord(stand_in): char for char, stand_in in LITERALS.items()}
 HEREDOC = re.compile(r'''<<(-?)\s*(['"]?)([A-Za-z_]\w*)\2''')
 FOLDER_COMMANDS = ('cd', 'pushd')
@@ -605,7 +609,20 @@ SEARCH_COMMANDS = ('grep', 'egrep', 'fgrep', 'rg')
 SEARCH_VALUE_OPTIONS = ('-A', '-B', '-C', '-m', '--max-count', '-f', '--file')
 # Options whose value is text to match or print, not a path.
 TEXT_OPTIONS = ('--grep', '--author', '--committer', '--format', '--pretty', '--message', '--regexp')
-OPAQUE = 'a path this audit cannot resolve (a variable it cannot see)'
+OPAQUE = 'a path this audit cannot resolve (an expansion it cannot see)'
+# Unnested braces; those with a comma are a group the shell (and Glob) expands into alternatives. The mask stands in
+# for braces and commas inside quotes, where the shell keeps them.
+BRACES = re.compile(r'\{([^{}]*)\}')
+# Past this many words a brace expression is no list of paths to read (scaffolding stays well below it); the audit
+# reports it rather than expand it.
+MAX_ALTERNATIVES = 1024
+CLIMB = re.compile(r'(^|[\\/])\.\.([\\/]|$)')
+# A step a wildcard matches: one name, never `.` or `..` (Git Bash skips dot entries; so does Glob); `**` any depth.
+WILDCARD_STEP = re.compile(r'[^\\/]*[*?\[][^\\/]*')
+MATCHED_STEP = '\x0e'  # stands for a name a wildcard step matched while the steps after it resolve
+# What follows an expansion that a path continues: a slash, past a closing quote; a backslash unless it escapes a
+# quote, a backtick or $ (\" after $(...) inside double quotes is a quote, not a folder; \\ is a backslash).
+STARTS_PATH = re.compile(r'''["']*(?:/|\\(?!["'$`]))''')
 PROFILE = 'the Claude profile'
 # The CLI keeps a tool output too large for the conversation in a file of the session's own folder in the profile
 # (projects/<project>/<session>/tool-results/<name>) and opens the tool result with this notice.
@@ -623,7 +640,8 @@ def _git_bash_root():
 
 def _resolve(token, cwd, any_relative=False, shell=False):
     """(absolute path, None) for a path token that may lead outside cwd, (None, OPAQUE) for one this audit cannot
-    resolve, (None, None) for anything else. A wildcard reaches only below the folder written before it."""
+    resolve, (None, None) for anything else. A wildcard reaches only below the folder written before it, unless a
+    step from it on climbs."""
     token = token.translate(RESTORED)
     if shell and os.name == 'nt' and token.startswith('\\') and not token.startswith('\\\\'):
         return None, None  # in Git Bash a leading backslash escapes; file tools read it as the drive root
@@ -643,20 +661,64 @@ def _resolve(token, cwd, any_relative=False, shell=False):
         token = str(Path.home()) + token[1:]
     wildcard = WILDCARD.search(token)
     if wildcard:
-        token = re.sub(r'[^\\/]*$', '', token[:wildcard.start()]) or '.'
+        folder = re.sub(r'[^\\/]*$', '', token[:wildcard.start()])
+        rest = token[len(folder):]
+        if CLIMB.search(rest):
+            # A `..` after a wildcard climbs from what it matched: the steps resolve first, `**` matching no folder
+            # (the highest it can reach), and the folder before the first matched step still left is the one read.
+            rest = WILDCARD_STEP.sub(lambda step: '.' if step.group(0) == '**' else MATCHED_STEP, rest)
+            token = os.path.normpath(folder + rest)
+            token = token[:token.index(MATCHED_STEP)] if MATCHED_STEP in token else token
+        else:
+            token = folder
+        token = token or '.'
     absolute = (bool(re.match(r'^[A-Za-z]:[\\/]', token)) or token.startswith(('\\\\', '//'))
                 or (os.name != 'nt' and token.startswith('/')))
-    escaping = bool(re.search(r'(^|[\\/])\.\.([\\/]|$)', token))
+    escaping = bool(CLIMB.search(token))
     if not (absolute or escaping or any_relative):
         return None, None
     return Path(os.path.normpath(token if absolute else Path(cwd) / token)), None
 
 
+def _alternatives(token):
+    """The words a brace group expands a word into ({a,b}/x: a/x and b/x), each group in turn, without the empty ones
+    the shell drops; None past MAX_ALTERNATIVES."""
+    words, done = [token], []
+    while words:
+        word = words.pop(0)
+        group = next((group for group in BRACES.finditer(word) if ',' in group.group(1)), None)
+        if not group:
+            done.append(word)
+            continue
+        words += [word[:group.start()] + part + word[group.end():] for part in group.group(1).split(',')]
+        if len(words) + len(done) > MAX_ALTERNATIVES:
+            return None
+    return [word for word in done if word]
+
+
+def _substitution_leads(text):
+    """Whether a command's output starts or continues a path: a $(...) or `...` before a slash, a closing quote
+    between them or not. The mask stands in for the parentheses of one inside double quotes and for backticks the
+    shell keeps as text. Arithmetic $((...)) runs no command; a separator inside a substitution does not end it."""
+    opened = []  # for each open parenthesis, whether it opened a command substitution
+    for index, char in enumerate(text):
+        if char in ('(', LITERALS['(']):
+            opened.append(text[index - 1:index] == '$' and text[index + 1:index + 2] != char)
+        elif char in (')', LITERALS[')']) and opened:
+            if opened.pop() and STARTS_PATH.match(text, index + 1):
+                return True
+    return bool(re.search(r'`[^`]*`' + STARTS_PATH.pattern, text))
+
+
 def _expand(token, env, assigned, loops):
-    """(token with the variables this audit can see replaced, states): 'unknown' (a variable it cannot see) and
-    'leads' (such a variable starts a path). A loop variable takes its loop's first item (or '.'): the items are
+    """(token with the variables this audit can see replaced, states): 'unknown' (a variable or a command's output it
+    cannot see) and 'leads' (such a variable starts a path). A loop variable takes its loop's first item (or '.'): the items are
     checked as words of their own, so what the word adds to them (such as ../..) is what is left to check."""
     states = set()
+    # A command's output it cannot see: an unquoted $( leaves a bare `$` word, a quoted one keeps $ before the mask's
+    # stand-in for its parenthesis, an unquoted backtick stays.
+    if token == '$' or '$' + LITERALS['('] in token or '`' in token:
+        states.add('unknown')
 
     def substitute(match):
         name = next(group for group in match.groups() if group)
@@ -680,9 +742,11 @@ def _expand(token, env, assigned, loops):
 
 def _mask(command):
     """The command line with what the shell takes literally masked by stand-ins ($ and % inside single quotes or
-    after a backslash; parentheses and command separators inside quotes), comments and the bodies of unquoted
-    here-documents dropped, so patterns, messages and format strings are not read as paths or commands."""
-    out, quote, index, word_start, heredoc = [], None, 0, True, None
+    after a backslash; parentheses, command separators, braces and commas inside quotes, except the braces of
+    ${name}; backticks inside single quotes and inside a $(...) within double quotes, where a here-document's text
+    holds them), comments and the bodies of unquoted here-documents dropped, so patterns, messages, format strings
+    and data are not read as paths, commands or brace groups."""
+    out, quote, index, word_start, heredoc, parameter, substitution = [], None, 0, True, None, 0, 0
     while index < len(command):
         char = command[index]
         if quote == "'":
@@ -701,7 +765,17 @@ def _mask(command):
             continue
         elif quote == '"':
             quote = None if char == '"' else quote
-            out.append(LITERALS.get(char, char) if quote and char != '$' else char)
+            if not quote or char == '$':
+                parameter, substitution = (parameter, substitution) if quote else (0, 0)
+                out.append(char)
+            elif (char == '{' and out[-1:] == ['$']) or (char == '}' and parameter):
+                parameter += 1 if char == '{' else -1  # ${name} expands inside double quotes
+                out.append(char)
+            elif char == '`' and not substitution:
+                out.append(char)  # runs inside double quotes; inside a $(...) there it is a here-document's text
+            else:
+                substitution += 1 if char == '(' and out[-1:] == ['$'] else -1 if char == ')' and substitution else 0
+                out.append(LITERALS.get(char, char))
         elif char == '#' and word_start:
             newline = command.find('\n', index)
             index = len(command) if newline < 0 else newline
@@ -822,7 +896,8 @@ def command_paths(command, repo, env, cwd=None, previous=None):
     Starts in cwd (the CLI keeps the folder between calls; `previous` is the one before it, for `cd -`),
     follows cd/pushd in command position, undoes a subshell's cd at its closing parenthesis, resolves variables
     from the line's assignments and the session environment, and treats a variable it cannot see as
-    unresolvable where it starts a path or names a folder to enter."""
+    unresolvable where it starts a path or names a folder to enter, as it does a command's output a path continues.
+    A word with braces counts as each word they expand it into."""
     repo = Path(repo)
     cwd = Path(cwd or repo)
     found, assigned, subshells = [], {'PWD': str(cwd)}, []
@@ -830,6 +905,8 @@ def command_paths(command, repo, env, cwd=None, previous=None):
         assigned['OLDPWD'] = str(previous)
     text = _mask(command)
     loops = _loops(text)
+    if _substitution_leads(text):
+        found.append((None, OPAQUE))  # like a variable it cannot see that starts a path
     for segment in SEGMENT.split(text):
         subshells += [(cwd, assigned.get('OLDPWD'))] * segment.count('(')
         tokens = _shell_words(segment)
@@ -866,9 +943,15 @@ def command_paths(command, repo, env, cwd=None, previous=None):
             if 'leads' in states or (target and 'unknown' in states):
                 found.append((None, OPAQUE))
                 continue
-            path, opaque = _resolve(expanded, cwd, any_relative=target or cwd != repo, shell=True)
-            found.append((path, opaque))
-            if target and path is not None:
+            words = _alternatives(expanded)
+            if words is None:
+                found.append((None, OPAQUE))
+                continue
+            rows = [_resolve(word, cwd, any_relative=target or cwd != repo, shell=True) for word in words]
+            found += rows
+            # cd refuses the several folders braces make of one word and stays where it is.
+            if target and len(rows) == 1 and rows[0][0] is not None:
+                path = rows[0][0]
                 assigned['OLDPWD'], assigned['PWD'], cwd = str(cwd), str(path), path
         for _ in range(segment.count(')')):
             if subshells:  # a subshell's cd ends with it
@@ -1029,9 +1112,11 @@ def audit_session(stream, repo, protected, allowed=(), env=None, cli_spill=True)
                         if not inside(repo, root) and mentions(text, root)]
             for field in fields:
                 check(_resolve(data[field], cwd, any_relative=True), call, folders if field in reached else ())
-            if glob:
-                check(_resolve(data['pattern'], cwd, any_relative=cwd != repo), call,
-                      folders if 'pattern' in reached else ())
+            if glob:  # Glob expands braces as the shell does
+                patterns = _alternatives(data['pattern'])
+                for row in [(None, OPAQUE)] if patterns is None else (
+                        _resolve(pattern, cwd, any_relative=cwd != repo) for pattern in patterns):
+                    check(row, call, folders if 'pattern' in reached else ())
             command = data.get('command')
             if isinstance(command, str):
                 if escape_options(command):
@@ -1204,22 +1289,10 @@ def claude_command(path):
     return [sys.executable, path] if path.endswith('.py') else [path]
 
 
-# On Windows a folder cannot be renamed while another process (a scanner or indexer that opens a file the run just
-# wrote) holds a file in it; the hold is brief, so the rename waits as long as the runtime does before it replaces
-# its credential store (ase/credentials.py).
-RENAME_ATTEMPTS = 40
-RENAME_DELAY = 0.05
-
-
 def rename_folder(source, target):
-    """Rename a folder, retrying briefly on Windows while another process holds a file in it."""
-    for attempt in range(RENAME_ATTEMPTS):
-        try:
-            return Path(source).rename(target)
-        except PermissionError:
-            if os.name != 'nt' or attempt == RENAME_ATTEMPTS - 1:
-                raise
-            time.sleep(RENAME_DELAY)
+    """Rename a folder; on Windows a scanner or indexer that opens a file the run just wrote holds the folder for a
+    moment, so the rename waits for such a hold."""
+    return while_held(lambda: Path(source).rename(target))
 
 
 def discard(path):
@@ -1833,7 +1906,7 @@ def judge_one(ctx, run, number, task, items):
         total, missed = score(grade) if not problems else (None, None)
         record = {'candidate': run['id'], 'judge': number, 'valid': not problems, 'problems': problems,
                   'score': total, 'missed': missed, 'grade': grade, 'cost_usd': facts['cost_usd'],
-                  'model': facts['model'], 'seconds': seconds}
+                  'model': facts['model'], 'seconds': seconds, 'rubric': RUBRIC_ID}
         # Only a valid grade is final; an invalid one is kept beside it and the next judge command retries.
         name = 'grade.json' if not problems else f'invalid-{len(list(folder.glob("invalid-*.json"))) + 1}.json'
         write_json(folder / name, record)
@@ -1845,10 +1918,20 @@ def judge_one(ctx, run, number, task, items):
         return {'candidate': run['id'], 'judge': number, 'valid': False, 'problems': [f'harness error: {error}']}
 
 
+def check_rubric(output):
+    """Refuse an output that holds grades under another judge prompt, rubric, schema or item credit."""
+    other = sorted({str(read_json(path).get('rubric')) for path in Path(output).glob('judgments/*/grade.json')}
+                   - {RUBRIC_ID})
+    if other:
+        raise BacktestError(f'{output} holds grades under another judge prompt or rubric ({", ".join(other)}; '
+                            f'now {RUBRIC_ID}); judge a copy of its config, plan, tasks and runs without judgments')
+
+
 def judge_all(ctx, judges):
     config = read_json(ctx.output / 'config.json')
     ctx.repository = Path(config['repository'])
     tasks = {task_id: read_json(ctx.output / 'tasks' / task_id / 'task.json') for task_id in config['tasks']}
+    check_rubric(ctx.output)
     reaudit_runs(ctx)
     runs = [read_json(path) for path in finished_runs(ctx.output)]
     items, failures = {}, []
@@ -1908,6 +1991,13 @@ def sign_flip_p(deltas):
     return (hits + 1) / (SAMPLES + 1)
 
 
+def judge_spread(scores):
+    """How far a run's judges disagree around its median: the narrowest range that holds more than half of them (both
+    of two, the closest two of three), so a judge the median leaves out does not raise the bar a verdict must clear."""
+    ordered, majority = sorted(scores), len(scores) // 2 + 1
+    return min(ordered[start + majority - 1] - ordered[start] for start in range(len(ordered) - majority + 1))
+
+
 def task_verdict(old, new, judge_spread=0.0):
     """better / worse / no measurable difference, and whether this many runs can tell at all."""
     if not old or not new:
@@ -1958,6 +2048,8 @@ def summarize_output(output):
         grades[row['candidate']].append(row)
     for path in output.glob('judgments/*/invalid-*.json'):
         invalid[read_json(path)['candidate']] += 1
+    # A run with fewer valid judges than the others has a median that one judge can move.
+    judges = max((len(rows) for rows in grades.values()), default=0)
     tasks, deltas = {}, []
     for task_id in config['tasks']:
         meta = read_json(output / 'tasks' / task_id / 'task.json')
@@ -1970,10 +2062,11 @@ def summarize_output(output):
                 valid = grades.get(run['id'], [])
                 if judged(run) and valid:
                     scores = [grade['score'] for grade in valid]
-                    scored.append({'run': run['id'], 'status': run['status'], 'score': statistics.fmean(scores),
-                                   'judge_spread': max(scores) - min(scores), 'judges': len(valid),
-                                   'missed_items': statistics.fmean(grade['missed'] for grade in valid),
-                                   'pattern': statistics.fmean(grade['grade']['pattern']['score'] for grade in valid),
+                    # The median: with three judges, one who reads the rubric differently does not move the run.
+                    scored.append({'run': run['id'], 'status': run['status'], 'score': statistics.median(scores),
+                                   'judge_spread': judge_spread(scores), 'judges': len(valid),
+                                   'missed_items': statistics.median(grade['missed'] for grade in valid),
+                                   'pattern': statistics.median(grade['grade']['pattern']['score'] for grade in valid),
                                    'diff_lines': run['diff']['lines']})
             scores = [row['score'] for row in scored]
             statuses = Counter(run['status'] for run in rows)
@@ -1986,6 +2079,8 @@ def summarize_output(output):
                 'reaudited': [{'run': run['id'], 'dropped': run['reaudit']['dropped'],
                                'remaining': len(run.get('escapes') or [])} for run in rows if run.get('reaudit')],
                 'invalid_judgments': sum(invalid[run['id']] for run in rows),
+                'fewer_judges': sum(row['judges'] < judges for row in scored)
+                + (sum(judged(run) and not grades.get(run['id']) for run in rows) if judges else 0),
                 'mean': _mean(scores), 'min': min(scores) if scores else None, 'max': max(scores) if scores else None,
                 'stdev': round(statistics.stdev(scores), 2) if len(scores) > 1 else None,
                 'missed_items': _mean(row['missed_items'] for row in scored),
@@ -2030,7 +2125,8 @@ def summarize_output(output):
     spend = ledger(output)
     summary = {'config': config, 'tasks': tasks, 'overall': overall_verdict(deltas), 'max_score': MAX_SCORE,
                'cost_usd': round(sum(row['cost_usd'] for row in spend), 2),
-               'sessions': dict(Counter(row['kind'] for row in spend))}
+               'sessions': dict(Counter(row['kind'] for row in spend)),
+               'judge_models': sorted({str(row.get('model')) for rows in grades.values() for row in rows})}
     write_json(output / 'summary.json', summary)
     (output / 'report.md').write_text(report_text(summary), encoding='utf-8')
     return summary
@@ -2114,7 +2210,8 @@ def report_text(summary):
     gaps = [(task_id, arm, version) for task_id, task in summary['tasks'].items()
             for arm, version in task['versions'].items()
             if any(version.get(name) for name in ('failed', 'timeout', 'not_run', 'escaped', 'invalid_judgments',
-                                                  'framework_paths_touched', 'outside_paths', 'gate_failed'))]
+                                                  'fewer_judges', 'framework_paths_touched', 'outside_paths',
+                                                  'gate_failed'))]
     lines += ['', '## Evidence kinds', '',
               f'- Executed: {sessions.get("implement", 0)} implementer, {sessions.get("judge", 0)} judge, '
               f'{sessions.get("items", 0)} review-item, {sessions.get("scope", 0)} item-scope and '
@@ -2144,9 +2241,12 @@ def report_text(summary):
         lines += ['', '## Gaps', '']
         lines += [f'- {task_id} {arm}: failed {version["failed"]}, timeout {version["timeout"]}, not run '
                   f'{version["not_run"]}, reached a protected folder {version["escaped"]}, touched other outside '
-                  f'paths {version["outside_paths"]}, invalid judgments {version["invalid_judgments"]}, edited '
+                  f'paths {version["outside_paths"]}, invalid judgments {version["invalid_judgments"]}, judged by '
+                  f'fewer judges than the other runs {version.get("fewer_judges", 0)}, edited '
                   f'framework files {version["framework_paths_touched"]}, gate failed {version.get("gate_failed", 0)}'
                   for task_id, arm, version in gaps]
+    if len(summary.get('judge_models', [])) > 1:  # one median would mix them
+        lines += ['', 'Judged by several models: ' + ', '.join(summary['judge_models'])]
     return '\n'.join(lines) + '\n'
 
 
@@ -2221,6 +2321,8 @@ def cmd_run(args):
     quoting = [row['id'] for row in inspect_tasks(manifest) if row['overlap']]
     if quoting and not args.allow_ticket_overlap:
         raise BacktestError('tickets quote merged lines (run check): ' + ', '.join(quoting))
+    if args.judges:
+        check_rubric(output)  # before any session: a resumed output would be refused only after its runs
     work_root = work_root_for(args, manifest['repository'], output)
     try:
         ctx = _context(args, output, work_root)
@@ -2297,12 +2399,12 @@ def main(argv=None):
     run.add_argument('--old', required=True, help='Framework commit before the change')
     run.add_argument('--new', required=True, help='Framework commit with the change')
     run.add_argument('--runs', type=int, default=2, help='Implementer runs per task and version')
-    run.add_argument('--judges', type=int, default=2, help='Blind judge sessions per candidate diff (0: none)')
+    run.add_argument('--judges', type=int, default=3, help='Blind judge sessions per candidate diff (0: none)')
     run.add_argument('--output', type=Path, help='Output folder (default: a new one under outputs/backtest/)')
     run.add_argument('--allow-ticket-overlap', action='store_true', help='Run although a ticket quotes merged lines')
     judge = commands.add_parser('judge', parents=[sessions], help='Judge candidates that have no grade yet')
     judge.add_argument('--output', type=Path, required=True)
-    judge.add_argument('--judges', type=int, default=2)
+    judge.add_argument('--judges', type=int, default=3)
     report = commands.add_parser('report', help='Aggregate an output folder into summary.json and report.md')
     report.add_argument('--output', type=Path, required=True)
     args = parser.parse_args(argv)

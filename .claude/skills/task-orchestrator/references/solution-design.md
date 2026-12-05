@@ -54,7 +54,9 @@ for its named ancestor stage and apply its relevant decisions within the child t
   named in the plan for the owner's approval. Where the pattern is an
   inline condition at the producer, follow that. Discovery is a few read-only searches; it never
   creates an abstraction by itself. Record it as the intent's `pattern` ([change
-  justification](change-justification.md)).
+  justification](change-justification.md)). A limit the ticket did not state (a depth, count,
+  size, truncation or time bound that changes what users get) is the owner's decision; never add
+  one silently.
 - **Reuse first.** Before adding any mechanism, search for the project's existing one
   (email/notification command, job, transaction pattern, validation, caching, auth check) and use
   it. Record what you searched and found. Adding a case at the project's existing extension point
@@ -79,7 +81,9 @@ for its named ancestor stage and apply its relevant decisions within the child t
     authorization where the project keeps it: where it is a controller-level role, a caller from
     another area gets a thin endpoint in the controller of the area that owns the required role, dispatching the existing
     query; never add a role to, or otherwise widen the authorization of, another area's endpoint. A
-    new query or a copied handler needs a stated reason in the plan.
+    new query or a copied handler needs a stated reason in the plan. Reuse a query that answers the same
+    question, not one that returns more for the new code to filter, unless siblings that ask the same
+    question do that.
   - *Templates.* One wrapper with branches inside it, not the same wrapper copied into each branch.
 - **Before and while coding.**
   - *Ask before working around.* If the simplest correct change touches code a rule or instruction
@@ -92,8 +96,9 @@ for its named ancestor stage and apply its relevant decisions within the child t
     never introduce a constant to bound an impossible value. Keep exception and model types plain
     unless the project's own precedent puts logic there.
   - *No new code comments.* Never add a comment of any kind to code: no `//` or `/* */` lines, no
-    XML doc (`///`), JSDoc or docstrings, no template comments. Edit an existing comment only when the
-    code it describes changes, or remove it when it becomes wrong. This overrides any earlier
+    XML doc (`///`), JSDoc or docstrings, no template comments, no commented-out code. Arrange/Act/Assert
+    markers in tests, where the project's tests use them, are its test layout. Edit an existing comment
+    only when the code it describes changes, or remove it when it becomes wrong. This overrides any earlier
     guidance that asks for explanatory comments or doc comments on new members.
   - *Existing tooling first.* When the project configures analyzers, linters or formatters, run them
     on the changed files and declare that run as an evidence check so its output reaches the
@@ -117,6 +122,15 @@ for its named ancestor stage and apply its relevant decisions within the child t
   layer and same role (for example exceptions the web layer maps to HTTP responses). The new
   type's first consumer does not decide its home; an example of the behavior is not an example
   of where that kind lives. A different placement needs a one-line reason in the technical plan.
+- **Code in another language.** SQL, markup or styles the change adds go where the project keeps
+  code in that language (procedures, migrations, query files, style sheets, view templates), found
+  from siblings, not into a string of the host code unless its siblings write it so. Where that
+  form needs access you lack (a database you cannot deploy to), the fallback is the owner's
+  decision with the constraint recorded; a recorded fallback is not the project's pattern.
+- **Current dependencies.** A system, service or library the change connects to for the first time
+  is the one the codebase uses now: follow the newest sibling services and the owner's records of
+  what is current; that an older application used it is no evidence. Record that evidence; an
+  unknown or retired dependency is the owner's decision.
 - **Review evidence.** In the technical plan name the existing path, the chosen class or method,
   the relevant precedent and why the change belongs there. If the search finds no suitable
   precedent, record where you looked. Include the few unchanged source files decisive to the review
@@ -249,7 +263,9 @@ State the chosen form, why not simpler and why not more complex.
 - **In the implementation plan for the owner** (task-orchestrator, Plan and approval): HIGH -
   every item in the list below, including a new table or column and replacing a technology;
   MEDIUM - a new direct third-party dependency or direct dependency on a shared library in the
-  affected service, a material architecture change (for example the first Unit of Work), or a
+  affected service, a change to an existing project's shape (its SDK or target framework, a framework
+  reference, a reference across layers, internals exposed to a non-test assembly), a material
+  architecture change (for example the first Unit of Work), or a
   material change to shared behavior or a cross-service contract. An externally consumed message
   type on an existing queue is a contract decision. LOW is risky or
   complex refactoring required by the task. A pattern used only in a sibling service can be a
@@ -289,6 +305,8 @@ State the chosen form, why not simpler and why not more complex.
     each service), and why each is or is not enough;
   - the recommendation and its impact on other services, operations and cost;
   - one decision to make.
+
+  Change a recommendation you gave only on a new fact, and name that fact.
 - **Do not ask** about what code, docs or history answer, internal design choices, which team
   reviews code, or release timing for a change you can prepare now. When the ticket implies a date
   ("from next month"), state the date you read and proceed; put it in the release note instead of

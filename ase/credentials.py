@@ -14,6 +14,8 @@ import tempfile
 import time
 from urllib.parse import quote, quote_plus, urlsplit
 
+from .native_paths import while_held
+
 _MAX = 1024 * 1024
 _REF = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$')
 _ENV = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,127}$')
@@ -119,20 +121,10 @@ def _read(path):
         raise CredentialError('storage_error') from None
 
 
-_REPLACE_ATTEMPTS = 40
-_REPLACE_DELAY = 0.05
-
-
 def _replace(source, target):
     """Atomic replace; on Windows retry briefly while another process (scanner, indexer) holds the target open."""
-    for attempt in range(_REPLACE_ATTEMPTS):
-        try:
-            return os.replace(source, target)
-        except PermissionError:
-            if os.name != 'nt' or attempt == _REPLACE_ATTEMPTS - 1:
-                raise
-            time.sleep(_REPLACE_DELAY)
-            _safe_path(target)  # The target must still be the same safe path after the wait.
+    # The target must still be the same safe path after each wait.
+    return while_held(lambda: os.replace(source, target), after_wait=lambda: _safe_path(target))
 
 
 class _Blob(ctypes.Structure):

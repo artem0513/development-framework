@@ -43,7 +43,9 @@ HELD = ('held: a finding the ticket did not name stays out of this diff; revert 
 HELD_FIELDS = ('finding', 'evidence', 'question', 'recommendation')
 # Held findings are owner questions for one task; more than this is a task to split, not a list to read.
 MAX_HELD = 20
-STRUCTURAL_NAMES = dict(zip(STRUCTURAL, ('a new file', 'a new registration', 'a new global handler')))
+STRUCTURAL_NAMES = dict(zip(STRUCTURAL, ('a new file', 'a new registration', 'a new global handler',
+                                          "a change to the project's shape (its SDK, target framework, framework "
+                                          'references or internals exposed to another assembly)')))
 # Where a hunk that introduces a value or a condition over a known set looked for its existing source: the places
 # checked, what was found, and why that source is reused or why there is none.
 SEARCH_FIELDS = ('checked', 'found', 'decision')
@@ -204,6 +206,11 @@ def _search_problems(store, intent, hunk, entry):
                                                        for name, words in sorted(named.items())))
         guidance.append('name a member of a shared or base-type helper for the scope where it is declared (what it '
                         'does to its type), not for the caller or the task, or place it where the feature lives')
+    if hunk.get('embedded_code'):
+        added.append('code in another language held in a string (' + hunk['embedded_code'][0] + ' ...)')
+        guidance.append('before writing SQL, markup or styles into a string, find where the project keeps code in that '
+                        'language (procedures, migrations, query files, style sheets, view templates) and follow its '
+                        "siblings; where that form needs access you lack, the fallback is the owner's decision")
     if hunk.get('failure_lines'):
         added.append('a change to what callers see on failure (' + ', '.join(hunk['failure_lines']) + ')')
         guidance.append("before changing what code returns or throws on failure, find its callers and what they rely "
@@ -233,8 +240,17 @@ def _search_problems(store, intent, hunk, entry):
     return problems
 
 
+def _comment_problems(store, hunk, entry):
+    """The problem of a hunk that adds code comments, commented-out code included, unless the owner approved them."""
+    if not hunk.get('comments') or _approval_problem(store, entry.get('owner_approval')) is None:
+        return []
+    return ['adds code comments (' + '; '.join(hunk['comments'][:3]) + '): remove them, since the owner allows no new '
+            "comment in code (commented-out code included), or record the owner's approval as owner_approval"]
+
+
 def _structural(hunk):
-    """The problem of a hunk that adds a file, registration or global handler without an implements chain."""
+    """The problem of a hunk that adds a file, registration or global handler, or changes a project's shape, without
+    an implements chain."""
     kinds = [STRUCTURAL_NAMES[kind] for kind in hunk.get('structural') or [] if kind in STRUCTURAL_NAMES]
     if not kinds:
         return []
@@ -246,7 +262,8 @@ def entry_problems(store, intent, entries, hunk, hunks=None):
     """Why this hunk's ledger entry does not justify it ([] when it does). hunks: the whole current diff."""
     entry = entries.get(hunk['id'])
     if entry is None:
-        return ['no ledger entry'] + _structural(hunk) + _search_problems(store, intent, hunk, {})
+        return (['no ledger entry'] + _structural(hunk) + _search_problems(store, intent, hunk, {})
+                + _comment_problems(store, hunk, {}))
     problems = []
     why = entry['why'].strip()
     if len(why) > MAX_WHY_CHARACTERS or FREE_FORM_WHY.fullmatch(why):
@@ -255,7 +272,7 @@ def entry_problems(store, intent, entries, hunk, hunks=None):
         return problems + ['refactoring is done only when the owner asks for it (record that request as a requirement); revert this hunk and name the place as a suggestion in the report']
     if FINDING.match(entry['reason'].strip()):
         return problems + [HELD]
-    problems += _search_problems(store, intent, hunk, entry)
+    problems += _search_problems(store, intent, hunk, entry) + _comment_problems(store, hunk, entry)
     requirements = {row['id']: row for row in intent['requirements']}
     reason, chain, implemented = entry['reason'].strip(), [hunk['id']], None
     while True:

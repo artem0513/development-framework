@@ -7,6 +7,7 @@ import os
 from pathlib import Path, PureWindowsPath
 import re
 import stat
+import time
 
 
 def _windows_components(value):
@@ -85,3 +86,23 @@ def state_io(value):
     if os.path.normcase(str(resolved)) != os.path.normcase(str(logical)):
         raise ValueError("State path resolves outside its logical location")
     return physical
+
+
+# On Windows a replace or rename fails while another process (a scanner or indexer that opens a file just written)
+# holds a file it needs; such a hold is brief, and this wait outlasts it.
+HELD_FILE_ATTEMPTS = 40
+HELD_FILE_DELAY = 0.05
+
+
+def while_held(operation, after_wait=None):
+    """operation(), retried briefly on Windows while another process holds a file it needs; `after_wait` runs before
+    each retry (a check that must hold again after the wait). A hold that outlasts the wait raises as before."""
+    for attempt in range(HELD_FILE_ATTEMPTS):
+        try:
+            return operation()
+        except PermissionError:
+            if os.name != "nt" or attempt == HELD_FILE_ATTEMPTS - 1:
+                raise
+            time.sleep(HELD_FILE_DELAY)
+            if after_wait is not None:
+                after_wait()
