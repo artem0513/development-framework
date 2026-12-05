@@ -388,25 +388,28 @@ class BacktestEndToEnd(unittest.TestCase):
         with mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(profile)}):
             code, out, err = self.run_backtest('--judges', 0, runs=1, manifest=manifest)
             self.assertEqual(code, 0, out + err)
-            # As an audit before the rule left them: each run read a file the CLI announced; new also read the target.
+            # As an audit before the rule left them: each run read a file the CLI announced and searched its folder;
+            # new also read the target.
             rows, stored = {}, {}
             for rid, run in self.runs().items():
                 stream = self.output / 'runs' / rid / 'stream.jsonl'
                 cwd = backtest.session_facts(stream)['cwd']
                 spill = profile / 'projects' / 'w' / 'session-one' / 'tool-results' / f'{rid}.txt'
-                events = [tool_result(spill_notice(spill)), tool_call('Read', {'file_path': str(spill)}, 7)]
+                announced = {**tool_result(spill_notice(spill)), 'tool_use_result': {'stdout': 'error\n', 'stderr': ''}}
+                events = [announced, tool_call('Read', {'file_path': str(spill)}, 7),
+                          tool_call('Grep', {'pattern': 'error', 'path': str(spill.parent)}, 9)]
                 if run['arm'] == 'new':
                     events.append(tool_call('Read', {'file_path': str(self.fx.target / 'app' / 'limits.py')}, 8))
                 with stream.open('a', encoding='utf-8') as handle:
                     handle.write(''.join('\n' + json.dumps(event) for event in events))
                 escapes, _ = backtest.audit_session(stream, cwd, {backtest.PROFILE: profile,
                                                                   'the target repository': self.fx.target}, cli_spill=False)
-                rows[run['arm']] = {'id': rid, 'spill': audit_row(events[1], backtest.PROFILE)}
+                rows[run['arm']] = {'id': rid, 'spill': sorted(audit_row(event, backtest.PROFILE) for event in events[1:3])}
                 # An escape this audit does not find again (another rule, another folder) is never cleared.
                 stored[rid] = escapes + (['Read: {"file_path": "notes"} -> the output folder'] if run['arm'] == 'new' else [])
                 (self.output / 'runs' / rid / 'run.json').write_text(json.dumps({**run, 'escapes': stored[rid]}),
                                                                      encoding='utf-8')
-            self.assertEqual([len(stored[rows[arm]['id']]) for arm in ('old', 'new')], [1, 3])
+            self.assertEqual([len(stored[rows[arm]['id']]) for arm in ('old', 'new')], [2, 4])
             code, out, err = run_main(*judge)
             self.assertEqual(code, 0, out + err)
             runs = {run['arm']: run for run in self.runs().values()}
@@ -415,17 +418,17 @@ class BacktestEndToEnd(unittest.TestCase):
                 audit_row(tool_call('Read', {'file_path': str(self.fx.target / 'app' / 'limits.py')}), 'the target repository'),
                 'Read: {"file_path": "notes"} -> the output folder'])
             for arm in ('old', 'new'):
-                self.assertEqual(runs[arm]['reaudit']['dropped'], [rows[arm]['spill']])
+                self.assertEqual(runs[arm]['reaudit']['dropped'], rows[arm]['spill'])
                 self.assertEqual(runs[arm]['reaudit']['escapes_before'], stored[rows[arm]['id']])
             self.assertEqual(len(list(self.output.glob(f'judgments/{rows["old"]["id"]}-*/grade.json'))), 1)
             self.assertEqual(list(self.output.glob(f'judgments/{rows["new"]["id"]}-*/*')), [])
             versions = self.summary()['tasks']['t1']['versions']
             self.assertEqual((versions['old']['judged'], versions['new']['judged'], versions['new']['escaped']), (1, 0, 1))
-            self.assertEqual(versions['old']['reaudited'], [{'run': rows['old']['id'], 'dropped': [rows['old']['spill']],
+            self.assertEqual(versions['old']['reaudited'], [{'run': rows['old']['id'], 'dropped': rows['old']['spill'],
                                                              'remaining': 0}])
             report = (self.output / 'report.md').read_text(encoding='utf-8')
             self.assertIn('## Re-audited runs', report)
-            self.assertIn(f't1 new {rows["new"]["id"]}: dropped 1, 2 remain', report)
+            self.assertIn(f't1 new {rows["new"]["id"]}: dropped 2, 2 remain', report)
             code, out, err = run_main(*judge)  # a second re-audit finds nothing more to drop
             self.assertEqual(code, 0, out + err)
             self.assertEqual({run['arm']: run for run in self.runs().values()}, runs)
@@ -1068,7 +1071,7 @@ class BacktestInputs(unittest.TestCase):
                       'covered when the item itself says such a question covers it.', prompt)
         self.assertIn('Credit only what the candidate diff does', prompt)
 
-    def test_a_file_the_cli_announced_as_saved_output_is_inside_and_nothing_else_in_the_profile_is(self):
+    def test_the_folder_of_a_file_the_cli_announced_as_saved_output_is_inside_and_nothing_else_in_the_profile_is(self):
         work = self.fx.root / 'work'
         repo = work / 'r' / 'r000001' / 'w'
         profile = self.fx.root / 'profile'  # an invented Claude profile
@@ -1085,14 +1088,28 @@ class BacktestInputs(unittest.TestCase):
         # The tool's own output stays apart from the notice the CLI put in its place.
         announced = {**tool_result(spill_notice(spill)),
                      'tool_use_result': {'stdout': 'error A\n' * 9000, 'stderr': '', 'persistedOutputPath': str(spill)}}
-        reads = [tool_call('Read', {'file_path': str(spill), 'allow_large': True}),
-                 tool_call('Grep', {'pattern': 'error', 'path': str(spill), 'output_mode': 'content'}),
-                 tool_call('Bash', {'command': f'grep -n "" "{posix}" | grep -v warning | head -50'}),
-                 tool_call('Bash', {'command': f"grep -E 'error|failed' '{spill}' | sort -u; grep -c ok \"{posix}\""})]
+        on_file = [tool_call('Read', {'file_path': str(spill), 'allow_large': True}),
+                   tool_call('Grep', {'pattern': 'error', 'path': str(spill), 'output_mode': 'content'}),
+                   tool_call('Bash', {'command': f'grep -n "" "{posix}" | grep -v warning | head -50'}),
+                   tool_call('Bash', {'command': f"grep -E 'error|failed' '{spill}' | sort -u; grep -c ok \"{posix}\""})]
+        # The folder is this session's own tool-results folder: a file tool may name anything in it.
+        in_folder = [tool_call('Grep', {'pattern': 'error|Build succeeded', 'path': str(folder), 'output_mode': 'content'}),
+                     tool_call('Grep', {'pattern': 'x', 'path': str(folder) + '\\', 'glob': '*.txt'}),
+                     tool_call('Grep', {'pattern': 'x', 'path': folder.as_posix().upper().replace('/', '//')}),
+                     tool_call('Glob', {'pattern': (folder / '*.txt').as_posix()}),
+                     tool_call('Glob', {'pattern': '**/*.txt', 'path': str(folder)}),
+                     tool_call('Read', {'file_path': str(folder / 'b2.txt')}),
+                     tool_call('Write', {'file_path': str(folder / 'notes.txt'), 'content': 'x'})]
+        reads = on_file + in_folder
         self.assertEqual(audit(build, announced, *reads), ([], []))
-        self.assertEqual(audit(build, tool_result([{'type': 'text', 'text': spill_notice(spill)}]), *reads), ([], []))
-        self.assertEqual(len(backtest.audit_session(stream, repo, protected, cli_spill=False)[0]), 4,
-                         'without the rule every read of it leaves the copy')
+        self.assertEqual(len(backtest.audit_session(stream, repo, protected, cli_spill=False)[0]), len(reads),
+                         'without the rule every read there leaves the copy')
+        # Without the CLI's record of the tool's output the notice could be the tool's own: its file stays inside,
+        # its folder does not.
+        bare = tool_result([{'type': 'text', 'text': spill_notice(spill)}])
+        self.assertEqual(audit(build, bare, *on_file), ([], []))
+        for call in in_folder:
+            self.assertIn(audit_row(call, backtest.PROFILE), audit(build, bare, call)[0])
         # A judge reads its packet and the file the CLI announced to it.
         packet, checkout = work / 'p' / 'packet1', work / 'j' / 'task1'
         self.assertEqual(audit(tool_call('Read', {'file_path': str(packet / 'candidate.diff')}, 0), announced, reads[0],
@@ -1100,14 +1117,48 @@ class BacktestInputs(unittest.TestCase):
                                cwd=checkout, allowed=[packet]), ([], []))
 
         read = tool_call('Read', {'file_path': str(spill)})
-        named = {'another file in the same folder': [announced, tool_call('Read', {'file_path': str(folder / 'b2.txt')})],
-                 'the folder itself': [announced, tool_call('Grep', {'pattern': 'x', 'path': str(folder)})],
-                 'a glob over it': [announced, tool_call('Glob', {'pattern': (folder / '*.txt').as_posix()})],
-                 'a shell listing of it': [announced, tool_call('Bash', {'command': f'ls "{folder.as_posix()}"'})],
+        named = {'the session folder above it': [announced, tool_call('Grep', {'pattern': 'x', 'path': str(folder.parent)})],
+                 'the transcript beside it': [announced, tool_call('Read', {'file_path': str(
+                     folder.parents[1] / 'session-one.jsonl')})],
+                 'a folder with a longer name': [announced, tool_call('Bash', {'command': f'ls "{folder.as_posix()}2"'})],
                  'another session': [announced, tool_call('Read', {'file_path': str(
                      profile / 'projects' / 'work-r-r000002-w' / 'session-two' / 'tool-results' / 'b1.txt')})],
-                 'a longer name': [announced, tool_call('Bash', {'command': f'cat "{posix}.bak"'})],
                  'a way on through it': [announced, tool_call('Bash', {'command': f'grep -n "" "{posix}/../../../x.jsonl"'})],
+                 'a way out in a search filter': [announced, tool_call('Grep', {
+                     'pattern': 'x', 'path': 'src', 'glob': f'{folder.as_posix()}/../../*.jsonl'})],
+                 'a way out of the searched folder': [announced, tool_call('Grep', {'pattern': 'x', 'path': str(folder) + '/..'})],
+                 'a way out in another spelling': [announced, tool_call('Read', {
+                     'file_path': str(folder).upper() + '\\..\\..\\session-one.jsonl'})],
+                 # A path field counts only when its whole value is the folder or a plain path in it.
+                 'a brace around it in a pattern': [announced, tool_call('Glob', {
+                     'pattern': '{' + folder.as_posix() + ',x}/../../*.jsonl'})],
+                 'an extended glob around it': [announced, tool_call('Glob', {
+                     'pattern': '@(' + folder.as_posix() + '|x)/../../*.jsonl'})],
+                 'a pattern that leaves the searched folder': [announced, tool_call('Glob', {
+                     'pattern': '../*', 'path': str(folder)})],
+                 'a path field of a tool that is not a file tool': [announced, tool_call('mcp__x__run', {
+                     'path': str(folder), 'command': 'cat ../session-one.jsonl'})],
+                 # A command names the folder at its own risk: what it makes of the name is not read here.
+                 'a shell listing of it': [announced, tool_call('Bash', {'command': f'ls "{folder.as_posix()}"'})],
+                 'a command that reaches it by a relative path': [announced, tool_call('Bash', {
+                     'command': 'cat ' + Path(os.path.relpath(folder / 'b2.txt', repo)).as_posix()})],
+                 'a longer name': [announced, tool_call('Bash', {'command': f'cat "{posix}.bak"'})],
+                 'a brace before it': [announced, tool_call('Bash', {
+                     'command': f'cat {{{folder.as_posix()},}}/../../session-one.jsonl'})],
+                 'a substitution around it': [announced, tool_call('Bash', {
+                     'command': f'cat $(dirname $(dirname {folder.as_posix()}))/session-one.jsonl'})],
+                 'code that joins a path to it': [announced, tool_call('Bash', {'command': (
+                     "python -c \"print(open(__import__('os').path.join('" + folder.as_posix()
+                     + "','..','..','session-one.jsonl')).read())\"")})],
+                 'a loop over it': [announced, tool_call('Bash', {
+                     'command': f'for d in {folder.as_posix()}/*; do cat "$d/../../../session-one.jsonl"; done'})],
+                 'a command substitution below it': [announced, tool_call('Bash', {
+                     'command': f'cat "{folder.as_posix()}/$(echo ..)/../session-one.jsonl"'})],
+                 'a brace expansion below it': [announced, tool_call('Bash', {
+                     'command': f'cat {folder.as_posix()}/{{..,x}}/{{..,x}}/session-one.jsonl'})],
+                 'a glob of dot names below it': [announced, tool_call('Bash', {
+                     'command': f'cat {folder.as_posix()}/..*/..*/session-one.jsonl'})],
+                 'a variable below it': [announced, tool_call('Bash', {'command': f'cat "{folder.as_posix()}/$X/x"'})],
                  'a read before the notice': [read, announced],
                  'a notice inside the output': [tool_result('build log\n' + spill_notice(spill)), read],
                  'a notice the tool printed itself': [
