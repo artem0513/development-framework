@@ -12,7 +12,9 @@ concern uses configuration or server enforcement. Scale the steps below to the t
 
 The first deliverable is a short problem analysis, before any code:
 
-- **What happens now**, reproduced or traced in the code: the actual flow and data.
+- **What happens now**, reproduced or traced in the code: the actual flow and data, from every entry
+  point to every consumer of the result, recorded as the intent `trace` ([change
+  justification](change-justification.md)). A type, name or schema is a hint, not the path.
 - **Where the system already meets the condition**: the existing point that detects or handles
   it (the place where using a token fails, the status transition, the query that selects items).
 - **The smallest hook point** for the change.

@@ -24,6 +24,13 @@ sys.path.insert(0, str(ROOT / 'scripts' / 'eval'))
 import backtest  # noqa: E402
 from ase import native_paths  # noqa: E402
 
+# The analysis walk every intent records, over the gated repository's base login module.
+LOGIN_TRACE = {'path': ['app/login.py:2 login returns the user it is given'],
+               'entry_points': {'query': ['login('], 'places': [
+                   {'at': 'app/login.py:1', 'effect': 'requested', 'why': 'The function the ticket changes.'}]},
+               'consumers': {'query': ['return user'], 'places': [
+                   {'at': 'app/login.py:2', 'effect': 'requested', 'why': 'Its callers get the user it returns.'}]},
+               'unverified': []}
 INSTALLER = '''
 import argparse, json, pathlib, shutil
 parser = argparse.ArgumentParser()
@@ -124,7 +131,14 @@ else:
             (local / 'intent.json').write_text(json.dumps({
                 'problem': 'Users hit the item limit of 10 through every entry point.',
                 'requirements': [{'id': 'R1', 'text': 'The item limit is 50 everywhere.'}],
-                'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files']}))
+                'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files'],
+                'trace': {'path': ['app/limits.py:1 the item limit is a constant of 10',
+                                   'api/handler.py:1 the handler imports the limit'],
+                          'entry_points': {'query': ['MAX_ITEMS = '], 'places': [
+                              {'at': 'app/limits.py:1', 'effect': 'requested', 'why': 'The limit the ticket raises.'}]},
+                          'consumers': {'query': ['import MAX_ITEMS'], 'places': [
+                              {'at': 'api/handler.py:1', 'effect': 'requested', 'why': 'Requests read the limit here.'}]},
+                          'unverified': []}}))
             quick = ase('task', 'quick', '--id', 'limit', '--request', 'Raise the item limit to 50.', '--resource', 'app',
                         '--test', 'python -m unittest', '--summary', 'Read the limit from the settings.',
                         '--user-message-ref', 'backtest:ticket', '--intent', '.devframework/local/intent.json')
@@ -692,7 +706,8 @@ class BacktestInputs(unittest.TestCase):
         """A quick task whose one requirement lists no category, approved; then a login change that touches access."""
         (repo / '.devframework' / 'local' / 'intent.json').write_text(json.dumps({
             'problem': 'p', 'requirements': [{'id': 'R1', 'text': 'Login refuses a suspended user.'}],
-            'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files']}), encoding='utf-8')
+            'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files'],
+            'trace': LOGIN_TRACE}), encoding='utf-8')
         quick = ase('task', 'quick', '--id', task_id, '--request', 'Refuse suspended users.', '--resource', 'app', '--test',
                     'python -m unittest', '--summary', 's', '--user-message-ref', backtest.REQUEST_REF,
                     '--intent', '.devframework/local/intent.json')
@@ -730,7 +745,11 @@ class BacktestInputs(unittest.TestCase):
         hunk = self.approved_task(repo, env, ase)
         # An owner approval the implementer wrote itself: the runtime accepts the quote, the backtest does not.
         self.ledger(repo, ase, 't', [{'hunk': hunk, 'reason': 'implements:R1', 'why': 'Refuses a suspended user.',
-                                      'owner_approval': {'ref': backtest.APPROVAL_REF, 'quote': 'Refuse them.'}}])
+                                      'owner_approval': {'ref': backtest.APPROVAL_REF, 'quote': 'Refuse them.'},
+                                      'callers': {'query': ['login('], 'places': [
+                                          {'at': 'app/login.py:1', 'effect': 'requested',
+                                           'why': 'The changed function itself; nothing else here calls it.'}],
+                                          'unverified': 'The sign-in route calls login; it is outside this repository.'}}])
         self.assertEqual(ase('task', 'hunks', 't')['hunks'][0]['problems'], [])
         self.fx.git(repo, 'add', '-A')
         gate = backtest.run_gate(repo, base, self.fx.root / 'g1', env)
@@ -780,7 +799,8 @@ class BacktestInputs(unittest.TestCase):
                                                   {'id': 'R2', 'text': 'Every request refuses a missing profile.',
                                                    'changes': ['access']}])):
             (local / (task_id + '.json')).write_text(json.dumps({'problem': 'p', 'requirements': requirements,
-                                                                 'unchanged': unchanged}), encoding='utf-8')
+                                                                 'unchanged': unchanged, 'trace': LOGIN_TRACE}),
+                                                     encoding='utf-8')
             quick = ase('task', 'quick', '--id', task_id, '--request', 'Refuse suspended users.', '--resource', 'app',
                         '--test', 'python -m unittest', '--summary', 's', '--user-message-ref', backtest.REQUEST_REF,
                         '--intent', f'.devframework/local/{task_id}.json')
@@ -813,7 +833,8 @@ class BacktestInputs(unittest.TestCase):
         other, base2, env2, ase2 = self.gated_repo('never')
         (other / '.devframework' / 'local' / 'intent.json').write_text(json.dumps({
             'problem': 'p', 'requirements': [{'id': 'R1', 'text': 'r'}],
-            'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files']}), encoding='utf-8')
+            'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files'],
+            'trace': LOGIN_TRACE}), encoding='utf-8')
         ase2('task', 'quick', '--id', 'u', '--request', 'r', '--resource', 'app', '--test', 'python -m unittest',
              '--summary', 's', '--user-message-ref', backtest.REQUEST_REF, '--intent', '.devframework/local/intent.json')
         (other / 'app' / 'login.py').write_text('def login(user):\n    return None\n', encoding='utf-8')
@@ -890,7 +911,8 @@ class BacktestInputs(unittest.TestCase):
         (home / 'local').mkdir(exist_ok=True)
         (home / 'local' / 'intent.json').write_text(json.dumps({
             'problem': 'p', 'requirements': [{'id': 'R1', 'text': 'Login refuses a suspended user.'}],
-            'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files']}), encoding='utf-8')
+            'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files'],
+            'trace': LOGIN_TRACE}), encoding='utf-8')
         quick = ase('task', 'quick', '--id', 'late', '--request', 'Refuse suspended users.', '--resource', 'app', '--test',
                     'python -m unittest', '--summary', 's', '--user-message-ref', backtest.REQUEST_REF,
                     '--intent', '.devframework/local/intent.json')
@@ -972,6 +994,23 @@ class BacktestInputs(unittest.TestCase):
         self.assertEqual(self.fx.git(copy, 'remote'), '')
         self.assertNotIn(str(self.fx.target), (copy / '.git' / 'config').read_text(encoding='utf-8'))
         self.assertEqual((copy / 'app/limits.py').read_text(encoding='utf-8'), 'MAX_ITEMS = 10\n')
+
+    def test_blind_base_works_when_git_refuses_to_discover_bare_repositories(self):
+        # safe.bareRepository=explicit (a hardening setting, global or injected by the environment) lets Git use a
+        # bare repository only when it is named explicitly.
+        task = backtest.load_manifest(self.fx.manifest())['tasks'][0]
+        work = self.fx.root / 'work-explicit'
+        hardened = {name: value for name, value in os.environ.items() if not name.startswith('GIT_CONFIG_')}
+        hardened.update({'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'safe.bareRepository',
+                         'GIT_CONFIG_VALUE_0': 'explicit'})
+        with mock.patch.dict(os.environ, hardened, clear=True):
+            base = backtest.blind_base(work, self.fx.target, task)
+            refused = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=base, capture_output=True, text=True)
+            self.assertIn('safe.bareRepository', refused.stderr)
+            copy = backtest.checkout(base, work / 'copy', task)
+        self.assertEqual((copy / 'app/limits.py').read_text(encoding='utf-8'), 'MAX_ITEMS = 10\n')
+        self.assertTrue(backtest._bare(base))
+        self.assertFalse(backtest._bare(copy))
 
     def test_manifest_errors(self):
         fx = self.fx

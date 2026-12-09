@@ -1109,17 +1109,35 @@ class WorkflowController:
             from .model_limits import packet_budget
             from .review.examples import packet_file
             examples = packet_file(self.store.repo)
+            from .review.justification import evidence_file
+            # The whole-task review checks the implementer's trace and callers lists against the code (the gate checks
+            # that it judged the current ones); stage and part reviews and the passes that must not see the author's
+            # reasoning never get them.
+            evidence = (None if blind_pass or justification_pass or handoff.get('purpose') == 'test_adequacy'
+                        or part is not None or stage_id is not None
+                        else evidence_file(self.store, task['contract'], task_id))
 
             def review_view(logical):
-                if examples is not None:
-                    logical = {**logical, "files": [*logical["files"], examples], "coverage": {
-                        **logical["coverage"], "included": [*logical["coverage"]["included"], examples["path"]]}}
+                for extra in (examples, evidence):
+                    if extra is not None:
+                        logical = {**logical, "files": [*logical["files"], extra], "coverage": {
+                            **logical["coverage"], "included": [*logical["coverage"]["included"], extra["path"]]}}
                 if justification_pass:
                     return justification_sessions.packet(logical, task["contract"])
                 return blind.blind_packet(logical) if blind_pass else logical
 
-            if examples is not None or blind_pass or justification_pass:
-                packet = amend_packet(packet, review_view, max_bytes=packet_budget(task['contract'], self.store.db, role))
+            if examples is not None or evidence is not None or blind_pass or justification_pass:
+                from .protocol import PacketTooLarge
+                try:
+                    packet = amend_packet(packet, review_view,
+                                          max_bytes=packet_budget(task['contract'], self.store.db, role))
+                except PacketTooLarge as error:
+                    if evidence is None:
+                        raise
+                    raise PacketTooLarge(str(error) + ' The evidence records (' + evidence['path'] + ', '
+                                         + str(len(evidence['content'].encode('utf-8'))) + ' bytes) are part of this '
+                                         'review: narrow the queries of the callers lists, or ask the owner for diff_context or '
+                                         'review parts') from None
         if handoff.get('purpose') == 'test_adequacy' and 'verification_scope' in handoff:
             from .testing.adequacy import test_source_candidates
             handoff['test_source_candidates'] = test_source_candidates(

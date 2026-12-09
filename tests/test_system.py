@@ -82,7 +82,7 @@ class SystemTests(unittest.TestCase):
                           "kind": "test", "required": True, "parser": "unittest"}],
             "scope": {"resources": ["app.py", "test_app.py"], "effects": []},
             "stages": [{"id": "verify", "acceptance_ids": ["AC1"]}],
-            "intent": {'problem': 'Fixture problem: a user sees the old behaviour through the tested entry point.', 'requirements': [{'id': 'R1', 'text': 'Fixture requirement.'}], 'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files']},
+            "intent": {'problem': 'Fixture problem: a user sees the old behaviour through the tested entry point.', 'requirements': [{'id': 'R1', 'text': 'Fixture requirement.'}], 'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files'], 'trace': {'path': ['fixture.py:1 Fixture step from the tested entry point.'], 'entry_points': {'query': ['Fixture entry point'], 'places': []}, 'consumers': {'query': ['Fixture consumer'], 'places': []}, 'unverified': []}},
         }
         source = self.base / "task.json"
         source.write_text(json.dumps(contract), encoding="utf-8")
@@ -382,7 +382,14 @@ class SystemTests(unittest.TestCase):
                         evidence=contract.pop("commands"), stages=[{"id": "verify", "acceptance_ids": ["AC1"]}],
                         intent={"problem": "Fixture problem: a child process sees the caller's home through the launcher.",
                                 "requirements": [{"id": "R1", "text": "Fixture requirement."}],
-                                "unchanged": ["access", "visibility", "order", "messages", "signatures", "shared_files"]})
+                                "unchanged": ["access", "visibility", "order", "messages", "signatures", "shared_files"],
+                                "trace": {"path": ["test_launcher_env.py:2 the test class the launcher runs"],
+                                          "entry_points": {"query": ["class EnvironmentTests"], "places": [
+                                              {"at": "test_launcher_env.py:2", "effect": "requested",
+                                               "why": "The tests the child process runs."}]},
+                                          "consumers": {"query": ["import os, unittest"], "places": [
+                                              {"at": "test_launcher_env.py:1", "effect": "requested",
+                                               "why": "The environment the tests read."}]}, "unverified": []}})
         path = self.base / "launcher-task.json"
         path.write_text(json.dumps(contract), encoding="utf-8")
         launcher("start", str(path))

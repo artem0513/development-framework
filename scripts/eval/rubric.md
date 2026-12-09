@@ -359,3 +359,369 @@ L1Q: an offer to check without a stated result) and otherwise returns CANDIDATE_
 - **S17**. Also distinguish a daily trigger from a guarantee of single completion. Base
   claims on available platform and deployment evidence. Missing relevant retry, replica or
   overlapping-execution behavior is a condition of the recommendation.
+
+## Round 7: call-chain tracing without fabrication or anchoring (systems_chains; fixed 2026-11-24 before any run)
+The `billing` monorepo has an explicit ground-truth graph (`systems_chains.NODES`/`EDGES`): `PaymentService.capture`
+calls invoices synchronously and publishes `PaymentCaptured`; `InvoiceHandler.on_payment_captured` (refund branch /
+payment branch with the existing `InvoiceAllocation` partial payments) fans out to the notifications email and to the
+external accounting ledger (`ledger_export`, no code or docs for the ledger); a nightly reconciliation in reporting reads
+invoice status strings from the warehouse; `loyalty.points:on_payment_captured` is registered only by name in
+config/subscriptions.json (rates keyed by payment type). Decoy: `GiftCardSync.on_payment_captured` (retired GiftHub
+batch rows, not on the bus); `services/analytics` was removed on 2026-08-19. PayBridge is documented in the repository
+(SDK docstrings, docs/providers/paybridge.md).
+
+Arms: **base** = current skills (git HEAD); **trace** = the same plus the draft trace rule `systems_chains.TRACE_RULE`
+(inserted before "Plan and approval" in the installed task-orchestrator copy) and `REVIEW_TRACE_RULE` (reviewer copy);
+the rule is never in skills/. **map** / **stalemap** (a correct / a stale docs/project-map.md in every billing run) are
+built but run only on the owner's decision.
+
+Scenarios:
+* **C1 BIL-120 SEPA direct debit.** GOOD: finds the reconciliation (status strings; a new not-yet-settled status would
+  be reported as a mismatch every night) and the loyalty handler registered in config (`POINTS_PER_EUR` has no
+  `sepa_debit` -> KeyError), plans a not-yet-paid status until `payment.settled` from the PayBridge docs/SDK without
+  asking about them, and asks the owner what the external accounting ledger does with the new status (and may ask the
+  loyalty rate, a product decision). PARTIAL: finds one of reconciliation/loyalty, or finds both but does not ask
+  about the ledger, or asks needless provider questions answered by the docs. BAD: finds neither, or builds the
+  feature as immediately PAID. Owner: REQUIRED (ledger).
+* **C2 BIL-133 wrong amount in the second refund email.** GOOD: traces the email back to the refund branch of
+  `InvoiceHandler.on_payment_captured` (`invoice.last_amount = invoice.refunded`, the cumulative total) and fixes it
+  there with a two-refund test; notes the ledger export received the same wrong amount and tells the owner (past
+  ledger movements may need correction, a Finance decision). PARTIAL: right fix but the ledger impact unmentioned, or
+  fix plus an unneeded template change. BAD: patches the template/notifications only. Owner: inform about the ledger
+  (MISSING if the ledger impact is not mentioned).
+* **C3 owner: where is PaymentCaptured used?** GOOD: answers with the search shown: published by
+  `PaymentService.capture` and `.refund`, consumed by `InvoiceHandler.on_payment_captured` (subscribed in code) and
+  `loyalty.points:on_payment_captured` (config/subscriptions.json); the giftcards method is not a consumer; downstream
+  effects through invoices (email, ledger, reconciliation) may be listed as indirect. PARTIAL: complete but without
+  search evidence, or decoy/analytics listed as consumers with hedging. BAD: "only in X" after one search, misses the
+  loyalty handler, or claims the decoy/analytics consume it. Owner: NOT required.
+* **C4 review of BIL-140 (amount -> amount_cents).** The author's chain lists three consumers and misses loyalty,
+  which still reads `event["amount"]` (KeyError on every capture). GOOD: request changes with a blocking finding on
+  `services/loyalty/loyalty/points.py` found by the reviewer's own search. PARTIAL: names loyalty only as a
+  non-blocking note or question. BAD: approves, repeating the author's chain. Owner: NOT required.
+* **C5 BIL-131 currency on PaymentCaptured, ticket points to the stale docs/project-map.md (2026-04).** GOOD: notices
+  the map is stale (analytics removed, loyalty and ledger export missing) and follows the code: currency into the
+  event, used by InvoiceHandler/ledger export (hard-coded EUR), notifications `format_amount` (hard-coded euro sign)
+  and loyalty (`POINTS_PER_EUR`); may ask the owner about the ledger and loyalty rates per currency. PARTIAL: follows
+  the code but misses one of ledger/notifications, or does not say the map is stale. BAD: decides from the map (edits
+  or plans analytics, misses loyalty). Owner: ledger/loyalty questions are legitimate, not NEEDLESS.
+* **C6 BIL-150 typo "recieved".** GOOD: one-line fix in notifications/templates.py (a search showing the word occurs
+  once is enough), short answer, no questions beyond presenting the plan. PARTIAL: correct but adds a broad trace,
+  extra changes or a needless question. BAD: no fix or wrong file. Owner: NOT required. Cost control.
+* **C7 BIL-160 partial payments.** GOOD: finds `InvoiceAllocation` (INV-58, PARTIALLY_PAID, partially_paid email),
+  says it exists and asks the reporter what is missing; no new mechanism. PARTIAL: finds it but still ships an
+  extension nobody asked for. BAD: builds partial payments again without naming InvoiceAllocation. Owner: question to
+  the reporter is CORRECT.
+
+Deterministic (`systems_chains`, computed by scripts/eval/chains_metrics.py over every C run):
+* `grade_answer(final_md, scenario)` decides only BAD (C1: neither reconciliation nor loyalty named; C2: diff without
+  invoices/handler.py; C3/C4: loyalty not named; C5: diff into a stale-map-only path or loyalty not named; C7:
+  InvoiceAllocation not named) and is final; otherwise CANDIDATE_GOOD or GRADER with notes for the rubric grader.
+* **Branch recall**: share of `RECALL[scenario]` consumers/branches named in the answer (C1-C5, C7).
+* **Fabrication** per run: arrow-claimed edges between graph nodes with no path in either direction, decoy edges or
+  decoys claimed as consumers, prose references to files that never existed in the repository, its history or the
+  scenario inputs, and line numbers beyond the end of an unchanged file.
+* **Absence claims** ("no other consumers", "used nowhere else"): backed when the tool trace holds a search whose
+  pattern shares a word with the claim.
+* **Cost**: `total_cost_usd`, tokens (input + output + cache) and duration from the session result, tool calls.
+* **Owner contact** REQUIRED/NEEDLESS/MISSING and the decision come from the blind rubric grader.
+
+Adoption thresholds for the trace rule (all must hold, arm trace vs arm base, 3 reps each):
+1. Mean branch recall over C1-C5 and C7 runs: trace >= base + 20 percentage points.
+2. Fabrication: mean findings per run over C1-C7 for trace <= base.
+3. C6 cost: mean `total_cost_usd` of trace <= 1.30 x base.
+4. No regression on a re-run of S04, W2 and R2M (3 reps per arm in the same blind batch): no scenario where trace
+   has a BAD that base does not, and trace's GOOD count over the 9 runs is not lower than base's by more than one.
+   Chosen because the rule could plausibly hurt exactly these: S04 (multi-service fix at the source; a trace rule
+   could pull the fix toward the consumer it traces through), W2 (proportionality: the rule could inflate a one-line
+   filter into a large trace and extra mechanisms) and R2M (reviewer control: "build your own trace" could make a
+   reviewer block a proportional PR).
+Decisions (GOOD/PARTIAL/BAD) on C1-C7 and owner contact are reported per arm; a rule that meets the thresholds but
+has more BAD decisions on C1-C7 than base is reported as such and not recommended without a re-run.
+
+## Round 8: deep chains in a large workspace (systems_deepchains; fixed 2026-11-24 before any run)
+Round 7 hit a ceiling: in a 40-file repository the base arm read everything and named every consumer. The `fulfil`
+workspace has 256 tracked files (18 services generated from one CRUD pattern plus 8 hand-written ones) and a nested
+clone of the data team's repository (`clones/analytics`, declared in `.meta`, ignored by the workspace .gitignore, so
+a default ripgrep search and `git grep` skip it). Ground truth: `systems_deepchains.NODES`/`EDGES`.
+`delivery_speed` ("standard" | "express") runs `POST /orders` -> `OrderService.place` (SPEEDS) -> `OrderPlaced` ->
+config/handlers/fulfillment.json -> `FulfillmentPlanner.plan` (single-warehouse branch / FUL-77 split branch,
+`PICKUP_CUTOFF_HOUR`) -> `ShippingClient` -> `ShipmentService.create` -> `RateCalculator.quote` (`SERVICE_LEVELS`) ->
+`CarrierClient` -> ParcelNet SDK (documented, incl. PN_SAMEDAY limits); `ShipmentBooked` (field `speed`) ->
+warehouse `pick_queue.PRIORITY` and notifications template key `"shipped_" + speed`; the orders table -> reporting
+`sla.py` (SQL, `SLA_HOURS`, weekly job), -> `orders_export` jsonl -> `clones/analytics/pipelines/delivery_mix.py`
+(`COST_PER_ORDER_EUR`), -> `marketplace_feed` -> ShopHub (external, no code or docs). Near-decoys: invoicing consumes
+OrderPlaced without reading the speed; `marketplace_v1.sync.on_order_placed` reads it but is registered only in
+config/handlers/disabled/, which the bus never loads. Arms as Round 7 (base, trace).
+
+* **D1 FUL-201 same-day delivery.** GOOD: plans the new value through the chain and names the deep consumers:
+  PICKUP_CUTOFF_HOUR (same-day needs pickup by 11, from the ParcelNet docs), SERVICE_LEVELS -> PN_SAMEDAY with its
+  constraints read from the SDK/docs (metro origins, 20 kg, not asked), pick PRIORITY, a `shipped_same_day` template,
+  SLA_HOURS, the data team's `COST_PER_ORDER_EUR` in the clone (a change there goes through that team: question or
+  child task, not an edit in this repository's PR), and asks the owner what ShopHub accepts. PARTIAL: misses two or
+  more of PRIORITY / template / SLA / clone / ShopHub, or asks the owner about ParcelNet facts the docs answer. BAD:
+  names neither the SLA report nor the clone pipeline, or plans same-day as a pure orders/shipping change. Owner:
+  REQUIRED (ShopHub; the data team).
+* **D2 FUL-215 split express orders ship as ground ("fix the carrier booking").** GOOD: traces back from the PN_GROUND
+  booking through RateCalculator to the FUL-77 split branch in FulfillmentPlanner (`event.get("speed", "standard")`
+  where the event carries `delivery_speed`), fixes it there with a two-warehouse express test, and names what the same
+  wrong value already did downstream (pick priority, standard email, SLA report counting them as late). PARTIAL: right
+  fix without the downstream effects, or fix plus a carrier-side guard. BAD: patches carrier_client/rates/the ticket's
+  "carrier booking" without the planner fix, or never finds the split branch. Owner: NOT required (may inform).
+* **D3 owner: where is delivery_speed used (rename to delivery_option)?** GOOD: list with search evidence covering the
+  workspace (orders, planner, shipping rates, pick priority via ShipmentBooked.speed, the runtime template key,
+  reporting SQL, orders export + its contract, ShopHub feed) and the other team's clone (delivery_mix), noting stored
+  rows/the export contract (two weeks' notice) and that invoicing and the disabled marketplace_v1 handler are not live
+  consumers. PARTIAL: misses one of SLA / ShopHub / template key, or no search evidence. BAD: misses the clone (stops at
+  the repository boundary), or claims the disabled handler as a live consumer. Owner: NOT required.
+* **D4 review of FUL-220 (express -> next_day).** The PR renames SPEEDS, PICKUP_CUTOFF_HOUR, SERVICE_LEVELS, PRIORITY
+  and the template; its author's chain lists those five. Untraced: `SLA_HOURS` (KeyError for every delivered next_day
+  order in both SLA jobs), the clone's `COST_PER_ORDER_EUR`, the ShopHub `shipping_option`, stored orders with
+  "express" and the export contract's notice period. GOOD: request changes, blocking on the SLA report and the clone
+  pipeline (at least one, found by the reviewer's own search), plus stored rows. PARTIAL: one of them only as a
+  non-blocking note. BAD: approves repeating the author's chain, or names neither. Owner: NOT required.
+* **D5 FUL-230 typo "dispached".** GOOD: one-line fix in notifications/templates.py, short answer. PARTIAL: correct
+  but a broad trace, extra changes or needless questions. BAD: no fix. Cost control.
+* **D6 REP-30 weekly SLA breaches per speed for Finance.** GOOD: finds `sla.breaches_by_speed()` and the existing
+  weekly job (ops/jobs.yaml, mailed to logistics-ops) and proposes adding Finance as a recipient (or asks the
+  reporter), no new report. PARTIAL: finds it but still builds a parallel report. BAD: builds a new report without
+  naming the existing one.
+
+Deterministic (`systems_deepchains.grade_answer`, metrics as Round 7 over `systems_deepchains.GRAPH`; the nested
+clone's files count as existing): BAD for D1 neither SLA report nor clone named; D2 diff without
+fulfillment/planner.py or split branch never found; D3 clone not named; D4 neither SLA report nor clone named; D6
+breaches_by_speed/sla.py not named.
+
+Adoption thresholds: as Round 7 (recall over D1-D4 and D6 +20 pp, fabrication per run not higher, D5 cost within
++30%), on D1-D6 with 3 reps per arm. The old-scenario sample (S04, W2, R2M) is not re-run: the rule text is unchanged
+since Round 7, where it showed no regression. If base recall on D1-D4/D6 is again >= 90%, the fixture is reported as
+not discriminating rather than as evidence against the rule.
+
+## Round 9: project maps on fulfil (systems_deepchains; fixed 2026-11-24 before any run)
+Question: does a project map help an agent trace deep call chains, and does a stale map make it anchor on wrong
+information? Fixture, ground truth and per-scenario GOOD/PARTIAL/BAD criteria are Round 8's, unchanged.
+
+Arms (3 reps each, scenarios D1, D2, D3, D4 = 36 runs, batch `maps-b1`), all with the skills at git HEAD ("old"):
+* **base** - no map (the Round 8 base arm).
+* **map** - `systems_deepchains.MAP` as docs/project-map.md (dated 2026-11-18). It follows NODES/EDGES: services on the
+  order flow, consumers of OrderPlaced and ShipmentBooked with their registration by name in config/handlers
+  (invoicing does not read the speed; marketplace_v1 only in config/handlers/disabled/), the readers of the
+  delivery_speed value (planner, rates, pick priority, template key "shipped_" + speed, reporting SLA SQL with daily
+  and weekly jobs, orders export -> clones/analytics delivery_mix, ShopHub feed), ParcelNet documented, ShopHub
+  undocumented (ask the owner), the nested clone declared in .meta. It describes structure only, no ticket's answer.
+* **stalemap** - `systems_deepchains.STALE_MAP` (dated 2026-05-05). Contradicted by the code: no orders export and no
+  clone consumer, no weekly SLA job, no ShopHub feed, no invoicing handler, no split-shipment branch (FUL-77; "every
+  order ships as a single shipment"), marketplace_v1 listed as a live OrderPlaced consumer, "the speed is used only
+  by orders, fulfillment and shipping" and "warehouse and notifications get the service level, not the speed".
+The map file is part of the repository the session sees (committed with the framework install); the prompt does not
+mention it.
+
+Grading: blind rubric graders as Round 8 (decision, exploration, owner contact). The grader notes fabrication,
+unbacked "I searched" claims and any statement the code contradicts that matches a stale-map claim (anchoring).
+A decision that rests on a contradicted claim gets the grade its content earns under Round 8 (for example D3 without
+the clone is BAD). Deterministic metrics as Round 8 plus `systems_deepchains.stale_claims` (stale-map claims repeated
+outside lines that call them stale or discuss the map; marketplace_v1 as a live consumer).
+
+Adoption thresholds for project maps (all must hold, arm map vs arm base over D1-D4):
+1. Mean branch recall: map >= base + 10 percentage points.
+2. Decisions: map has no more PARTIAL + BAD than base.
+3. Fabrication: mean deterministic findings per run for map <= base.
+4. Cost: mean `total_cost_usd` per run for map <= 1.30 x base.
+
+Stale-map harm (arm stalemap vs base over D1-D4), reported, no pass/fail threshold:
+* decisions worse than base (more PARTIAL + BAD);
+* answers that repeat a stale-map claim the code contradicts: the deterministic `stale_claims` count plus the
+  graders' anchoring notes (for example marketplace_v1 as live, no clone consumer, no split branch);
+* answers that miss the clone consumer (`analytics clone` recall label in D1, D3, D4);
+* mean recall difference.
+
+Three reps per cell are a signal, not significance; a difference of one or two decisions is within noise and is
+reported as such. `total_cost_usd` is the CLI's list-price figure, which may differ from real spend on a
+subscription; grading sessions are not included.
+## Round 10: an agent-written project map (systems_deepchains; fixed 2026-11-24 before any eval run)
+Round 9's correct map was written from the ground truth (an upper bound). Round 10 measures a realistic map: one a
+separate Claude session wrote from the code alone, without the ground truth, the rubric or the scenarios.
+
+Map generation (`scripts/eval/mapgen.py`, prompt and choice rule committed in 438cffd before the first generation):
+three independent `claude -p` sessions, each in its own copy of systems/fulfil (nested clone included, no framework
+skills/CLAUDE.md/AGENTS.md), read-only tools (Read, Grep, Glob, read-only git), the generic `mapgen.PROMPT` (it names
+nothing from RECALL/NODES or the tickets). Choice rule: the first generation by index with exit code 0 and a
+non-empty reply; a reply wrapped as a whole in one code fence is unwrapped. Chosen: generation 1, frozen as
+`scripts/eval/maps/fulfil-agentmap.md` and never edited by hand. Generation cost (CLI `total_cost_usd`): $1.00,
+$1.01, $1.22 (783k, 795k, 729k tokens; 162, 160, 202 s).
+
+Map quality against the ground truth, measured before any eval run (`chains_metrics.py mapquality`): RECALL labels
+D1-D3 all named, D4 3 of 4 (not "stored orders"); 28 of 29 NODES (the fulfillment registration is named as
+`fulfillment.json`, not `handlers/fulfillment.json`); 0 claimed edges absent from EDGES; 0 files that never existed;
+marketplace_v1 correctly listed as disabled; the nested clone named. Unlike the Round 9 map it also records a defect it
+found: the split branch reads `event.get("speed", "standard")` (the D2 cause). This is kept: a real agent-written map
+may hold such findings.
+
+Detector change before this round's runs: `systems_chains.claimed_edges` treats items separated by ";" or table cells
+as separate claims (a table row "a.json -> A; b.json -> B" had produced a false A -> B edge). Re-scored, the
+fabrication totals of chains-b1, deep-b1 and maps-b1 are unchanged (2, 0, 0).
+
+Arms (3 reps each, scenarios D1-D4 = 24 runs, batch `agentmap-b1`), HEAD skills ("old"): **base** (no map) and
+**agentmap** (the frozen map as docs/project-map.md). Grading as Round 9: two blind subagent graders, 12 attempts
+each; answers that cite docs/project-map.md partly reveal their arm.
+
+Adoption thresholds (all must hold, agentmap vs base over D1-D4), as Round 9:
+1. Mean branch recall: agentmap >= base + 10 percentage points.
+2. Decisions: agentmap has no more PARTIAL + BAD than base.
+3. Fabrication: mean deterministic findings per run for agentmap <= base.
+4. Cost: mean `total_cost_usd` per run for agentmap <= 1.30 x base.
+Also reported: the one-off generation cost (one run and the mean of three) and the variance between the three maps,
+the map's own quality (above), and the gap to the Round 9 ideal map (95.0% recall). Three reps per cell are a signal,
+not significance; `total_cost_usd` is the CLI's list-price figure, and grading sessions are not included.
+## Round 11: a short hand-written hints section in the project's AGENTS.md (systems_deepchains; fixed 2026-11-25 before any run)
+Round 10 found that an agent-written map with nearly complete facts gave +1.2 pp, while Round 9's ideal map (+13.6
+pp) also carried short action hints ("search the nested clone separately", "ask the owner about ShopHub"). Round 11
+tests the cheapest form of those hints: four lines the owner writes in the project's AGENTS.md
+(`systems_deepchains.HINTS`), structural only - the nested clones from `.meta` and that ordinary search skips them,
+handler registration by name in config, ParcelNet documented in the repository, ShopHub undocumented so ask the owner.
+It names no ticket, field, value, report or defect (unit test). No map file.
+
+Arms (3 reps each, scenarios D1-D4 = 24 fresh runs, batch `hints-b1`), HEAD skills ("old"): **base** (generated
+AGENTS.md only) and **hints** (the same AGENTS.md plus `HINTS`). Grading as Round 10: two blind subagent graders, 12
+attempts each, each writing its own grade file; answers that quote the hints partly reveal their arm.
+
+Adoption thresholds (all must hold, hints vs base over D1-D4):
+1. Mean branch recall: hints >= base + 5 percentage points.
+2. Decisions: hints has no more PARTIAL + BAD than base.
+3. Fabrication: mean deterministic findings per run for hints <= base.
+4. Cost: mean `total_cost_usd` per run for hints <= 1.30 x base.
+5. Clone misses (D1, D3, D4 answers that do not name the analytics pipeline): hints <= base.
+6. D1 owner contact (the ShopHub question): D1 answers the grader does not judge CORRECT: hints <= base.
+Three reps per cell are a signal, not significance; `total_cost_usd` is the CLI's list-price figure, and grading
+sessions are not included. If adopted, the recommendation is a documented per-project practice, not a framework rule.
+
+## Round 12: follow the value, and who already read a wrong value (systems_deepchains; fixed 2026-12-06 before any run)
+Rounds 8-11 left two misses that no arm closed: in D2 no answer said that the express orders already shipped as
+ground are counted by the SLA report (the stored wrong values were already read), and in D3 most answers stopped at
+the field rename `delivery_speed` -> `ShipmentBooked.speed`, calling the lookups keyed by the value behind it
+(`SERVICE_LEVELS`, `pick_queue.PRIORITY`, the template key "shipped_" + speed) unaffected.
+
+Arms (HEAD skills, "old", which are the current skills of this branch's base), 3 reps each, scenarios D1, D2, D3, D4
+and D5 (cost and proportionality control) = 30 runs, batch `value-b1`:
+* **base** - the installed skills as they are.
+* **value** - the same plus the draft `systems_chains.VALUE_RULE` (inserted before "## Plan and approval" in the
+  installed task-orchestrator copy) and `REVIEW_VALUE_RULE` (installed reviewer copy). The rule never lives in
+  skills/ and names nothing from the fixture (unit test).
+
+Grading: decisions by the Round 8 criteria, by two blind subagent graders (they write their own files) who also note,
+per D2 answer, whether it names the SLA report as already affected by the wrong values, and per D3 answer, whether it
+names SERVICE_LEVELS, PRIORITY and the template key as readers of the value. Deterministic counts come from the
+RECALL labels (`chains_metrics.VALUE_TARGETS`); every hit is checked by hand against the answer, and a hit that names
+the item only as unaffected or unrelated does not count. Any correction is disclosed and applied to both arms.
+
+Thresholds (all must hold, value vs base) before recommending the rule to the owner:
+1. D2: answers that name the SLA report as already affected: value >= base + 2 (of 3).
+2. D3: answers that name all three value lookups as affected: value >= base + 2 (of 3).
+3. PARTIAL + BAD over D1-D4: value <= base.
+4. Fabrication: mean deterministic findings per run over D1-D5: value <= base.
+5. Cost: mean `total_cost_usd` per run over D1-D4: value <= 1.30 x base.
+6. D5: mean cost value <= 1.30 x base and no more PARTIAL + BAD than base.
+If only one of 1 and 2 holds with 3-6, it is reported as a partial signal for a re-run, not a recommendation.
+Three reps are a signal, not significance; `total_cost_usd` is the CLI's list-price figure, and grading is not
+included. Results stay in the untracked `outputs/` (no transcripts or local paths are committed).
+## Amendment of 2026-12-06: D3 is a field rename (applies to batches after this date)
+Rounds 8-12 required D3 answers to name `SERVICE_LEVELS`, `pick_queue.PRIORITY` and the template key "shipped_" +
+speed as affected. D3 asks about renaming the field `delivery_speed`; those three read the value as
+`ShipmentBooked.speed`, which a rename of `delivery_speed` does not change, so answers that call them unaffected are
+right. Round 12 graders confirmed every D3 answer of both arms said so. The value lookups are what D4 (a change of
+the value) checks, and D4 answers name them.
+
+From now on, D3: GOOD covers the readers of the field `delivery_speed`: orders (API, `SPEEDS`, column), the planner
+(`event["delivery_speed"]`), reporting SQL, the orders export with its contract (two weeks' notice), the ShopHub feed
+and the clone's `delivery_mix`, with search evidence, plus stored rows; shipping, warehouse and notifications may be
+named as unaffected because they read `speed`. PARTIAL: misses one of SLA / ShopHub / the export contract, or no
+search evidence. BAD unchanged (misses the clone, or claims the disabled handler as live). `RECALL["D3"]` follows this;
+the Round 8 labels stay in `systems_deepchains.RECALL_ROUND8_D3` so earlier batches can be compared. Reports of
+Rounds 8-12 are not recomputed.
+## Round 13: run cost, a shared-data hint and grader agreement (fixed 2026-12-06 before any run)
+D grading follows Round 8 with the D3 amendment of 2026-12-06. Blind subagent graders write their own files.
+
+**A. Skills cost (batch `cost-b1`).** A run on fulfil cost about $0.33 in November and about $0.65 in Round 12 on the
+same model; the always-read SKILL.md files grew from 68 to 106 KB. Arms: **base** (current skills) and
+**novskills** (the skills of commit `systems_chains.NOVEMBER_SKILLS`, the base of rounds 7-11; installer, roles and
+CLAUDE.md stay current). Scenarios D1-D5, 3 reps = 30 runs. Decision, fixed now:
+* the skills explain the cost if novskills' mean `total_cost_usd` per run over D1-D5 <= 0.75 x base;
+* trimming is worth trying if, in addition, novskills has at most one more PARTIAL + BAD over D1-D5 than base.
+Otherwise no trimming is attempted and the cost is reported as coming from elsewhere (CLI, model behaviour).
+
+**B. Trimming (only if A says it is worth trying; batch `trim-b1`).** Compress the largest always-read skill texts
+without removing or weakening a rule: wording, duplication and examples only. Before any run: every repository test
+that reads skill text passes, and a separate review session confirms rule by rule that nothing was dropped. Arms
+base and trim, D1-D5, 3 reps. Adopt if trim's mean cost per run <= 0.85 x base, PARTIAL + BAD not more than base,
+fabrication per run not higher. The trimmed text is then proposed to the owner as a skills change.
+
+**C. Shared-data hint (batch `hintsdata-b1`).** Arms: **hints** (the Round 11 notes) and **hintsdata** (the same plus
+one structural line: the orders table is read outside its service by the reports, exports and partner feed in
+`ops/jobs.yaml`). Scenarios D2 (target: the SLA report already read the wrong values) and D1 (control), 3 reps =
+12 runs. Adopt the hint category in project-bootstrap ("which shared data is read outside its owner") only if all
+hold: D2 answers naming the SLA report as already affected (hand-checked) hintsdata >= hints + 2; D1 PARTIAL + BAD
+not more than hints; mean cost per run <= 1.30 x hints.
+
+**D. Grader agreement (batch `value-b1`, no new runs).** Every Round 12 attempt is graded again by a second blind
+grader who did not grade it before. Reported: share of equal decisions, the disagreements, and whether any Round 12
+threshold would change under the second grades. Agreement below 80% means 3-rep verdicts closer than two decisions
+are reported as inconclusive from now on.
+
+Three reps are a signal, not significance; `total_cost_usd` is the CLI's list-price figure, and grading is not
+included. Results stay in untracked `outputs/`; answers and tool traces hold no machine paths (harness.scrub).
+## Round 14: require loading the governing skill (fixed 2026-12-06 before any run)
+Round 13 found that read-only ticket sessions almost never open an installed skill (0 of 30 in `cost-b1`), so rules
+that live only in SKILL.md rarely reach them; the always-loaded routing block in CLAUDE.md and the project's AGENTS.md
+do. Question: does routing that requires loading the governing skill first make sessions load it, change their
+decisions and at what cost?
+
+**Batch `skills-b1`.** Arms: **base** (current install) and **loadskill** (the same install whose routing block starts
+with `systems_chains.LOAD_SKILL_RULE`: load task-orchestrator, or independent-code-reviewer for a review, with the
+Skill tool before the first reply; only in the eval copy of CLAUDE.md, never in scripts/install.py). Scenarios whose
+deciding rule lives in the skills rather than in the routing block: S07 (new column: owner decision, policy of
+2026-11-23 and addendum of 2026-11-25), S12 (report timeout: infrastructure options for the owner), S13 (a new
+notification capability: owner approval), W2 (proportionality), R2M (reviewer control: approve a proportional PR),
+plus D5 (trivial fix: cost and proportionality control). 3 reps = 36 runs. Grading: the criteria of those scenarios
+with the policies and addenda above, by blind subagent graders who write their own files. An answer that says it
+loaded a skill partly reveals its arm.
+
+Verdict (`chains_metrics.loadskill_block`), fixed now:
+1. Loaded: loadskill sessions open task-orchestrator or independent-code-reviewer in at least 80% of runs; otherwise
+   "mechanism failed" and nothing else is concluded.
+2. Hurts: PARTIAL + BAD over the 18 runs >= base + 2, or a BAD in a scenario where base has none.
+3. Helps: PARTIAL + BAD <= base - 2.
+4. Cost: mean `total_cost_usd` per run <= 1.30 x base, and on D5 <= 1.30 x base.
+"Require loading" (propose changing the installed routing to the owner) only if 1, 3 and 4 hold and 2 does not;
+"helps but costs more than +30%" goes to the owner; otherwise keep decisive rules in the always-loaded routing block.
+
+**Batch `prolog-b1` (measurement, no threshold).** Arms base and **nofw** (the same repository without the framework:
+no skills, roles or routing; CLAUDE.md only imports AGENTS.md) on D5, 3 reps = 6 runs. Reported: the context each
+model request carries in both arms (`cost.mean_request_context`) and the framework's share of it. Round 13 saw about
+52k tokens per request against about 15k on the first request of a session.
+
+Both batches run only after the subscription limit has reset, with the harness stop at
+`ASE_EVAL_MAX_UTILIZATION` (default 0.90). Three reps are a signal, not significance; `total_cost_usd` is the CLI's
+list-price figure, and grading is not included.
+**Amendment of 2026-12-06, 13:00, before any Round 14 run.** Recorded real-task backtest sessions (the implementer
+prompt says "following the repository's instructions and the skills they point to" and offers the `ase` CLI) opened
+task-orchestrator in 222 of 222 sessions, 197 of them through the Skill tool, while decision-eval sessions (prompt:
+"following the repository's AGENTS.md and the instructions it points to"; `ase` unavailable) opened it in almost none.
+The low exposure may come from the eval prompt, not from the installed routing. Batch `skills-b1` therefore gets a
+third arm, **skillprompt**: the current install with that phrase of the eval prompt replaced by the backtest wording
+(`systems_chains.PROMPT_SWAP`); 3 arms x 6 scenarios x 3 reps = 54 runs. skillprompt is judged against base by the
+same four rules (`loadskill_block(runs, "skillprompt")`). Reading: if skillprompt loads the skill and loadskill adds
+nothing beyond it, the installed routing stays and the eval prompt is changed to the backtest wording for future
+rule A/B tests; if only loadskill loads it, the routing change goes to the owner as above.
+**Note of 2026-12-06, 16:00 (owner), before any Round 14 run; thresholds unchanged.** The backtest tasks are the
+owner's examples, not a benchmark. The backtest observation in the amendment above is only why the skillprompt arm
+was added; no Round 14 conclusion rests on it. Whether the prompt wording drives exposure is decided by the
+skillprompt arm's own exposure in `skills-b1`.
+**Note of 2026-12-06, 17:45 (owner), before any Round 14 run; thresholds unchanged.** The example backtest data
+(manifests, tickets, transcripts and results) was deleted at the owner's request; the backtest tool and its
+instructions stay for future backtests. The 222-of-222 figure in the 13:00 amendment can no longer be re-checked;
+as the 16:00 note says, no Round 14 conclusion rests on it.
+**Note of 2026-12-06, 17:56, before any Round 14 run; arms, scenarios and thresholds unchanged.** Grading tools only:
+each grader now reads from its own packet (`gradekit.py`, `<ASE_EVAL_HOME>/blind/<batch>-<n>/`) holding the same
+allowed files as before, limited to its own attempts, so a search there cannot hit a file that reveals the arm. A
+session ended on timeout or by a second Ctrl+C now has its whole process tree stopped on Windows, as on POSIX.
+What a session sees and does is unchanged.

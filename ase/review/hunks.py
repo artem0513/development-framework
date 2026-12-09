@@ -4,10 +4,12 @@ The engine is language-agnostic: categories are found by line patterns and path 
 project can tune in `.devframework/config.toml` under `[change_justification]`. Detection only
 decides which hunks need an owner approval in the change ledger, which add a file, a registration or a
 global handler (each needs an implements chain), which introduce a value, a condition over members of a known set,
-defensive code or a task-named member of a shared helper, or change a failure line (each needs a search record) and
-which repeat such a value or condition in several files; it never approves anything.
+defensive code or a task-named member of a shared helper (each needs a search record), which change an existing
+function or a failure line (each needs the complete list of its callers) and which repeat such a value or condition
+in several files; it never approves anything.
 A false positive is resolved by an approval or by tuning the project patterns, never by a skip.
 """
+import bisect
 from collections import Counter
 import difflib
 import fnmatch
@@ -599,6 +601,38 @@ def _span(lines, name, definitions):
     return range(len(lines))
 
 
+def _openings(lines, definitions):
+    """(line indices, (name, indent) per index) of the lines that open a definition, read once per file."""
+    found = [(index, next(iter(names)), _indent(line)) for index, line in enumerate(lines)
+             for names in [_definitions(definitions, [line])] if names]
+    return [row[0] for row in found], [(row[1], row[2]) for row in found]
+
+
+def _unit_at(lines, openings, index):
+    """The definition a line opens or sits in (as `_enclosing` finds it), from the file's openings."""
+    starts, rows = openings
+    position = bisect.bisect_right(starts, index)
+    if position and starts[position - 1] == index:
+        return rows[position - 1][0]
+    depth = _indent(lines[index])
+    for name, indent in reversed(rows[:position]):
+        if indent < depth:
+            return name
+    return None
+
+
+def _changed_units(hunk, old, new, existing, new_inside, openings):
+    """Existing functions or methods whose lines this hunk changes or removes: their callers may see another result."""
+    units = set()
+    for tag, i1, i2, j1, j2 in hunk['opcodes']:
+        if tag == 'equal':
+            continue
+        for lines, found, indices in ((old, openings[0], range(i1, i2)),
+                                      (new, openings[1], (j for j in range(j1, j2) if j not in new_inside))):
+            units.update(filter(None, (_unit_at(lines, found, index) for index in indices)))
+    return sorted(units & existing)
+
+
 def _call_site(new, name, inside, within=None):
     """Index of the first call of the named helper outside new definitions (within the given lines), or None."""
     call = re.compile(r'\b' + re.escape(name) + r'\s*\(')
@@ -631,6 +665,10 @@ def categorize(hunks, patterns, *, new_file=False, before=None, after=None):
     failing, unfailing = new_failures - old_failures, old_failures - new_failures
     definitions = patterns['definitions']
     old_definitions = set(_definitions(definitions, old_lines))
+    from ..ci_check import TEST_PATH
+    production = not (exempt_conditions or new_file or TEST_PATH.search(hunks[0]['path']))
+    new_inside = _new_definition_lines(old_lines, new_lines, definitions) if production else {}
+    openings = (_openings(old_lines, definitions), _openings(new_lines, definitions)) if production else None
     # A word the helper's path or existing text uses names its scope; any other word in a new member's name is new.
     helper = not exempt and any(fnmatch.fnmatchcase(hunks[0]['path'], glob) or fnmatch.fnmatchcase('/' + hunks[0]['path'], glob)
                                 for glob in patterns.get('helper_files', ()))
@@ -693,6 +731,14 @@ def categorize(hunks, patterns, *, new_file=False, before=None, after=None):
         hunk['helper_names'] = {name: words for name, words in (
             (name, sorted(identifier_words(name) - scope))
             for name in (_definitions(definitions, added) if helper else ()) if name not in old_definitions) if words}
+        hunk['changed_units'] = _changed_units(hunk, old_lines, new_lines, old_definitions, new_inside,
+                                               openings) if production else []
+        # Where the changed functions are declared now (1-based lines) and which of them the change removes: a search
+        # that finds only these lines names no caller, and only a removal leaves a search with no current place.
+        starts, rows = openings[1] if production else ([], [])
+        hunk['unit_lines'] = sorted(starts[index] + 1 for index, (name, _) in enumerate(rows)
+                                    if name in hunk['changed_units'])
+        hunk['removed_units'] = sorted(set(hunk['changed_units']) - {name for name, _ in rows})
         hunk['failure_lines'] = [] if exempt_conditions or new_file else [
             line.strip() for lines, counted in ((hunk['removed'], unfailing), (hunk['added'], failing))
             for line in lines if _matches(failure, [line]) and _without_messages(patterns, line) in counted]

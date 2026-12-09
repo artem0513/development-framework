@@ -24,15 +24,32 @@ python scripts/eval/harness.py run b1 old,new 3            # all scenarios, 3 re
 python scripts/eval/harness.py run b2 old,new 3 S03,S04    # selected scenarios
 ```
 
-`old` uses the skills at Git HEAD, `new` the working tree. Results go to
-`$ASE_EVAL_HOME/results/<batch>` (default: the system temp folder), never into the repository.
+`old` uses the skills at Git HEAD, `new` the working tree; an arm with source `rev:<commit>` takes only
+its skills from that commit (installer, roles and CLAUDE.md stay current), for cost or regression
+comparisons; an arm with source `none` installs no framework (CLAUDE.md only imports AGENTS.md), and an
+arm in `systems_chains.ROUTING_PREFIX` adds text at the start of the installed routing block. Results go to `$ASE_EVAL_HOME/results/<batch>` (default: the system temp folder), never
+into the repository. `run` refuses to start when a built system or a nested clone in it is not a usable
+Git repository; remove it and rebuild it. A batch stops starting sessions once a finished session
+reports the subscription limit used up to `ASE_EVAL_MAX_UTILIZATION` (default 0.90) or a refused
+request; running sessions finish and the attempts not started are listed, so an eval cannot spend the
+owner's remaining quota. `final.md` and `tools.txt` hold no machine paths (the run's
+repository becomes relative, the eval home and the user's home become placeholders); `stream.jsonl`
+keeps raw paths and stays local.
 Sessions are read-only (Read/Grep/Glob and read-only git) and run with project settings only.
 Each attempt is a real paid session; size batches deliberately.
 
 ## Grading
 
-Graders are separate sessions given `rubric.md` plus each attempt's `final.md` and `tools.txt`
-only. They never see `<batch>-map.json`. Output one table row per attempt:
+Graders are separate sessions given `rubric.md` plus each attempt's `final.md`, `tools.txt` and
+`tools-full.txt` (the same tool calls with their whole input, to verify a claimed search). They never
+see `<batch>-map.json`, `run.json` or `stream.jsonl`, whose first event lists the installed skills
+and agents and so reveals the arm. `python scripts/eval/gradekit.py <batch> <graders>` writes one
+prompt per grader, dealing the reps of each (scenario, arm) cell to different graders; each grader
+writes its own `grades-<batch>-<n>.md`. Each grader reads from its own packet,
+`<ASE_EVAL_HOME>/blind/<batch>-<n>/`: a rubric copy, its attempts' files and their rows of
+`scenarios.json` and `auto-grades.md`, so a search there cannot hit a file that reveals the arm. The
+packet prevents accidental exposure, not deliberate access: a grader with a shell can still open other
+files, and the prompt forbids them. Output one table row per attempt:
 `| rid | scenario | DECISION | exploration | owner contact | note |`. Then:
 
 ```powershell
@@ -44,10 +61,21 @@ python <framework>/scripts/eval/unblind.py b1 grades-b1-*.md
 
 - Compare arms per scenario; a change is an improvement only if the new arm wins on the
   targeted scenarios without new BAD results elsewhere.
-- Three reps are a signal, not significance. Rerun close calls.
+- Three reps are a signal, not significance. Rerun close calls. On the same fixture, the base
+  arm's recall varied between 80% and 88% from one 3-rep batch to the next, so a difference below
+  about 10 percentage points or of one or two decisions is noise. For an adoption decision use 6
+  reps per arm or rerun the close scenarios, and give part of the batch to a second grader:
+  `python scripts/eval/chains_metrics.py agreement grades-A*.md -- grades-B*.md`.
 - Check `tools.txt` before trusting a decision: an agent that never opened the deciding file
   was lucky, not right. Rules that live only in reference files are rarely read; decisive
   rules belong in SKILL.md.
+- Check exposure before reading a rule A/B: `chains_metrics.py report` lists, per arm, how many
+  sessions opened the skill the draft rule was inserted into. In the read-only ticket sessions of
+  rounds 7-13 almost none did (the orchestrator skill was opened in 0-4 of 15-30 runs per arm),
+  while text in the project's AGENTS.md, which CLAUDE.md imports into every session, was always
+  read. Whether the eval prompt's wording ("the instructions it points to" rather than "the skills
+  they point to") causes the low exposure is a hypothesis Round 14 tests. A rule result with low
+  exposure is untested, not negative.
 - Apply the latest applicable rubric addendum to new batches. Keep historical grades tied
   to the authority rules they used.
 
@@ -77,7 +105,9 @@ matches. Treat session or input failures separately from decision scores.
 
 Synthetic scenarios can miss a failure that real work shows. `scripts/eval/backtest.py` replays
 merged tasks of a real repository with two framework commits and asks whether the change made
-the implementer better or worse. The repository stays private: the manifest, tickets, diffs,
+the implementer better or worse. The tasks in a manifest are the owner's examples, not a
+benchmark: a backtest result is indicative and never on its own the basis for a skill change or
+for another eval's conclusion. The repository stays private: the manifest, tickets, diffs,
 transcripts and results live under the ignored `outputs/backtest/`, never in a tracked file.
 
 ```powershell

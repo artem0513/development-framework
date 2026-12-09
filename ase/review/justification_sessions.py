@@ -6,8 +6,8 @@ the implementer's reasoning.
 - The blind reader explains each hunk from the ticket alone: a requirement or `cannot justify`
   (restructuring the ticket does not ask for included). The gate compares that with the ledger.
 - The ticket-author view asks the most uncomfortable questions; each needs an answer grounded in
-  the questioned hunk's requirement or an owner approval (`ase task author-answers`). Questions and
-  answers go into the final report.
+  the questioned hunk's requirement or an owner approval, with the `path:line` evidence that settles
+  it (`ase task author-answers`). Questions and answers go into the final report.
 - The complexity validator gets the script's list of new things, searches the codebase for an
   existing mechanism that does the same, and flags workarounds and pattern gaps.
 - All three ask whether the codebase owner would expect a value or rule to live, or be enforced,
@@ -38,6 +38,8 @@ PATTERN_GAPS = ('value hardcoded or repeated where the codebase has a configurat
 # The extension starts with a letter, so a ratio such as "1.5:1" is no citation.
 PATTERN_CITATION = re.compile(r'[\w.\\/-]+\.[A-Za-z]\w*:\d+')
 MAX_QUESTIONS = 5
+# An answer cites the few lines that settle its question; a longer list is a scan, not an answer.
+MAX_EVIDENCE = 10
 MAX_FIELD_CHARACTERS = 1000
 MAX_HUNK_LINES = 400
 WITHHELD = ('Validation pass: the plan, proposal, change ledger, implementation notes and earlier verdicts are '
@@ -228,8 +230,11 @@ def _grounded(store, grounds, requirement_ids, ledger):
     return grounds is not None and _approval_problem(store, grounds) is None
 
 
-def author_gate(store, contract, task_id, receipt, entries):
-    """(blocked reasons, question-and-answer rows for the final report)."""
+def author_gate(store, contract, task_id, receipt, entries, versions=None):
+    """(blocked reasons, question-and-answer rows for the final report). An answer is grounded in the questioned hunk's
+    requirement or an owner approval and shows its evidence: `path:line` citations of lines that exist (checked
+    against `versions`, the current and base source, when given)."""
+    from .tracing import cites, missing_citations
     questions = [row for row in (_payload(receipt).get('author_questions') or []) if isinstance(row, dict)]
     record = read_record(store.db, ANSWERS_KIND, task_id)['payload'] or {}
     answers = record.get('answers', []) if record.get('receipt_sha256') == hash_value(receipt) else []
@@ -240,28 +245,46 @@ def author_gate(store, contract, task_id, receipt, entries):
         answer = by_index.get(index)
         grounds = (answer or {}).get('grounds')
         grounded = _grounded(store, grounds, requirement_ids, _ledger_reason(entries, question.get('hunk_id')))
+        evidence = (answer or {}).get('evidence')
+        cited = isinstance(evidence, list) and bool(evidence) and all(
+            cites(item) for item in evidence)
+        missing = [item for text in evidence for item in missing_citations(text, *versions)] if cited and versions else []
         report.append({'question': question.get('question'), 'hunk': question.get('hunk_id'),
-                       'answer': (answer or {}).get('answer'), 'grounds': grounds})
+                       'answer': (answer or {}).get('answer'), 'grounds': grounds, 'evidence': evidence})
         if not answer or not grounded:
             blocked.append('Ticket-author view: question ' + str(index) + ' on hunk ' + str(question.get('hunk_id'))
                            + ' needs an answer grounded in the ledger reason of that hunk or an owner approval, '
                            'or remove the hunk: ' + str(question.get('question'))[:300])
+        elif not cited or missing:
+            blocked.append('Ticket-author view: the answer to question ' + str(index) + ' shows no evidence'
+                           + (' (cited lines do not exist: ' + ', '.join(missing[:5]) + ')' if missing else '')
+                           + ': first try to prove the question right, then cite the code that settles it as path:line '
+                           'in evidence, or remove the hunk')
     return blocked, report
 
 
 def record_answers(store, task_id, stage_id, value):
     """Store the implementer's answers to the current ticket-author questions."""
     from ..state import text
+    from .tracing import cites
     receipt = read_record(store.db, 'verification_justification', key(task_id, stage_id, AUTHOR))['payload']
     if not receipt:
         raise ValueError('No ticket-author questions recorded; run verification first')
     if not isinstance(value, dict) or set(value) != {'answers'} or not isinstance(value['answers'], list):
         raise ValueError('Author answers are {"answers": [{"question": n, "answer": ..., "grounds": "Rk" '
-                         'or owner approval}]}')
+                         'or owner approval, "evidence": ["path:line what it shows", ...]}]}')
     for row in value['answers']:
-        if not isinstance(row, dict) or set(row) != {'question', 'answer', 'grounds'} or type(row['question']) is not int:
-            raise ValueError('Each author answer needs question (its number), answer and grounds')
+        if (not isinstance(row, dict) or set(row) != {'question', 'answer', 'grounds', 'evidence'}
+                or type(row['question']) is not int):
+            raise ValueError('Each author answer needs question (its number), answer, grounds and evidence')
         text(row['answer'], 'author answer', limit=MAX_FIELD_CHARACTERS)
+        evidence = row['evidence']
+        if (not isinstance(evidence, list) or not 1 <= len(evidence) <= MAX_EVIDENCE
+                or not all(cites(item) for item in evidence)):
+            raise ValueError('Author answer evidence lists 1 to ' + str(MAX_EVIDENCE) + ' items, each citing the '
+                             'code that settles the question as path:line')
+        for item in evidence:
+            text(item, 'author answer evidence', limit=MAX_FIELD_CHARACTERS)
         grounds = row['grounds']
         if not ((isinstance(grounds, str) and grounds.strip()) or (isinstance(grounds, dict) and set(grounds) == {'ref', 'quote'})):
             raise ValueError('Author answer grounds are a requirement id, prompt:<id> or {"ref": ..., "quote": ...}')

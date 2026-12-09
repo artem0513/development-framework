@@ -378,7 +378,7 @@ def validate_contract_v2(value):
         if 'intent' in c:
             validate_intent(c['intent'])
         elif has_software(c) and c.get('change_justification'):
-            raise ValueError('change_justification requires intent: problem, requirements R1..Rn and unchanged, '
+            raise ValueError('change_justification requires intent: problem, requirements R1..Rn, unchanged and trace, '
                              'recorded before implementation')
     if 'context_transport' in c:
         from .protocol import validate_transport_policy
@@ -578,7 +578,10 @@ class TaskService:
             c = validate_contract_v2(c)
         payload = {"task_id": task_id, "state": "DRAFT", "contract": c, "contract_hash": hash_value(c),
                    "proposal_hash": None, "approved_stage_ids": [], "created": now()}
+        trace_warning = None
         if parent:
+            # Inherited approval skips propose, so the traced path is checked here.
+            trace_warning = self._traced(c)
             payload.update(state="READY", parent_proposal_hash=parent["proposal_hash"],
                            proposal_hash=hash_value({"parent_proposal_hash": parent["proposal_hash"], "contract_hash": hash_value(c)}),
                            approved_stage_ids=[s["id"] for s in c["stages"]], inherited_approval=True)
@@ -587,12 +590,30 @@ class TaskService:
             self._save(payload, 0)
             write_record(db, "execution_plan", task_id, {"checks": c["evidence"], "plan_hash": hash_value(c["evidence"])}, expected_revision=0)
             write_record(db, "task_version", task_id + ":1", payload, expected_revision=0)
+        notes = {"trace_warning": trace_warning} if trace_warning else {}
         if parent and has_software(c):
             # An inherited approval is an approval: native edits after it must stay outside the baseline.
             warning = self._approval_baseline(task_id, c)
             if warning:
-                return {**self.snapshot(task_id), "baseline_warning": warning}
-        return self.snapshot(task_id)
+                notes["baseline_warning"] = warning
+        return {**self.snapshot(task_id), **notes} if notes else self.snapshot(task_id)
+
+    def _traced(self, contract, task_id=None):
+        """A software plan with change justification rests on its traced path: recorded, and checked against the base
+        it describes before the plan is approved. Returns a warning when that base cannot be read here."""
+        if not (has_software(contract) and contract.get("change_justification") and "intent" in contract):
+            return
+        from .review.justification import base_versions, require_trace, trace_problems
+        require_trace(contract["intent"])
+        try:
+            current, base = base_versions(self.store, contract, task_id)
+        except (ValueError, OSError) as error:
+            # No readable base here (not a Git checkout, an unknown base ref): the gate checks the trace later.
+            return "trace not checked before approval (" + str(error)[:200] + "); the gate checks it on the diff"
+        problems = trace_problems(contract["intent"], base, current)
+        if problems:
+            raise ValueError("; ".join(problems) + " (`ase task find TASK --query ...` prints the places as the gate "
+                             "finds them)")
 
     def _save(self, payload, expected_revision):
         db = self.store.db
@@ -800,6 +821,7 @@ class TaskService:
         _validate_design_fields(proposal)
         from .lead_review import validate_intent_text
         validate_intent_text(proposal, "proposal", limit=200000)
+        trace_warning = self._traced(self.snapshot(task_id)["contract"], task_id)
         with transaction(self.store.db) as db:
             task = self.snapshot(task_id)
             validate_mixed_mapping(task["contract"])
@@ -821,7 +843,7 @@ class TaskService:
             if task["revision"] != expected_revision:
                 raise ValueError("Stale task revision; reload and reconcile")
             if proposal_hash == task["proposal_hash"]:
-                return task
+                return {**task, "trace_warning": trace_warning} if trace_warning else task
             if task['contract'].get('lead_review'):
                 from .lead_review import archive_approved_intent
                 archive_approved_intent(self.store, task)
@@ -832,7 +854,8 @@ class TaskService:
             write_record(db, "approval", task_id, None, expected_revision=previous["revision"])
             append_event(db, task_id + ":proposal:" + str(expected_revision + 1), "proposal", task_id,
                          {"proposal_hash": payload["proposal_hash"], "stage_ids": stages})
-        return self.snapshot(task_id)
+        task = self.snapshot(task_id)
+        return {**task, "trace_warning": trace_warning} if trace_warning else task
 
     def approve(self, task_id, *, proposal_hash, user_message_ref, approved_stage_ids, owner_preapproved=False):
         text(user_message_ref, "approval user_message_ref", limit=2000)

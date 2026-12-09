@@ -19,7 +19,33 @@
       "messages",
       "signatures",
       "shared_files"
-    ]
+    ],
+    "trace": {
+      "path": [
+        "src/feature.py:12 Replace with what happens to the data at this line; one step per line, from the entry point to the consumer."
+      ],
+      "entry_points": {
+        "query": [
+          "Replace with the search that finds every caller of the code you will change (ase task find TASK --before --query ...)."
+        ],
+        "places": [
+          {
+            "at": "src/feature.py:12",
+            "effect": "requested",
+            "why": "Replace with why; list every place the search finds, each with effect requested, unchanged, changed (outside the ticket's flow) or unrelated."
+          }
+        ]
+      },
+      "consumers": {
+        "query": [
+          "Replace with the search that finds every user of the result."
+        ],
+        "places": []
+      },
+      "unverified": [
+        "Replace with what you could not check (clients in other repositories, stored data), or leave the list empty."
+      ]
+    }
   },
   "scope": {
     "resources": [

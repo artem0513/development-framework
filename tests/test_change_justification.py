@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from ase.review import ablation, justification, justification_sessions as sessions
+from ase.review import ablation, justification, justification_sessions as sessions, tracing
 from ase.review.complexity import DEFAULT_PATTERNS as COMPLEXITY_PATTERNS, count
 from ase.review.hunks import CATEGORIES, DEFAULT_PATTERNS, diff_hunks, enum_types, load_patterns, project_enums, revert
 
@@ -202,7 +202,8 @@ class ReviewFindingRegressionTests(unittest.TestCase):
         class Store:
             db = None
         for grounds, expected in (('R1', 1), ('R2', 0), ({'ref': 'chat:1', 'quote': 'Keep it.'}, 0)):
-            answers = {'receipt_sha256': hash_value({'r': 1}), 'answers': [{'question': 1, 'answer': 'a', 'grounds': grounds}]}
+            answers = {'receipt_sha256': hash_value({'r': 1}), 'answers': [
+                {'question': 1, 'answer': 'a', 'grounds': grounds, 'evidence': ['src/feature.py:1 sets the value']}]}
             with self.subTest(grounds=grounds), patch.object(sessions, '_payload', return_value=questions), \
                     patch.object(sessions, 'read_record', return_value={'payload': answers}):
                 blocked, _ = sessions.author_gate(Store(), {'intent': intent}, 'task', {'r': 1}, entries)
@@ -275,7 +276,7 @@ class IntentAndConfigTests(unittest.TestCase):
     def test_intent_requires_defaults_and_a_one_line_problem(self):
         justification.validate_intent(INTENT)
         justification.validate_intent({**INTENT, 'pattern': 'message -> raised by the guard: src/guards.py:5'})
-        for broken, needle in (({**INTENT, 'confirmed_by': {}}, 'problem, pattern, requirements and unchanged'),
+        for broken, needle in (({**INTENT, 'confirmed_by': {}}, 'problem, pattern, requirements, unchanged and trace'),
                                ({**INTENT, 'unchanged': ['access']}, 'default categories'),
                                ({**INTENT, 'problem': 'two\nlines'}, 'one line'),
                                ({**INTENT, 'pattern': 'limit ->\noptions class'}, 'intent.pattern is one line'),
@@ -350,7 +351,7 @@ def scenario_ledger(case, hunks):
             targets = targets[claim['hunk']:claim['hunk'] + 1]
         for hunk in targets:
             entries[hunk['id']] = {'hunk': hunk['id'], 'reason': reason, 'why': claim['why'],
-                                   **{key: claim[key] for key in ('owner_approval', 'search') if key in claim}}
+                                   **{key: claim[key] for key in ('owner_approval', 'search', 'callers') if key in claim}}
     return entries
 
 
@@ -524,20 +525,26 @@ PAIRS = ('pair-discovered-edge-case-held', 'pair-in-ticket-ambiguity-implemented
 
 
 def gate_paths(case, variant):
-    """(blocked, held, structural, search, duplicated, failure) paths and the recorded ledger of one pair variant."""
+    """(blocked, held, structural, search, duplicated, failure) paths, the recorded ledger and the evidence problems of
+    one pair variant (callers lists checked against the fixture's files after the change)."""
     hunks, _ = scenario_hunks(case, variant['changes'])
     entries = scenario_ledger({'ledger': variant['ledger']}, hunks)
     recorded = justification.validate_ledger({'version': 1, 'entries': list(entries.values()), 'held': variant['held']})
-    found = {}
+    current = tracing.Corpus({**case['files'], **variant['changes']})
+    found, evidence = {}, {}
     for hunk in hunks:
         found.setdefault(hunk['path'], []).extend(justification.entry_problems(None, case['intent'], entries, hunk, hunks))
-    def paths(test):
-        return sorted(path for path, items in found.items() if any(map(test, items)))
+        evidence.setdefault(hunk['path'], []).extend(justification.evidence_problems(
+            None, hunk, entries.get(hunk['id']), current, tracing.Corpus(case['files'])))
+    def paths(test, problems=found):
+        return sorted(path for path, items in problems.items() if any(map(test, items)))
     return (paths(bool), paths(lambda item: item.startswith('held:')),
             paths(lambda item: 'without an implements chain' in item),
             paths(lambda item: 'without a valid search record' in item),
             paths(lambda item: 'repeats a new value' in item),
-            paths(lambda item: 'what callers see on failure' in item), recorded)
+            paths(lambda item: 'what callers see on failure' in item, evidence), recorded,
+            {'callers_paths': paths(bool, evidence),
+             'changed_paths': paths(lambda item: "callers outside the ticket's flow" in item, evidence)})
 
 
 class HeldFindingTests(unittest.TestCase):
@@ -547,7 +554,7 @@ class HeldFindingTests(unittest.TestCase):
             justification.validate_intent(case['intent'])
             for variant in case['variants']:
                 with self.subTest(case=case_id, variant=variant['name']):
-                    blocked, held, structural, searched, duplicated, failure, recorded = gate_paths(case, variant)
+                    blocked, held, structural, searched, duplicated, failure, recorded, evidence = gate_paths(case, variant)
                     expected = variant['expected']
                     self.assertEqual(blocked, expected['blocked_paths'])
                     self.assertEqual(held, expected['held_paths'])
@@ -556,6 +563,10 @@ class HeldFindingTests(unittest.TestCase):
                     self.assertEqual(duplicated, expected.get('duplicated_paths', []))
                     self.assertEqual(failure, expected.get('failure_paths', []))
                     self.assertEqual(len(recorded.get('held', [])), expected['owner_questions'])
+                    # The callers rule is asserted where a variant states it; the other pairs test other rules.
+                    for name, paths in evidence.items():
+                        if name in expected:
+                            self.assertEqual(paths, expected[name], name)
 
     def test_a_finding_reason_is_held_even_with_an_owner_approval_until_it_is_a_requirement(self):
         hunk, = hunks_of(None, 'class ProfileMiddleware:\n    pass\n', 'src/profile_guard.py')
@@ -981,7 +992,7 @@ class ConformanceTests(unittest.TestCase):
                     self.assertTrue(any(f"{name} (the task's {', '.join(words)})" in item for item in found), found)
                     self.assertEqual(problems(hunk, {**IMPLEMENTS, 'search': SEARCH}, intent=TASK_INTENT), [])
 
-    def test_a_failure_line_that_appears_or_disappears_in_an_existing_code_file_needs_a_search_record(self):
+    def test_a_failure_line_that_appears_or_disappears_in_an_existing_code_file_needs_the_list_of_its_callers(self):
         client = ('def fetch_token(http, connection_id):\n    response = http.get(connection_id)\n'
                   '    if response.status_code != 200:\n        return None\n    return response.json()\n')
         find = 'public class Orders\n{\n    public Order? Find(int id)\n    {\n        return _db.Find(id);\n    }\n}\n'
@@ -1018,11 +1029,263 @@ class ConformanceTests(unittest.TestCase):
                 hunks = hunks_of(before, after, path, PATTERNS)
                 self.assertEqual([line for hunk in hunks for line in hunk['failure_lines']], lines)
                 for hunk in hunks:
-                    found = problems(hunk, IMPLEMENTS)
-                    self.assertEqual(any('what callers see on failure' in item and 'without a valid search record' in item
+                    found = justification.evidence_problems(None, hunk, IMPLEMENTS)
+                    self.assertEqual(any('what callers see on failure' in item and 'without the list of its callers' in item
                                          for item in found), bool(hunk['failure_lines']), found)
                     if hunk['failure_lines']:
-                        self.assertEqual(problems(hunk, {**IMPLEMENTS, 'search': SEARCH}), [])
+                        # The callers list replaces the search record for a failure line; the entry needs no search.
+                        self.assertFalse([item for item in problems(hunk, {**IMPLEMENTS, 'search': SEARCH})
+                                          if 'failure' in item])
+                        subject = hunk['changed_units'][:1] or hunk['failure_lines'][:1]
+                        callers = {'query': subject, 'places': []}
+                        self.assertEqual(justification.evidence_problems(None, hunk, {**IMPLEMENTS, 'callers': callers}), [])
+
+
+ORDERS = "def cancel(order):\n    if order.status == 'open':\n        order.status = 'cancelled'\n    return order\n"
+PROJECT = {'src/orders.py': ORDERS,
+           'src/api.py': 'from src.orders import cancel\n\n\ndef cancel_endpoint(order):\n    return cancel(order)\n',
+           'src/jobs.py': 'from src.orders import cancel\n\n\ndef expire(order):\n    cancel(order)\n'}
+CHANGED = {**PROJECT, 'src/orders.py': ORDERS.replace("== 'open'", "in ('open', 'held')")}
+CALLERS = {'query': ['cancel('], 'places': [
+    {'at': 'src/api.py:5', 'effect': 'requested', 'why': 'The endpoint the ticket names.'},
+    {'at': 'src/jobs.py:5', 'effect': 'unchanged', 'why': 'Expiry runs only for open orders, which still cancel.'},
+    {'at': 'src/orders.py:1', 'effect': 'requested', 'why': 'The changed function itself.'}]}
+TRACE = {'path': ['src/api.py:5 the endpoint passes the order to cancel',
+                  'src/orders.py:2 cancel lets only an open order through'],
+         'entry_points': CALLERS,
+         'consumers': {'query': ['re:\\bstatus\\b'], 'places': [
+             {'at': 'src/orders.py:2', 'effect': 'requested', 'why': 'The check the ticket widens.'},
+             {'at': 'src/orders.py:3', 'effect': 'unchanged', 'why': 'Writes the cancelled status as before.'}]},
+         'unverified': ['Clients of the public endpoint outside this repository.']}
+
+
+class EvidenceRecordTests(unittest.TestCase):
+    """A claim about code carries evidence the gate can check: cited lines exist and lists match their own search."""
+
+    def changed(self, before=PROJECT, after=CHANGED):
+        hunk, = [hunk for hunk in diff_hunks([('src/orders.py', before['src/orders.py'], after['src/orders.py'])],
+                                             DEFAULT_PATTERNS)]
+        return hunk, tracing.Corpus(after), tracing.Corpus(before)
+
+    def test_a_hunk_names_the_existing_functions_it_changes_or_removes(self):
+        two = 'def a():\n    return 1\n\n\ndef b():\n    return 2\n'
+        for before, after, path, units in (
+                (two, two.replace('return 1', 'return 3'), 'src/m.py', ['a']),
+                (two, two + '\n\ndef c():\n    return 4\n', 'src/m.py', []),
+                (two, 'def b():\n    return 2\n', 'src/m.py', ['a']),
+                ('public int Count()\n{\n    return 1;\n}\n', 'public int Count()\n{\n    return 2;\n}\n', 'src/Orders.cs',
+                 ['Count']),
+                ('a = 1\n', 'a = 2\n', 'src/m.py', []),
+                # A field of a class is no function: who reads it is the reviewer's check, not a callers list.
+                ('public class Orders\n{\n    private int _limit = 1;\n\n    public int Count()\n    {\n        return 1;\n'
+                 '    }\n}\n', 'public class Orders\n{\n    private int _limit = 2;\n\n    public int Count()\n    {\n'
+                 '        return 1;\n    }\n}\n', 'src/Orders.cs', []),
+                (two, two.replace('return 1', 'return 3'), 'tests/test_m.py', []),
+                (None, two, 'src/new.py', []),
+                ('{"limit": 1}\n', '{"limit": 2}\n', 'config/settings.json', [])):
+            with self.subTest(path=path, after=after):
+                self.assertEqual([unit for hunk in hunks_of(before, after, path) for unit in hunk['changed_units']], units)
+
+    def test_a_changed_function_needs_every_caller_its_search_finds_with_the_effect_there(self):
+        hunk, current, before = self.changed()
+        self.assertEqual(hunk['changed_units'], ['cancel'])
+        self.assertIn('without the list of its callers', justification.evidence_problems(None, hunk, IMPLEMENTS)[0])
+        entry = {**IMPLEMENTS, 'callers': CALLERS}
+        self.assertEqual(justification.evidence_problems(None, hunk, entry, current, before), [])
+        regex = {**CALLERS, 'query': ['re:\\bcancel\\(']}
+        self.assertEqual(justification.evidence_problems(None, hunk, {**IMPLEMENTS, 'callers': regex}, current, before), [])
+        for callers, needle in (
+                ({**CALLERS, 'places': CALLERS['places'][:1] + CALLERS['places'][2:]}, 'leaves out 1 place(s) its own '
+                 'query finds (src/jobs.py:5)'),
+                ({**CALLERS, 'places': [*CALLERS['places'], {'at': 'src/jobs.py:50', 'effect': 'unrelated', 'why': 'x'}]},
+                 'cites lines that do not exist: src/jobs.py:50'),
+                ({**CALLERS, 'query': ['expire(']}, 'does not search for what this hunk changes: include the name of cancel'),
+                ({**CALLERS, 'places': [{**row, 'effect': 'changed'} if row['at'] == 'src/jobs.py:5' else row
+                                        for row in CALLERS['places']]}, "callers outside the ticket's flow (src/jobs.py:5)")):
+            with self.subTest(needle=needle):
+                found = justification.evidence_problems(None, hunk, {**IMPLEMENTS, 'callers': callers}, current, before)
+                self.assertTrue(any(needle in item for item in found), found)
+        changed = {**CALLERS, 'places': [{**row, 'effect': 'changed'} for row in CALLERS['places']]}
+        self.assertEqual(justification.evidence_problems(
+            None, hunk, {**IMPLEMENTS, 'callers': changed, 'owner_approval': APPROVAL}, current, before), [])
+        with patch.object(tracing, 'MAX_PLACES', 2):
+            narrow = {**CALLERS, 'places': CALLERS['places'][:2]}
+            found = justification.evidence_problems(None, hunk, {**IMPLEMENTS, 'callers': narrow}, current, before)
+            self.assertIn('finds 3 places, more than 2', found[0])
+            # Broad impact the owner approved is not listed place by place; the unverified note says so.
+            broad = {**IMPLEMENTS, 'callers': {**narrow, 'unverified': 'Not listed one by one.', 'owner_approval': APPROVAL}}
+            # An approval of something else on the entry does not cover broad impact.
+            other = {**IMPLEMENTS, 'owner_approval': APPROVAL, 'callers': {**narrow, 'unverified': 'Not listed.'}}
+            self.assertIn('finds 3 places, more than 2',
+                          justification.evidence_problems(None, hunk, other, current, before)[0])
+            self.assertEqual(justification.evidence_problems(None, hunk, broad, current, before), [])
+            # That approval is reported with its place count and whether a captured prompt backs it.
+            entries = {hunk['id']: broad}
+            self.assertEqual(justification.approvals(None, [hunk], entries)[0]['categories'], ['broad callers'])
+            self.assertIn('callers not listed one by one (3 places), broad impact approved by the owner (chat:owner-reply',
+                          justification.broad_notes(None, entries, current)[0])
+            self.assertIn('owner-asserted, not verified', justification.broad_notes(None, entries, current)[0])
+        for callers, needle in (({**CALLERS, 'query': ['cancel_nothing(']}, 'does not search for what this hunk changes'),
+                                ({**CALLERS, 'query': ['cancel(order, None)']}, 'finds no place')):
+            with self.subTest(query=callers['query']):
+                found = justification.evidence_problems(None, hunk, {**IMPLEMENTS, 'callers': callers}, current, before)
+                self.assertTrue(any(needle in item for item in found), found)
+        # A list that finds only the changed function itself names no caller; one too general to be about it is refused.
+        own = {'query': ['def cancel('], 'places': [{'at': 'src/orders.py:1', 'effect': 'requested', 'why': 'Itself.'}]}
+        found = justification.evidence_problems(None, hunk, {**IMPLEMENTS, 'callers': own}, current, before)
+        self.assertTrue(any('finds only the changed code itself (src/orders.py:1)' in item for item in found), found)
+        # A query for a line the change removed finds nothing now: only a removed function may leave no place.
+        gone_line = {'query': ["== 'open'"], 'places': []}
+        found = justification.evidence_problems(None, hunk, {**IMPLEMENTS, 'callers': gone_line}, current, before)
+        self.assertTrue(any('finds no place in the current version' in item for item in found), found)
+        self.assertEqual(justification.evidence_problems(None, hunk, {**IMPLEMENTS, 'callers': {
+            **own, 'unverified': 'The scheduler calls it by name from its configuration.'}}, current, before), [])
+        general = justification.evidence_problems(None, hunk, {**IMPLEMENTS, 'callers': {**CALLERS, 'query': ['re:.']}},
+                                                  current, before)
+        self.assertTrue(any('matches any text' in item for item in general), general)
+        # Removing a function: no use is left in the current version, the base shows the search was about it.
+        removed, = diff_hunks([('src/orders.py', ORDERS + '\n\ndef reopen(order):\n    return order\n', ORDERS)],
+                              DEFAULT_PATTERNS)
+        self.assertEqual(removed['changed_units'], ['reopen'])
+        gone = {'query': ['reopen('], 'places': []}
+        self.assertEqual(justification.evidence_problems(
+            None, removed, {**IMPLEMENTS, 'callers': gone}, tracing.Corpus(CHANGED),
+            tracing.Corpus({**CHANGED, 'src/orders.py': ORDERS + '\n\ndef reopen(order):\n    return order\n'})), [])
+        # The removal covers searches for the removed function only, not another function the same hunk changes.
+        both, = diff_hunks([('src/orders.py', ORDERS + '\n\ndef reopen(order):\n    return order\n',
+                             CHANGED['src/orders.py'])], DEFAULT_PATTERNS)
+        self.assertEqual((both['changed_units'], both['removed_units']), (['cancel', 'reopen'], ['reopen']))
+        found = justification.evidence_problems(
+            None, both, {**IMPLEMENTS, 'callers': {'query': ["== 'open'"], 'places': []}}, tracing.Corpus(CHANGED),
+            tracing.Corpus({**PROJECT, 'src/orders.py': ORDERS + '\n\ndef reopen(order):\n    return order\n'}))
+        self.assertTrue(any('finds no place in the current version' in item for item in found), found)
+        with self.assertRaisesRegex(ValueError, 'owner_approval is prompt'):
+            tracing.validate_enumeration({**CALLERS, 'owner_approval': ['yes']}, 'callers', approvable=True)
+        spaced = tracing.Corpus({'docs/Release Notes.md': 'call cancel(order) on expiry\n'})
+        self.assertEqual(tracing.enumeration_problems({'query': ['cancel('], 'places': [
+            {'at': 'docs\\Release Notes.md:1', 'effect': 'unrelated', 'why': 'Prose.'}]}, 'callers', spaced), [])
+        self.assertEqual(tracing.missing_citations('see https://api.example.com:8443 and src/api.py:5', current), [])
+
+    def test_the_reviewers_own_searches_run_over_the_repository_and_send_misses_back(self):
+        hunk, current, before = self.changed()
+        lists = {'callers:' + hunk['id']: (CALLERS, 'current'), 'trace.consumers': (TRACE['consumers'], 'base')}
+
+        def check(rows):
+            with patch.object(justification, 'evidence_lists', return_value=lists), \
+                    patch.object(sessions, '_payload', return_value={'evidence_check': rows}):
+                return justification.evidence_check_problems(None, {}, 't', {'r': 1}, (current, before))
+        rows = {'callers:' + hunk['id']: {'list': 'callers:' + hunk['id'], 'queries': ['re:\\bcancel\\('], 'missing': [],
+                                          'verdict': 'complete', 'reason': 'Every call found.'},
+                'trace.consumers': {'list': 'trace.consumers', 'queries': ['order.status'], 'missing': [],
+                                    'verdict': 'complete', 'reason': 'Both uses found.'}}
+        self.assertEqual(check(list(rows.values())), ([], []))
+        callers = rows['callers:' + hunk['id']]
+        for row, needle in (({**callers, 'queries': ['expire(']}, "the reviewer's search expire( finds (src/jobs.py:4)"),
+                            ({**callers, 'missing': ['src/jobs.py:4 the expiry job defines its own entry']},
+                             'places the reviewer names: src/jobs.py:4'),
+                            ({**callers, 'verdict': 'incomplete', 'reason': 'Calls through the job registry.'},
+                             'judged incomplete by the independent review: Calls through the job registry.')):
+            with self.subTest(needle=needle):
+                blocked, _ = check([row, rows['trace.consumers']])
+                self.assertTrue(any(needle in item for item in blocked), blocked)
+        blocked, _ = check([rows['trace.consumers']])
+        self.assertEqual(blocked, ['Evidence check: callers:' + hunk['id'] + ' was not checked by the independent '
+                                   'review; run verification again'])
+        blocked, notes = check([{**callers, 'queries': ['re:.']}, rows['trace.consumers']])
+        self.assertEqual(blocked, [])
+        self.assertIn('matches any text and was not run', notes[0])
+        # A trace place named as the packet shows the base copy counts; one that does not exist is reported.
+        before_copy = {**rows['trace.consumers'], 'missing': ['_ase_before/src/api.py:5 the endpoint reads the status',
+                                                              'src/api.py:90 a line that is not there']}
+        blocked, notes = check([callers, before_copy])
+        self.assertEqual(blocked, ['Evidence check: trace.consumers leaves out places the reviewer names: src/api.py:5'])
+        self.assertIn('places the reviewer names that do not exist in the base version: src/api.py:90', notes[0])
+
+    def test_cited_lines_of_a_search_record_must_exist(self):
+        hunk, current, before = self.changed()
+        entry = {**IMPLEMENTS, 'callers': CALLERS, 'search': {**SEARCH, 'checked': ['src/api.py:5 calls it',
+                                                                                    'src/api.py:40 the guard']}}
+        self.assertEqual(justification.evidence_problems(None, hunk, entry, current, before),
+                         ['search checked cites lines that do not exist: src/api.py:40'])
+
+    def test_the_intent_trace_walks_the_path_and_lists_its_entry_points_and_consumers(self):
+        justification.validate_intent({**INTENT, 'trace': TRACE})
+        for trace, needle in (({key: value for key, value in TRACE.items() if key != 'unverified'}, 'or an empty list'),
+                              ({**TRACE, 'path': ['the endpoint calls cancel']}, 'each citing path:line'),
+                              ({**TRACE, 'entry_points': {**CALLERS, 'query': []}}, 'query lists 1 to'),
+                              ({**TRACE, 'entry_points': {**CALLERS, 'query': ['re:(']}}, 'not a valid regular expression'),
+                              ({**TRACE, 'consumers': {'query': ['x'], 'places': [{'at': 'src/a.py:1', 'effect': 'maybe',
+                                                                                   'why': 'x'}]}}, 'effect is one of'),
+                              ({**TRACE, 'consumers': {'query': ['x'], 'places': [CALLERS['places'][0]] * 2}}, 'unique')):
+            with self.subTest(needle=needle), self.assertRaisesRegex(ValueError, needle):
+                justification.validate_intent({**INTENT, 'trace': trace})
+        with self.assertRaisesRegex(ValueError, 'intent.trace is required'):
+            justification.require_trace(INTENT)
+        before, current = tracing.Corpus(PROJECT), tracing.Corpus(CHANGED)
+        self.assertEqual(justification.trace_problems({**INTENT, 'trace': TRACE}, before, current, {'src/orders.py'}), [])
+        empty = {**TRACE, 'consumers': {'query': ['refund('], 'places': []}}
+        self.assertEqual(justification.trace_problems({**INTENT, 'trace': empty}, before, current),
+                         ['Change justification: intent.trace consumers query finds no place in any version: search '
+                          "for text that is there (the changed code's own name); a list of nothing proves nothing"])
+        self.assertIn('does not reach the code the diff changes',
+                      justification.trace_problems({**INTENT, 'trace': TRACE}, before, current, {'src/billing.py'})[0])
+        broken = {**TRACE, 'path': ['src/api.py:9 the endpoint'], 'entry_points': {**CALLERS, 'places': CALLERS['places'][:2]}}
+        found = justification.trace_problems({**INTENT, 'trace': broken}, before, current)
+        self.assertEqual(found, ['Change justification: intent.trace path cites lines that do not exist: src/api.py:9',
+                                 'Change justification: intent.trace entry_points leaves out 1 place(s) its own query '
+                                 'finds (src/orders.py:1): give each its effect and why (unrelated when the match is '
+                                 'not a use of the traced code)'])
+
+    def test_what_was_not_checked_is_listed_and_a_missing_trace_is_named(self):
+        self.assertEqual(justification.unverified(INTENT, {}), [justification.LEGACY_TRACE])
+        entries = {'src/orders.py#1': {'callers': {**CALLERS, 'unverified': 'Callers through the job registry.'}}}
+        self.assertEqual(justification.unverified({**INTENT, 'trace': TRACE}, entries),
+                         ['Clients of the public endpoint outside this repository.',
+                          'src/orders.py#1: Callers through the job registry.'])
+
+    def test_the_gate_search_reads_text_files_and_skips_binary_and_large_ones(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for path, content in PROJECT.items():
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(content, encoding='utf-8', newline='\n')
+            (root / 'logo.png').write_bytes(b'\x89PNG\0cancel(')
+            (root / 'big.js').write_text('cancel(order)\n' * 10, encoding='utf-8')
+            with patch.object(tracing, 'MAX_FILE_BYTES', 120):
+                corpus = tracing.read_corpus(root, sorted([*PROJECT, 'logo.png', 'big.js', 'missing.py']),
+                                             {'src/jobs.py': None})
+                corpus.texts  # Files are read on first use.
+        self.assertEqual(corpus.hits(['cancel(']), ['src/api.py:5', 'src/orders.py:1'])
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / 'proc.sql').write_bytes('select 1\r\nexec cancel(1)\r\n'.encode('utf-16'))
+            (Path(folder) / 'bare.sql').write_bytes('exec cancel(2)\r\n'.encode('utf-16-le'))
+            self.assertEqual(tracing.read_corpus(Path(folder), ['bare.sql', 'proc.sql']).hits(['cancel(']),
+                             ['bare.sql:1', 'proc.sql:2'])
+        spaced = tracing.Corpus({'docs/Release Notes.md': 'a\nb\n', 'Dockerfile': 'FROM base\nRUN make\n'})
+        self.assertEqual(tracing.missing_citations('see `docs/Release Notes.md:2` and `Dockerfile:2`, `Dockerfile:9`',
+                                                   spaced), ['Dockerfile:9'])
+        with self.assertRaisesRegex(ValueError, 'repeats a repeated group'):
+            tracing.validate_enumeration({'query': ['re:(\\w+\\s?)+$'], 'places': []}, 'callers')
+        for pattern in (r'((\w+)\s?)+$', r'(a{1,3})+b', r'(?:\w+\.)+cancel\('):
+            with self.subTest(pattern=pattern), self.assertRaisesRegex(ValueError, 'repeats a repeated group'):
+                tracing.validate_enumeration({'query': ['re:' + pattern], 'places': []}, 'callers')
+        tracing.validate_enumeration({'query': [r're:\bcancel\(', 're:(open|held)+'], 'places': []}, 'callers')
+        self.assertEqual(corpus.hits(['re:^from ']), ['src/api.py:1'])
+        # A regular expression reads the start of a long line only; a literal reads all of it.
+        long_line = tracing.Corpus({'app.min.js': 'x' * (tracing.MAX_PATTERN_LINE + 10) + 'cancel(1)'})
+        self.assertEqual((long_line.hits(['re:cancel\\(']), long_line.hits(['cancel('])), ([], ['app.min.js:1']))
+        self.assertEqual(corpus.skipped, ['big.js'])
+        self.assertTrue(corpus.exists('src/orders.py', 4) and not corpus.exists('src/orders.py', 5))
+
+    def test_an_answer_to_a_ticket_author_question_needs_cited_evidence(self):
+        class Store:
+            db = None
+        row = {'question': 1, 'answer': 'The ticket asks for it.', 'grounds': 'R1'}
+        with patch.object(sessions, 'read_record', return_value={'payload': {'r': 1}}):
+            for answer, needle in ((row, 'answer, grounds and evidence'), ({**row, 'evidence': []}, 'evidence lists'),
+                                   ({**row, 'evidence': ['the guard already handles it']}, 'evidence lists')):
+                with self.subTest(answer=answer), self.assertRaisesRegex(ValueError, needle):
+                    sessions.record_answers(Store(), 't', None, {'answers': [answer]})
 
 
 class ConventionCheckTests(unittest.TestCase):
@@ -1322,6 +1585,9 @@ PROVIDER = test_review_packet.PROVIDER.replace(
     "   for row in request['handoff']['hunks']]\n"
     " if purpose == 'ticket_author_view':\n"
     "  payload['author_questions'] = [{'hunk_id': request['handoff']['hunks'][0]['id'], 'question': 'Why this file?'}]\n"
+    " if request['handoff'].get('evidence_lists'):\n"
+    "  payload['evidence_check'] = [{'list': name, 'queries': ['new_helper('], 'missing': [], 'verdict': 'complete',\n"
+    "   'reason': 'Scripted protocol fixture, not a semantic check.'} for name in request['handoff']['evidence_lists']]\n"
     " if purpose == 'complexity_review':\n"
     "  payload.update(existing_mechanisms=[{'item': n + 1, 'existing': 'none found', 'reason': 'searched'}\n"
     "   for n in range(len(request['handoff']['new_things']))], existing_alternatives=[], workarounds=[], pattern_gaps=[])\n")
@@ -1334,10 +1600,17 @@ class GateIntegrationTests(PacketFixture):
 
     def approve(self, task_id):
         from ase.tasks import record_baseline
+        calls = [{'at': 'src/svc/%s/m000.py:11' % folder, 'effect': 'requested', 'why': 'A call the ticket renames.'}
+                 for folder in test_review_packet.FOLDERS]
         value = {**packet_contract(task_id), 'change_justification': dict(justification.POLICY),
                  'intent': {**INTENT, 'problem': 'Callers still reach the retired helper through every module.',
                             'requirements': [{'id': 'R1', 'text': 'Every call uses new_helper.'},
-                                             {'id': 'R2', 'text': 'The release note names the rename.'}]}}
+                                             {'id': 'R2', 'text': 'The release note names the rename.'}],
+                            'trace': {'path': ['src/svc/alpha/m000.py:11 each module calls the retired helper'],
+                                      'entry_points': {'query': ['old_helper('], 'places': calls},
+                                      'consumers': {'query': ['value = '], 'places': [
+                                          {**row, 'why': 'The value the call returns.'} for row in calls]},
+                                      'unverified': []}}}
         task = self.tasks.create(value)
         task = self.tasks.propose(task_id, {'summary': 'Rename', 'stage_ids': ['change']}, expected_revision=task['revision'])
         task = self.tasks.approve(task_id, proposal_hash=task['proposal_hash'], user_message_ref='test:owner-approved',
@@ -1361,6 +1634,10 @@ class GateIntegrationTests(PacketFixture):
 
     def test_gate_requires_ledger_ablation_and_both_independent_passes(self):
         self.approve('cj')
+        # The search the gate runs: the trace describes the base version, a callers list the current one.
+        self.assertEqual([row['at'] for row in self.command('find', 'cj', queries=['old_helper('], before=True)['places']],
+                         ['src/svc/%s/m000.py:11' % folder for folder in test_review_packet.FOLDERS])
+        self.assertEqual(self.command('find', 'cj', queries=['old_helper('], before=False)['places'], [])
         listed = self.command('hunks', 'cj')
         self.assertTrue(listed['hunks'])
         self.assertEqual({row['problems'][0] for row in listed['hunks']}, {'no ledger entry'})
@@ -1395,20 +1672,54 @@ class GateIntegrationTests(PacketFixture):
         self.assertEqual([row['id'] for row in request['handoff']['hunks']], [row['id'] for row in listed['hunks']])
         self.assertEqual(self.reasons('cj', 'Blind reader'), [])
         self.assertEqual(len(self.reasons('cj', 'Ticket-author view: question 1')), 1)
+        answer = {'question': 1, 'answer': 'The ticket renames the helper in every module.', 'grounds': 'R1',
+                  'evidence': ['src/svc/alpha/m999.py:11 calls new_helper']}
+        sessions.record_answers(self.store, 'cj', None, {'answers': [answer]})
+        self.assertIn('cited lines do not exist: src/svc/alpha/m999.py:11',
+                      ' '.join(self.reasons('cj', 'Ticket-author view: the answer to question 1')))
         sessions.record_answers(self.store, 'cj', None, {'answers': [
-            {'question': 1, 'answer': 'The ticket renames the helper in every module.', 'grounds': 'R1'}]})
+            {**answer, 'evidence': ['src/svc/alpha/m000.py:11 calls new_helper']}]})
         verdict = self.gate_at_protocol_boundary('cj')
         self.assertEqual([r for r in verdict['reasons'] if r.startswith('Ticket-author view')], [])
         self.assertEqual(verdict['change_justification']['author_questions'][0]['grounds'], 'R1')
+        self.assertEqual([r for r in verdict['reasons'] if r.startswith('Change justification')], [])
+        self.assertEqual(verdict['change_justification']['unverified'], [])
+        # The independent code review got the trace and the ledger it must check; the blind passes did not.
+        review = read_record(self.store.db, 'verification', 'cj:review')['payload']
+        reviewed = json.loads(justification.reviewed_evidence(review))
+        self.assertEqual(reviewed['trace']['entry_points']['query'], ['old_helper('])
+        self.assertEqual(len(reviewed['entries']), len(listed['hunks']))
+        self.assertNotIn('owner_approval', json.dumps(reviewed))
+        self.assertNotIn(justification.EVIDENCE_FILE, [row['path'] for row in request['source_packet']['files']])
         # A ledger reason the blind pass does not derive is a finding.
         ledger_file.write_text(json.dumps({'version': 1, 'entries': [
             {'hunk': row['id'], 'reason': 'implements:R2', 'why': 'Renames the call the ticket names.'}
             for row in listed['hunks']]}), encoding='utf-8')
         self.command('ledger', 'cj', file=str(ledger_file))
         self.assertEqual(self.reasons('cj', 'Change justification: hunk'), [])
+        # The review judged the earlier ledger: evidence changed after an independent check is checked again.
+        self.assertTrue(self.reasons('cj', 'Change justification: the independent code review did not judge'))
         mismatches = self.reasons('cj', 'Blind reader')
         self.assertTrue(self.reasons('cj', 'Ticket-author view: question 1'))  # R1 no longer matches the hunk's ledger R2
         self.assertTrue(mismatches and all('derives R1' in item and 'ledger says R2' in item for item in mismatches), mismatches)
+
+    def test_a_plan_is_proposed_only_after_the_path_is_traced(self):
+        value = {**packet_contract('nt'), 'change_justification': dict(justification.POLICY), 'intent': INTENT}
+        task = self.tasks.create(value)
+        # Before approval there is no baseline: the base is the contract's base ref (this branch already holds the work).
+        self.assertEqual(len(self.command('find', 'nt', queries=['old_helper('], before=True)['places']),
+                         len(test_review_packet.FOLDERS))
+        self.assertEqual(self.command('find', 'nt', queries=['old_helper('], before=False)['places'], [])
+        with self.assertRaisesRegex(ValueError, 'intent.trace is required'):
+            self.tasks.propose('nt', {'summary': 'Rename', 'stage_ids': ['change']}, expected_revision=task['revision'])
+        # The trace is checked against that base before the plan is approved, not only at the gate.
+        stale = {'path': ['src/svc/alpha/m000.py:11 calls the helper'],
+                 'entry_points': {'query': ['old_helper('], 'places': [
+                     {'at': 'src/svc/alpha/m000.py:11', 'effect': 'requested', 'why': 'One of the calls.'}]},
+                 'consumers': {'query': ['value = '], 'places': []}, 'unverified': []}
+        task = self.tasks.revise('nt', {**value, 'intent': {**INTENT, 'trace': stale}}, expected_revision=task['revision'])
+        with self.assertRaisesRegex(ValueError, 'entry_points leaves out 2 place'):
+            self.tasks.propose('nt', {'summary': 'Rename', 'stage_ids': ['change']}, expected_revision=task['revision'])
 
     def test_contract_needs_intent_when_justification_is_on(self):
         from ase.tasks import validate_contract_v2

@@ -201,7 +201,7 @@ class UniversalCLITests(unittest.TestCase):
 
     def intent_file(self):
         path = self.root.parent / "intent.json"
-        path.write_text(json.dumps({'problem': 'Fixture problem: a user sees the old behaviour through the tested entry point.', 'requirements': [{'id': 'R1', 'text': 'Fixture requirement.'}], 'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files']}), encoding="utf-8")
+        path.write_text(json.dumps({'problem': 'Fixture problem: a user sees the old behaviour through the tested entry point.', 'requirements': [{'id': 'R1', 'text': 'Fixture requirement.'}], 'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files'], 'trace': {'path': ['guide.txt:1 the file the tested entry point reads'], 'entry_points': {'query': ['Operating guide'], 'places': [{'at': 'guide.txt:1', 'effect': 'requested', 'why': 'The guide the fixture task changes.'}]}, 'consumers': {'query': ['Operating guide'], 'places': [{'at': 'guide.txt:1', 'effect': 'requested', 'why': 'The guide the fixture task changes.'}]}, 'unverified': []}}), encoding="utf-8")
         return str(path)
 
     def test_quick_lane_approval_answers_with_the_remaining_steps(self):

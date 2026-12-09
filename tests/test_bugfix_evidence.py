@@ -129,7 +129,7 @@ class BugfixContractTests(unittest.TestCase):
     def test_cli_explicit_bugfix_and_restart_preserve_policy(self):
         with tempfile.TemporaryDirectory() as tmp:
             base=Path(tmp);repo=base/'repo';repo.mkdir()
-            intent={'problem': 'Fixture problem: a user sees the old behaviour through the tested entry point.', 'requirements': [{'id': 'R1', 'text': 'Fixture requirement.'}], 'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files']}
+            intent={'problem': 'Fixture problem: a user sees the old behaviour through the tested entry point.', 'requirements': [{'id': 'R1', 'text': 'Fixture requirement.'}], 'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files'], 'trace': {'path': ['fixture.py:1 Fixture step from the tested entry point.'], 'entry_points': {'query': ['Fixture entry point'], 'places': []}, 'consumers': {'query': ['Fixture consumer'], 'places': []}, 'unverified': []}}
             file=base/'task.json';file.write_text(json.dumps({**software_contract(),'intent':intent}))
             result=subprocess.run([sys.executable,'-B','-m','ase','--repo',str(repo),
                 '--home',str(base/'state'),'task','create','--file',str(file),'--bugfix'],

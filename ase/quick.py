@@ -96,6 +96,16 @@ def start(store, *, task_id, request, resources, test_command, summary, user_mes
                              'the quick lane cannot finish here, use the full path')
     if not resources:
         raise ValueError('Quick lane needs at least one --resource')
+    if intent is not None:
+        # The plan rests on the traced path; the task does not exist yet, so it is written from a plain text search of
+        # the repository (what `ase task find` runs), and propose checks it against the tree.
+        from .review.justification import require_trace
+        try:
+            require_trace(intent)
+        except ValueError as error:
+            raise ValueError(str(error) + '. In the quick lane write it before `task quick`, from a text search of the '
+                             "repository's files (literal text or a regular expression, every line it matches as "
+                             'path:line, as `git grep -n` prints them)') from None
     # AC judges against the request; with a captured prompt the owner's own words travel with it.
     source = user_message_ref
     if captured:
@@ -113,9 +123,12 @@ def start(store, *, task_id, request, resources, test_command, summary, user_mes
                                                                backend_config={}), expected_revision=0)
         task = tasks.propose(task_id, {'summary': summary, 'stage_ids': ['implement']}, expected_revision=task['revision'])
     except Exception as error:
+        hint = (' (correct the trace with `ase task find` and `ase task revise` first)'
+                if 'intent.trace' in str(error) else '')
         raise ValueError(f'Quick task {task_id} was created but setup stopped: {error}. Continue it with '
-                         '`ase task discover/propose/approve` instead of creating it again') from error
-    return {'task_id': task_id, 'state': task['state'], 'lane': 'quick', 'proposal_hash': task['proposal_hash'],
+                         f'`ase task discover/propose/approve` instead of creating it again{hint}') from error
+    return {**({'trace_warning': task['trace_warning']} if task.get('trace_warning') else {}),
+            'task_id': task_id, 'state': task['state'], 'lane': 'quick', 'proposal_hash': task['proposal_hash'],
             'next': ['show the owner the short implementation plan and wait for their reply',
                      f'ase task approve {task_id} --proposal-hash {task["proposal_hash"]} --stage implement '
                      '--user-message-ref <the owner reply that approves the plan>',
@@ -128,13 +141,17 @@ def steps_after_approval(task_id, resources, backend, justified=False):
     """Each entry is an `ase` command (parseable as written, placeholders aside), then `  # ` and why."""
     ledger = [
         f'ase task hunks {task_id}  # every diff hunk with its id and the unchanged categories it touches',
-        f'ase task ledger {task_id} --file <ledger.json>  # one reason per hunk: implements:Rk or required_by:<hunk id>; '
+        f'ase task find {task_id} --query <name of the changed function>  # every place the gate\'s search finds, for '
+        'the callers list of a hunk that changes an existing function or a failure line',
+        f'ase task ledger {task_id} --file <ledger.json>  # one reason per hunk: implements:Rk or required_by:<hunk id>, '
+        'with callers (each place found, its effect and why) where task hunks lists changed_units or failure_lines; '
         'remove any hunk you cannot justify',
         f'ase task ablate {task_id}  # reverts each ledger chain in a copy and reruns the tests; remove what they do not need',
     ] if justified else []
     answers = [
-        f'ase task author-answers {task_id} --file <answers.json>  # answer each ticket-author question from the '
-        'hunk\'s requirement or an owner approval, or remove its hunk',
+        f'ase task author-answers {task_id} --file <answers.json>  # first try to prove each ticket-author question '
+        'right; answer from the hunk\'s requirement or an owner approval with the path:line evidence that settles it, '
+        'or remove its hunk',
     ] if justified else []
     return [
         f'ase events bind-local {task_id} --backend <codex|claude|copilot> --user-message-ref <the owner reply> '

@@ -15,10 +15,14 @@ consumers is blocked until one shared component, helper, mapping or list holds i
 derived from the definition the project already keeps for that set, or the owner approves (where the project keeps
 none, a new shared definition is the owner's decision). The
 same search record names the callee path and sibling call sites a hunk followed for new defensive code (a catch, a
-cancellation check), the sibling members for a shared helper's new member named with a word of the task, and the
-callers checked where a throw, raise or null return appears in or disappears from an existing code file; a change of
-what those callers see is the owner's decision. Independent blind justification, hunk ablation and the skeptical-lead pass add
-their own verdicts (see review/justification_sessions.py and review/ablation.py).
+cancellation check) and the sibling members for a shared helper's new member named with a word of the task. Claims
+about code carry their evidence (review/tracing.py): the intent's `trace` walks the path from entry points to consumers
+before code; a hunk that changes an existing function, or makes a throw, raise or null return appear in or disappear
+from an existing code file, lists in `callers` every place its search finds with the effect there; the gate runs those
+searches again and checks that every cited line exists. A caller whose behaviour changes outside the ticket's flow is
+the owner's decision. Independent blind justification, hunk ablation and the skeptical-lead pass add their own verdicts (see
+review/justification_sessions.py and review/ablation.py); the independent code review gets the trace and the ledger
+(`EVIDENCE_FILE`) to look for places they miss.
 Opt in with `change_justification: {"version": 1}`; new CLI tasks set it.
 """
 import re
@@ -26,7 +30,7 @@ import re
 from ..profiles import has_software
 from ..state import read_record, text
 from .hunks import CATEGORIES, REPEATED_CONDITION, STRUCTURAL, identifier_words
-from .justification_sessions import PATTERN_CITATION
+from . import tracing
 
 POLICY = {'version': 1}
 LEDGER_KIND = 'justification_ledger'
@@ -62,6 +66,21 @@ MAX_PATTERN_CHARACTERS = 500
 MAX_TEXT_CHARACTERS = 2000
 MAX_REQUIREMENTS = 50
 MAX_ENTRIES = 2000
+# The trace and ledger as the independent code review receives them, to check their completeness against the code.
+EVIDENCE_FILE = '_ase_context/change_evidence.json'
+# The review's own searches per list: run by the gate, so its check of the evidence is itself evidence.
+EVIDENCE_CHECK = 'evidence_check'
+MAX_REVIEW_QUERIES = 5
+EVIDENCE_INSTRUCTION = (
+    ' _ase_context/change_evidence.json holds the implementer\'s intent trace and callers lists, named in '
+    'handoff.evidence_lists. After your own reading of the code, fill evidence_check with one row per list: in queries the '
+    'searches that would find every place the list must cover that its own queries may miss (literal text, or re: and a '
+    'regular expression: an interface or base method, a registration key, an event or message name, a configuration '
+    'key), in missing the places you saw in the packet that the list leaves out (path:line and why; trace lists use '
+    'lines of the base version, as in _ase_before/, callers lists those of the current version), then verdict and '
+    'reason. The gate runs your queries over the whole repository, which you cannot search: a place they find that the '
+    'list does not hold sends the work back.')
+LEGACY_TRACE = 'intent.trace not recorded: the contract predates the requirement, so no path walk backs the analysis'
 
 
 def validate_policy(value):
@@ -76,8 +95,8 @@ def enabled(contract):
 
 def validate_intent(value):
     """The intent contract: problem, how the codebase handles the concern, requirements R1..Rn and what must stay unchanged."""
-    if not isinstance(value, dict) or set(value) - {'problem', 'pattern', 'requirements', 'unchanged'}:
-        raise ValueError('intent holds problem, pattern, requirements and unchanged')
+    if not isinstance(value, dict) or set(value) - {'problem', 'pattern', 'requirements', 'unchanged', 'trace'}:
+        raise ValueError('intent holds problem, pattern, requirements, unchanged and trace')
     text(value.get('problem'), 'intent.problem', limit=MAX_TEXT_CHARACTERS)
     if '\n' in value['problem'].strip():
         raise ValueError('intent.problem is one line: who is harmed, what happens, through which entry point')
@@ -104,7 +123,17 @@ def validate_intent(value):
     missing = [name for name in CATEGORIES if name not in unchanged]
     if missing:
         raise ValueError('intent.unchanged must keep the default categories: ' + ', '.join(missing))
+    if 'trace' in value:
+        tracing.validate_trace(value['trace'])
     return value
+
+
+def require_trace(value):
+    """A proposed plan rests on the walked path: without the intent's trace the analysis is an unproven claim."""
+    if 'trace' not in value:
+        raise ValueError('intent.trace is required: walk the path before code and record it (path: each step from '
+                         'entry point to consumer as path:line and what happens there; entry_points and consumers: '
+                         'the searches you ran and every place they find; unverified: what you could not check)')
 
 
 def _approval_problem(store, approval):
@@ -132,7 +161,8 @@ def validate_ledger(value):
         raise ValueError('Ledger entries must be a list of at most ' + str(MAX_ENTRIES))
     seen = set()
     for row in entries:
-        if (not isinstance(row, dict) or set(row) - {'hunk', 'reason', 'why', 'owner_approval', 'coverage_gap', 'search'}
+        if (not isinstance(row, dict) or set(row) - {'hunk', 'reason', 'why', 'owner_approval', 'coverage_gap', 'search',
+                                                     'callers'}
                 or not {'hunk', 'reason', 'why'} <= set(row) or not isinstance(row['hunk'], str) or row['hunk'] in seen):
             raise ValueError('Each ledger entry needs a unique hunk, a reason and why')
         seen.add(row['hunk'])
@@ -142,6 +172,8 @@ def validate_ledger(value):
             text(row['coverage_gap'], 'ledger coverage_gap', limit=MAX_TEXT_CHARACTERS)
         if 'search' in row:
             validate_search(row['search'])
+        if 'callers' in row:
+            tracing.validate_enumeration(row['callers'], 'ledger callers', approvable=True)
     held = value.get('held', [])
     if not isinstance(held, list) or len(held) > MAX_HELD:
         raise ValueError('Ledger held must be a list of at most ' + str(MAX_HELD) + ' findings')
@@ -151,7 +183,7 @@ def validate_ledger(value):
                              '(and owner_answer once the owner answered)')
         for field in HELD_FIELDS:
             text(row[field], 'held ' + field, limit=MAX_TEXT_CHARACTERS)
-        if not PATTERN_CITATION.search(row['evidence']):
+        if not tracing.cites(row['evidence']):
             raise ValueError('Held evidence cites the code it is about as path:line')
         answer = row.get('owner_answer')
         if answer is not None and not (isinstance(answer, str) and answer.startswith('prompt:')
@@ -166,7 +198,7 @@ def validate_search(value):
         raise ValueError('search holds checked (the places looked at, each path:line), found and decision')
     checked = value['checked']
     if (not isinstance(checked, list) or not 1 <= len(checked) <= MAX_SEARCHED
-            or not all(isinstance(item, str) and PATTERN_CITATION.search(item) for item in checked)):
+            or not all(tracing.cites(item) for item in checked)):
         raise ValueError('search checked lists 1 to ' + str(MAX_SEARCHED) + ' places, each citing path:line')
     for field in ('found', 'decision'):
         text(value[field], 'search ' + field, limit=MAX_TEXT_CHARACTERS)
@@ -180,9 +212,9 @@ def _task_words(intent):
 
 
 def _search_problems(store, intent, hunk, entry):
-    """Problems of a hunk that introduces a value, a condition over members of a known set, defensive code, a
-    task-named member of a shared helper or a change to what callers see on failure without a search record, or
-    repeats a new value or such a condition per consumer."""
+    """Problems of a hunk that introduces a value, a condition over members of a known set, defensive code or a
+    task-named member of a shared helper without a search record, or repeats a new value or such a condition per
+    consumer."""
     problems = []
     added, guidance = [], []
     if hunk.get('new_values') or hunk.get('member_conditions'):
@@ -211,20 +243,14 @@ def _search_problems(store, intent, hunk, entry):
         guidance.append('before writing SQL, markup or styles into a string, find where the project keeps code in that '
                         'language (procedures, migrations, query files, style sheets, view templates) and follow its '
                         "siblings; where that form needs access you lack, the fallback is the owner's decision")
-    if hunk.get('failure_lines'):
-        added.append('a change to what callers see on failure (' + ', '.join(hunk['failure_lines']) + ')')
-        guidance.append("before changing what code returns or throws on failure, find its callers and what they rely "
-                        "on; a change for callers outside the ticket's flow is the owner's decision unless the ticket "
-                        "asks for that contract to change: name those callers and the options with their trade-offs, "
-                        "hold the dependent code and record the reply as owner_approval")
     if added:
         try:
             validate_search(entry.get('search'))
         except ValueError as error:
             problems.append('adds ' + ' and '.join(added) + ' without a valid search record (' + str(error) + '): '
                             + '; '.join(guidance) + '; record in the entry\'s search where you looked (the source, '
-                            'the callee, the callers or two or three siblings in the same file, class or module), what '
-                            'you found and why the change reuses or follows it, or why it departs or there is none')
+                            'the callee or two or three siblings in the same file, class or module), what you found and '
+                            'why the change reuses or follows it, or why it departs or there is none')
     if hunk.get('duplicated_values') and _approval_problem(store, entry.get('owner_approval')) is not None:
         notes = hunk['duplicated_values']
         fixes = []
@@ -246,6 +272,285 @@ def _comment_problems(store, hunk, entry):
         return []
     return ['adds code comments (' + '; '.join(hunk['comments'][:3]) + '): remove them, since the owner allows no new '
             "comment in code (commented-out code included), or record the owner's approval as owner_approval"]
+
+
+def evidence_problems(store, hunk, entry, current=None, before=None):
+    """What the entry's evidence for this hunk lacks: the complete callers of an existing function it changes or of a
+    failure line it adds or removes, with the owner's approval where a caller outside the ticket's flow sees another
+    result; with the source versions, also every place the recorded searches find and lines the citations name."""
+    entry = entry or {}
+    problems = []
+    units, failures = hunk.get('changed_units') or [], hunk.get('failure_lines') or []
+    if units or failures:
+        changes = ', '.join(filter(None, ['existing ' + ', '.join(units) if units else '',
+                                          'what callers see on failure (' + ', '.join(failures) + ')' if failures else '']))
+        callers = entry.get('callers')
+        try:
+            tracing.validate_enumeration(callers, 'callers', approvable=True)
+        except ValueError as error:
+            problems.append('changes ' + changes + ' without the list of its callers (' + str(error) + '): search the '
+                            'repository for the changed code (`ase task find`), give every place found its effect '
+                            '(requested, unchanged, changed or unrelated) and why, and name in unverified what the '
+                            'search cannot reach (calls through an interface, a registration, reflection or '
+                            'configuration, other repositories, stored data)')
+            callers = None
+        if callers is not None:
+            problems += tracing.subject_problems(callers, 'callers', hunk['removed'] + hunk['added'], units)
+            changed = [row['at'] for row in callers['places'] if row['effect'] == 'changed']
+            approved = _approval_problem(store, entry.get('owner_approval')) is None
+            if changed and not approved:
+                problems.append('changes behaviour for callers outside the ticket\'s flow (' + ', '.join(changed[:10])
+                                + "): that is the owner's decision unless the ticket asks for this contract to change; "
+                                'name those callers and the options with their trade-offs, hold the dependent code and '
+                                'record the reply as owner_approval')
+            if current is not None:
+                # Broad impact the owner approved for this list is not listed place by place; its unverified note
+                # says so.
+                broad = (_approval_problem(store, callers.get('owner_approval')) is None
+                         and bool(callers.get('unverified')))
+                # Only a removal may leave a search with no place in the current version.
+                problems += tracing.enumeration_problems(callers, 'callers', current, *filter(None, [before]),
+                                                         broad=broad, removal=_names_removed(callers, hunk))
+                found = current.hits(callers['query'])
+                # Finding only the changed code itself is no list of callers: who calls it is still unknown.
+                if found and set(found) <= _own_lines(hunk) and not callers.get('unverified'):
+                    problems.append('callers query finds only the changed code itself (' + ', '.join(found[:5])
+                                    + '): search for its uses, or name in unverified what calls it (a framework route '
+                                    'or registration, reflection, another repository)')
+    if current is not None and isinstance(entry.get('search'), dict):
+        missing = [item for text_value in entry['search'].get('checked') or [] if isinstance(text_value, str)
+                   for item in tracing.missing_citations(text_value, current, *filter(None, [before]))]
+        if missing:
+            problems.append('search checked cites lines that do not exist: ' + ', '.join(missing[:10]))
+    return problems
+
+
+def _names_removed(callers, hunk):
+    """True when the list searches for a function the hunk removes: only then may it find no current place."""
+    return any(re.search(r'(?<!\w)' + re.escape(unit) + r'(?!\w)', query)
+               for unit in hunk.get('removed_units') or [] for query in callers['query'])
+
+
+def _own_lines(hunk):
+    """`path:line` of the hunk's own lines in the current version and of the changed functions' declarations."""
+    groups = [row for row in hunk.get('opcodes') or []]
+    lines = set(range(groups[0][3] + 1, groups[-1][4] + 1)) if groups else set()
+    return {hunk['path'] + ':' + str(line) for line in lines | set(hunk.get('unit_lines') or [])}
+
+
+def broad_notes(store, entries, current):
+    """What an owner-approved broad callers list leaves unlisted: its place count and whether the approval is
+    verified, so the owner sees the decision claimed in their name."""
+    notes = []
+    for hunk_id, entry in sorted(entries.items()):
+        callers = entry.get('callers')
+        if not isinstance(callers, dict) or 'owner_approval' not in callers:
+            continue
+        approval = callers['owner_approval']
+        found = len(current.hits(callers['query']))
+        if found > tracing.MAX_PLACES:
+            reference = approval if isinstance(approval, str) else str(approval.get('ref')) + ' (quote: '
+            reference += '' if isinstance(approval, str) else str(approval.get('quote'))[:120] + ')'
+            notes.append(hunk_id + ': callers not listed one by one (' + str(found) + ' places), broad impact approved '
+                         'by the owner (' + reference + ', ' + ('verified' if isinstance(approval, str) and
+                         _approval_problem(store, approval) is None else 'owner-asserted, not verified') + ')')
+    return notes
+
+
+def trace_problems(intent, before, current, changed_paths=()):
+    """What the intent's trace lacks against the code it analysed (the baseline): citations that name no line, places
+    its own searches find that it leaves out, and, once there is a diff, any link to the files it changes."""
+    trace = intent.get('trace')
+    if trace is None:
+        return []
+    problems = []
+    missing = [item for step in trace['path'] for item in tracing.missing_citations(step, before, current)]
+    if missing:
+        problems.append('path cites lines that do not exist: ' + ', '.join(missing[:10]))
+    cited = {found[0] for found in (
+        [tracing.place(item) for step in trace['path'] for item in tracing.citations(step)]
+        + [tracing.place(row['at']) for field in ('entry_points', 'consumers') for row in trace[field]['places']])
+        if found}
+    if changed_paths and not cited & set(changed_paths):
+        problems.append('does not reach the code the diff changes: cite at least one changed file ('
+                        + ', '.join(sorted(changed_paths)[:5]) + ') in its path or places')
+    for field in ('entry_points', 'consumers'):
+        problems += tracing.enumeration_problems(trace[field], field, before, current)
+    return ['Change justification: intent.trace ' + item for item in problems]
+
+
+def unverified(intent, entries):
+    """What the implementer states was not checked: the trace's list, each callers record's, or a missing trace."""
+    trace = intent.get('trace')
+    items = [LEGACY_TRACE] if trace is None else list(trace['unverified'])
+    items += [field + ': ' + trace[field]['unverified'] for field in ('entry_points', 'consumers')
+              if trace is not None and trace[field].get('unverified')]
+    items += [hunk_id + ': ' + entry['callers']['unverified'] for hunk_id, entry in sorted(entries.items())
+              if isinstance(entry.get('callers'), dict) and entry['callers'].get('unverified')]
+    return items
+
+
+def corpora(store, baseline, source, files):
+    """(current, base) text of the repository the gate searches; `files` holds the changed paths' (before, after)."""
+    current = tracing.read_corpus(store.repo, sorted(source['files']))
+    changed = {path for path in set(baseline['files']) | set(source['files'])
+               if baseline['files'].get(path) != source['files'].get(path)}
+
+    def base():
+        # An unchanged file is the same text in both versions: read once, shared.
+        texts = {path: current.texts[path] for path in baseline['files'] if path not in changed and path in current.texts}
+        texts.update((path, files[path][0]) for path in changed if path in files and files[path][0] is not None)
+        return texts, [path for path in current.skipped if path in baseline['files'] and path not in changed]
+    # Read only when a record is checked: listing hunks without evidence reads no file.
+    return current, tracing.Corpus(base)
+
+
+def base_versions(store, contract, task_id=None):
+    """(current, base): the base is the task's recorded baseline (taken at the first run or at approval; edits may
+    already follow it), else the contract's base ref (the branch may already hold work), else the tree itself."""
+    from ..gates import source_snapshot
+    from ..repositories import base_baseline
+    from ..tasks import contract_repository
+    source = source_snapshot(store, contract, task_id=task_id)
+    recorded = None
+    if task_id is not None:
+        recorded = (read_record(store.db, 'baseline', task_id)['payload']
+                    or read_record(store.db, 'approval_baseline', task_id)['payload'])
+    wanted = contract_repository(store, contract)
+    if recorded and recorded.get('files'):
+        baseline = recorded
+    elif wanted['base']:
+        baseline = {**source, **base_baseline(store.repo, wanted['path'], wanted['base'], source['files'])}
+    else:
+        tree = tracing.read_corpus(store.repo, sorted(source['files']))
+        return tree, tree
+    _, files, _ = current_hunks(store, contract, task_id, baseline, source)
+    return corpora(store, baseline, source, files)
+
+
+def evidence_file(store, contract, task_id):
+    """The trace and the ledger as the independent code review receives them (None when justification is off)."""
+    if not enabled(contract):
+        return None
+    import hashlib
+    from ..state import encode
+    recorded = ledger(store, task_id)
+    # The claims the review judges: owner approvals and answers recorded later do not make it stale, while a list's
+    # claim of an owner-approved broad impact (a marker, not the words) does, because the review should see it.
+    content = encode({'note': 'The implementer\'s evidence records: claims to verify, not verdicts. Check that the '
+                              'trace and each callers list miss no entry point, caller or consumer of the changed code.',
+                      'trace': (contract.get('intent') or {}).get('trace'),
+                      'entries': [_claims(row) for row in recorded['entries']],
+                      'held': [{name: value for name, value in row.items() if name != 'owner_answer'}
+                               for row in recorded.get('held') or []]})
+    return {'path': EVIDENCE_FILE, 'content': content, 'sha256': hashlib.sha256(content.encode('utf-8')).hexdigest()}
+
+
+def _claims(entry):
+    """A ledger entry without the owner's approvals: the implementer's claims, which the review judges."""
+    row = {name: value for name, value in entry.items() if name != 'owner_approval'}
+    if isinstance(row.get('callers'), dict):
+        broad = 'owner_approval' in row['callers']
+        row['callers'] = {name: value for name, value in row['callers'].items() if name != 'owner_approval'}
+        if broad:
+            row['callers']['owner_approved_broad_impact'] = True  # The reviewer sees that the list claims it.
+    return row
+
+
+def evidence_lists(store, contract, task_id):
+    """{list id: (enumeration, version)} the independent review checks with its own searches: the trace's lists
+    (base version) and each recorded callers list (current version)."""
+    trace = (contract.get('intent') or {}).get('trace')
+    lists = {'trace.' + field: (trace[field], 'base') for field in ('entry_points', 'consumers')} if trace else {}
+    lists.update(('callers:' + row['hunk'], (row['callers'], 'current')) for row in ledger(store, task_id)['entries']
+                 if isinstance(row.get('callers'), dict))
+    return lists
+
+
+def evidence_check_schema(schema, list_ids):
+    """The review result with one evidence_check row per list: the reviewer's own searches, the places it saw the list
+    miss, and its verdict."""
+    import copy
+    schema = copy.deepcopy(schema)
+    bounded = {'type': 'string', 'minLength': 1, 'maxLength': 1000}
+    schema['properties'][EVIDENCE_CHECK] = {
+        'type': 'array', 'minItems': len(list_ids), 'maxItems': len(list_ids), 'items': {
+            'type': 'object', 'additionalProperties': False,
+            'required': ['list', 'queries', 'missing', 'verdict', 'reason'],
+            'properties': {
+                'list': {'type': 'string', 'enum': list(list_ids)},
+                'queries': {'type': 'array', 'minItems': 1, 'maxItems': MAX_REVIEW_QUERIES, 'items': {
+                    'type': 'string', 'minLength': 1, 'maxLength': tracing.MAX_QUERY_CHARACTERS}},
+                'missing': {'type': 'array', 'maxItems': MAX_REVIEW_QUERIES * 4, 'items': bounded},
+                'verdict': {'type': 'string', 'enum': ['complete', 'incomplete']}, 'reason': bounded}}}
+    schema['required'].append(EVIDENCE_CHECK)
+    return schema
+
+
+def evidence_check_problems(store, contract, task_id, receipt, versions):
+    """(blocked, unverified) from the review's evidence_check: its searches run over the repository, and a place they
+    or the reviewer find that a list leaves out, or a list judged incomplete, sends the work back."""
+    from ..evidence.representation import BEFORE_PREFIX
+    from .justification_sessions import _payload
+    lists = evidence_lists(store, contract, task_id)
+    if not lists or not receipt or versions is None:
+        return [], []
+    rows = {row.get('list'): row for row in _payload(receipt).get(EVIDENCE_CHECK) or [] if isinstance(row, dict)}
+    blocked, notes = [], []
+    for list_id, (value, version) in sorted(lists.items()):
+        row, label = rows.get(list_id), 'Evidence check: ' + list_id
+        if row is None:
+            blocked.append(label + ' was not checked by the independent review; run verification again')
+            continue
+        corpus = versions[1] if version == 'base' else versions[0]
+        listed = {tracing.at_key(place['at']) for place in value['places']}
+        for query in row.get('queries') or []:
+            try:
+                tracing.validate_queries([query], 'review')
+            except ValueError as error:
+                notes.append(label + ': the reviewer\'s query was not run (' + str(error) + ')')
+                continue
+            if tracing.general(query):
+                notes.append(label + ': the reviewer\'s query ' + query + ' matches any text and was not run')
+                continue
+            found = corpus.hits([query])
+            if len(found) > tracing.MAX_PLACES:
+                notes.append(label + ': the reviewer\'s query ' + query + ' finds ' + str(len(found)) + ' places, '
+                             'too many to compare')
+                continue
+            left_out = [key for key in found if key not in listed]
+            if left_out:
+                blocked.append(label + ' leaves out ' + str(len(left_out)) + ' place(s) the reviewer\'s search '
+                               + query + ' finds (' + ', '.join(left_out[:10]) + '): add each with its effect and '
+                               'why, extend the list\'s query, and verify again')
+        cited = [(path.removeprefix(BEFORE_PREFIX), line) for item in row.get('missing') or []
+                 for path, line in filter(None, map(tracing.place, tracing.citations(item)))]
+        named = [found for found in cited if corpus.exists(*found) and found[0] + ':' + str(found[1]) not in listed]
+        unknown = [path + ':' + str(line) for path, line in cited if not corpus.exists(path, line)]
+        if unknown:
+            notes.append(label + ': places the reviewer names that do not exist in the ' + version + ' version: '
+                         + ', '.join(unknown[:10]))
+        if named:
+            blocked.append(label + ' leaves out places the reviewer names: '
+                           + ', '.join(path + ':' + str(line) for path, line in named[:10]))
+        elif row.get('verdict') == 'incomplete':
+            blocked.append(label + ' is judged incomplete by the independent review: ' + str(row.get('reason'))[:300])
+    return blocked, notes
+
+
+def reviewed_evidence(receipt):
+    """The evidence records the independent code review was given, or None when its packet carried none."""
+    from ..evidence.compact import expand_packet
+    from ..protocol import decode_json
+    from ..runner import verify_receipt
+    try:
+        verify_receipt(receipt, require_current_policy=False)
+        with open(receipt['artifacts']['request']['path'], 'rb') as stream:
+            request = decode_json(stream.read())
+        files = expand_packet(request['source_packet'])['files']
+    except (ValueError, OSError, KeyError, TypeError):
+        return None
+    return next((row['content'] for row in files if isinstance(row, dict) and row.get('path') == EVIDENCE_FILE), None)
 
 
 def _structural(hunk):
@@ -356,10 +661,12 @@ def approvals(store, hunks, entries):
     """Every owner approval the ledger cites, with whether a captured prompt backs it (quotes are not verified)."""
     rows = []
     for hunk in hunks:
-        approval = (entries.get(hunk['id']) or {}).get('owner_approval')
-        if approval is not None:
-            verified = isinstance(approval, str) and _approval_problem(store, approval) is None
-            rows.append({'hunk': hunk['id'], 'categories': hunk['categories'], 'approval': approval, 'verified': verified})
+        entry = entries.get(hunk['id']) or {}
+        for approval, categories in ((entry.get('owner_approval'), hunk['categories']),
+                                     ((entry.get('callers') or {}).get('owner_approval'), ['broad callers'])):
+            if approval is not None:
+                verified = isinstance(approval, str) and _approval_problem(store, approval) is None
+                rows.append({'hunk': hunk['id'], 'categories': categories, 'approval': approval, 'verified': verified})
     return rows
 
 
@@ -369,19 +676,29 @@ def task_repository(store, contract):
     return repository_path(store.repo, contract_repository(store, contract)['path'])
 
 
-def ledger_gate(store, contract, task_id, hunks):
-    """Blocked reasons: one line per unjustified hunk, naming the hunk and why it is blocked."""
+def ledger_gate(store, contract, task_id, hunks, versions=None):
+    """Blocked reasons: one line per unjustified hunk, naming the hunk and why it is blocked, then what the intent's
+    trace and the held findings' evidence lack. versions: (current, base) corpora the recorded searches run on."""
     intent = contract.get('intent')
     if intent is None:
-        return ['Change justification: intent contract missing; add intent (problem, requirements, unchanged) '
+        return ['Change justification: intent contract missing; add intent (problem, requirements, unchanged, trace) '
                 'before implementation']
+    current, before = versions or (None, None)
     entries = current_entries(store, task_id, hunks)
     blocked = []
     for hunk in hunks:
-        problems = entry_problems(store, intent, entries, hunk, hunks)
+        problems = (entry_problems(store, intent, entries, hunk, hunks)
+                    + evidence_problems(store, hunk, entries.get(hunk['id']), current, before))
         if problems:
             blocked.append('Change justification: hunk ' + hunk['id'] + ' (' + hunk['header'] + ') blocked: '
                            + '; '.join(problems))
+    if versions is not None:
+        blocked += trace_problems(intent, before, current, {hunk["path"] for hunk in hunks})
+        for row in ledger(store, task_id).get('held') or []:
+            missing = tracing.missing_citations(row['evidence'], current, before)
+            if missing:
+                blocked.append('Change justification: held finding "' + row['finding'][:80] + '" cites lines that do '
+                               'not exist: ' + ', '.join(missing[:10]))
     return blocked
 
 
@@ -434,9 +751,17 @@ def justification_gate(store, contract, task_id, current, baseline, source):
     from ..evidence.representation import part_key, parts
     from .complexity import count
     from .hunks import load_patterns
-    hunks, _, problems = current_hunks(store, contract, task_id, baseline, source)
-    blocked = problems + ledger_gate(store, contract, task_id, hunks)
+    hunks, files, problems = current_hunks(store, contract, task_id, baseline, source)
+    versions = corpora(store, baseline, source, files) if baseline else None
+    blocked = problems + ledger_gate(store, contract, task_id, hunks, versions)
     entries = current_entries(store, task_id, hunks)
+    stale = _review_evidence_problems(store, contract, task_id)
+    blocked += stale
+    review_notes = []
+    if not stale:
+        checked, review_notes = evidence_check_problems(
+            store, contract, task_id, read_record(store.db, 'verification', task_id + ':review')['payload'], versions)
+        blocked += checked
     try:
         new_things, totals = count(hunks, load_patterns(store.repo))
     except ValueError:
@@ -446,8 +771,15 @@ def justification_gate(store, contract, task_id, current, baseline, source):
     rejected = []
     report = {'hunks': [hunk['id'] for hunk in hunks], 'coverage_gaps': gaps, 'author_questions': [],
               'new_things': totals, 'approvals': approvals(store, hunks, entries), 'held': held(store, task_id),
+              'unverified': ((unverified(contract['intent'], entries) if 'intent' in contract else []) + review_notes
+                             + (broad_notes(store, entries, versions[0]) if versions is not None else [])),
               'note': 'Ablation is relative to the task\'s own tests; author answers and quote-only approvals are '
-                      'implementer-recorded claims, reported for the human reviewer.'}
+                      'implementer-recorded claims, reported for the human reviewer. The gate reruns the recorded '
+                      'searches and checks cited lines exist; whether a search was the right one is the independent '
+                      'review\'s judgment, and unverified lists what the implementer states was not checked.'}
+    if versions is not None and versions[0].skipped:
+        report['unverified'].append('the gate\'s searches skipped ' + str(len(versions[0].skipped)) + ' file(s) over '
+                                    '1 MiB or not UTF-8 text, for example ' + ', '.join(versions[0].skipped[:3]))
     keys = {purpose: sessions.key(task_id, None, purpose) for purpose in sessions.PURPOSES}
     from .blind import key as blind_key
     # Each pass must be its own session: never the implementation's, another verifier's or the other pass's.
@@ -469,6 +801,21 @@ def justification_gate(store, contract, task_id, current, baseline, source):
             found, report['owner_decided'] = sessions.complexity_gate(receipt, new_things, entries, store)
             rejected += found
         else:
-            author_blocked, report['author_questions'] = sessions.author_gate(store, contract, task_id, receipt, entries)
+            author_blocked, report['author_questions'] = sessions.author_gate(store, contract, task_id, receipt, entries,
+                                                                             versions)
             blocked += author_blocked
     return blocked, rejected, report
+
+
+def _review_evidence_problems(store, contract, task_id):
+    """The independent code review must have judged the current trace and ledger, not earlier or no records."""
+    receipt = read_record(store.db, 'verification', task_id + ':review')['payload']
+    current = evidence_file(store, contract, task_id)
+    reviewed = reviewed_evidence(receipt) if receipt and current is not None else None
+    if not receipt or current is None or reviewed == current['content']:
+        return []
+    if reviewed is None:
+        return ['Change justification: the independent code review ran without the trace and ledger (an earlier '
+                'runtime, or a review before they were recorded); run verification again so it checks them']
+    return ['Change justification: the independent code review did not judge the current trace and ledger (they were '
+            'recorded or changed after it ran); run verification again so it checks them against the code']

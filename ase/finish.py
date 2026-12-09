@@ -245,6 +245,9 @@ def finish(store, task_id, base, *, allow_protected=False, allow_large=False, al
         else:
             review.append('Held for your decision, not in this change: ' + row['finding'] + ' Question: ' + row['question']
                           + ' Evidence: ' + row['evidence'] + ' Recommendation: ' + row['recommendation'])
+    # What was not checked reaches the owner before a push, not only the gate's JSON. It is listed, never a reason to
+    # hold READY: an honest list must cost nothing.
+    not_verified = list((gate.get('change_justification') or {}).get('unverified') or [])
     report = {'task': task, 'quality_gate': gate, 'usage': task_usage(store, task_id)}
     body = render(report)
     ci_line = f"ci-check against {base} (merge-base {fork[:12]}): {check['status']}"
@@ -260,6 +263,8 @@ def finish(store, task_id, base, *, allow_protected=False, allow_large=False, al
         ci_line += '\n\n**Needs owner review**\n' + ''.join('\n- ' + item for item in review)
     if asserted:
         ci_line += '\n\n**Owner decisions**\n' + ''.join('\n- ' + item for item in asserted)
+    if not_verified:
+        ci_line += '\n\n**Not verified**\n' + ''.join('\n- ' + item for item in not_verified)
     body = body.replace('### Enforcement', '### Deterministic checks\n\n' + ci_line + '\n\n### Enforcement', 1)
     write_body = True
     if private:
@@ -301,6 +306,7 @@ def finish(store, task_id, base, *, allow_protected=False, allow_large=False, al
             'pending_events': inbox['events'], 'pending_events_hint': events_hint,
             'head': head, 'base': base, 'merge_base': fork, 'repository': str(repo), 'gate_status': gate.get('status'), 'overrides': overrides,
             'override_owner': override_owner, 'needs_owner_review': review, 'owner_asserted': asserted,
+            'not_verified': not_verified,
             'approval_provenance': 'owner_asserted' if unverified else 'captured_prompt' if approvals else None,
             'ci_check': {'status': check['status'], 'findings': check['findings']}, 'dirty': dirty,
             'reasons': reasons, 'pr_body': body, 'write_body_file': write_body,

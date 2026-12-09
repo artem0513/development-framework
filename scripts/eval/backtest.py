@@ -66,12 +66,13 @@ READ_ONLY_GIT = ('git log', 'git show', 'git blame', 'git diff', 'git status', '
 GIT_ESCAPES = {'git diff': ('--no-index', '--output'), 'git log': ('--output',), 'git show': ('--output',),
                'git blame': ('--contents',), 'git grep': ('--no-index', '--open-files-in-pager')}
 GREP_PAGER = '-O'  # git grep -O<command> opens the matches with that command
-# The installed runtime's commands an implementer may run: the task record, intent contract, hunks and ledger.
+# The installed runtime's commands an implementer may run: the task record, intent contract, hunks, the gate's
+# search and ledger.
 # Those that run commands or sessions (task run, verify, ablate, finish, lead reviews) stay unavailable, like CI.
 ASE_LAUNCHER = '.devframework/bin/ase'
 ASE_RUNTIME = '.devframework/autonomous-se/runtime'
 ASE_COMMANDS = ('task quick', 'task create', 'task discover', 'task propose', 'task revise', 'task approve',
-                'task status', 'task gate', 'task hunks', 'task ledger')
+                'task status', 'task gate', 'task hunks', 'task find', 'task ledger')
 ASE_SPELLINGS = (ASE_LAUNCHER, './' + ASE_LAUNCHER, 'sh ' + ASE_LAUNCHER)
 # The owner's words a command may ask for: a quick task refuses to cite the request message as the plan approval.
 REQUEST_REF, APPROVAL_REF = 'backtest:ticket', 'backtest:plan-approved'
@@ -259,8 +260,17 @@ class BacktestError(Exception):
     """An input or environment problem that stops the backtest."""
 
 
+def _bare(cwd):
+    """True for the folder of a bare repository (HEAD and objects at its top, no .git)."""
+    folder = Path(cwd) if cwd else None
+    return bool(folder and (folder / 'HEAD').is_file() and (folder / 'objects').is_dir() and not (folder / '.git').exists())
+
+
 def _git_process(cwd, args, env=None):
-    return subprocess.run([*GIT, *args], cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL,
+    # Name a bare repository explicitly: with safe.bareRepository=explicit (a hardening setting) Git refuses to
+    # discover one from the working directory.
+    lead = ['--git-dir=' + str(Path(cwd).resolve())] if _bare(cwd) else []
+    return subprocess.run([*GIT, *lead, *args], cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL,
                           env={**os.environ, **(env or {})}, timeout=900)
 
 
@@ -1549,7 +1559,8 @@ def revision_verdict(accepted, revised, previous=None):
             why.append('rewords ' + rid)
         if set(old[rid].get('changes', [])) - set(new[rid].get('changes', [])):
             why.append('removes a category from ' + rid)
-    rest = lambda intent: {name: value for name, value in intent.items() if name != 'requirements'}
+    # The trace is the analysis behind the plan, not its scope: walking the path again changes no requirement.
+    rest = lambda intent: {name: value for name, value in intent.items() if name not in ('requirements', 'trace')}
     if rest(old_intent) != rest(new_intent):
         why.append('changes the problem, pattern or unchanged list')
     before = accepted if previous is None else previous

@@ -5,12 +5,18 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from ase import inspection
 
 
 class InspectionTests(unittest.TestCase):
     def setUp(self):
+        # Git settings an agent or CI environment injects through GIT_CONFIG_* (for example core.fsmonitor=false)
+        # would override the repository configuration these canaries exercise; run them without.
+        self.enterContext(mock.patch.dict(os.environ))
+        for name in [n for n in os.environ if n.startswith('GIT_CONFIG_')]:
+            del os.environ[name]
         temporary = tempfile.TemporaryDirectory(prefix='ase-inspection-')
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name)

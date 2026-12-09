@@ -212,6 +212,14 @@ class VerificationService:
                     handoff.update(blind_findings=blind_findings, blind_receipt_sha256=blind_sha256)
                     handoff['instruction'] += blind.CONFLICT_INSTRUCTION
                     schema = blind.conflict_schema(schema, [row['finding_id'] for row in blind_findings])
+                from . import justification
+                if stage_id is None and justification.enabled(task['contract']):
+                    # The whole-task review checks the implementer's evidence with searches the gate then runs.
+                    lists = sorted(justification.evidence_lists(context.store, task['contract'], task_id))
+                    if lists:
+                        handoff['evidence_lists'] = lists
+                        handoff['instruction'] += justification.EVIDENCE_INSTRUCTION
+                        schema = justification.evidence_check_schema(schema, lists)
             backend = backend_for(task['contract'], role)
             planned.append((label, runners[backend], adapters[backend], context._request(task_id, role, schema, handoff)))
         for part in review_parts(task['contract']):

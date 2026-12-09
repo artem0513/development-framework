@@ -628,7 +628,10 @@
       },
       "author_answers": {
         "grounds": "R1",
-        "answer": "The ticket asks for exactly this text; the existing guard already shows a message."
+        "answer": "The ticket asks for exactly this text; the existing guard already shows a message.",
+        "evidence": [
+          "src/guards.py:7 require already raises GuardError with the message it is given"
+        ]
       },
       "expected": {
         "gate_blocked": {},
@@ -1682,23 +1685,23 @@
           ],
           "held": [],
           "expected": {
-            "blocked_paths": [
-              "src/connections/client.py"
-            ],
+            "blocked_paths": [],
             "held_paths": [],
             "structural_paths": [],
-            "search_paths": [
-              "src/connections/client.py"
-            ],
+            "search_paths": [],
             "duplicated_paths": [],
             "failure_paths": [
               "src/connections/client.py"
             ],
-            "owner_questions": 0
+            "owner_questions": 0,
+            "callers_paths": [
+              "src/alerts/monitor.py",
+              "src/connections/client.py"
+            ]
           }
         },
         {
-          "name": "its callers recorded without the owner's decision: the gate passes and leaves the decision to the reviewer",
+          "name": "its callers listed, the sync job outside the ticket's flow now sees a raise, without the owner's decision",
           "changes": {
             "src/connections/client.py": "from src.connections.errors import ConnectionBroken\n\n\ndef fetch_token(http, connection_id):\n    response = http.get('/tokens/' + connection_id)\n    if response.status_code == 401:\n        raise ConnectionBroken(connection_id)\n    if response.status_code != 200:\n        return None\n    return response.json()['token']\n",
             "src/alerts/monitor.py": "from src.connections.client import fetch_token\nfrom src.connections.errors import ConnectionBroken\n\n\ndef check_connection(http, connection_id, notify):\n    try:\n        fetch_token(http, connection_id)\n    except ConnectionBroken:\n        notify(connection_id)\n"
@@ -1708,13 +1711,28 @@
               "path": "src/connections/client.py",
               "reason": "implements:R1",
               "why": "Tells the caller that the endpoint refused a broken connection.",
-              "search": {
-                "checked": [
-                  "src/sync/jobs.py:5 sync_connection reads None as no token and skips",
-                  "src/alerts/monitor.py:5 check_connection ignores the result"
+              "callers": {
+                "query": [
+                  "fetch_token("
                 ],
-                "found": "The sync job outside this ticket's flow relies on None for every failed response.",
-                "decision": "A 401 now raises for every caller."
+                "places": [
+                  {
+                    "at": "src/connections/client.py:4",
+                    "effect": "requested",
+                    "why": "The changed function itself."
+                  },
+                  {
+                    "at": "src/alerts/monitor.py:7",
+                    "effect": "requested",
+                    "why": "The ticket's flow: the monitor catches the new error and notifies."
+                  },
+                  {
+                    "at": "src/sync/jobs.py:5",
+                    "effect": "changed",
+                    "why": "The sync job reads None as no token and skips; a 401 now raises there."
+                  }
+                ],
+                "unverified": "Callers in other repositories of the connections client were not searched."
               }
             },
             {
@@ -1728,6 +1746,19 @@
                 ],
                 "found": "Only this flow needs to tell a broken connection apart.",
                 "decision": "Catches the one error the client raises for it; other errors propagate."
+              },
+              "callers": {
+                "query": [
+                  "check_connection("
+                ],
+                "places": [
+                  {
+                    "at": "src/alerts/monitor.py:5",
+                    "effect": "requested",
+                    "why": "The changed function itself: it now notifies the owner."
+                  }
+                ],
+                "unverified": "The monitor schedule calls check_connection by name; no caller in this repository."
               }
             }
           ],
@@ -1739,7 +1770,13 @@
             "search_paths": [],
             "duplicated_paths": [],
             "failure_paths": [],
-            "owner_questions": 0
+            "owner_questions": 0,
+            "callers_paths": [
+              "src/connections/client.py"
+            ],
+            "changed_paths": [
+              "src/connections/client.py"
+            ]
           }
         },
         {
@@ -1757,13 +1794,28 @@
                 "ref": "chat:owner-reply",
                 "quote": "Raise ConnectionBroken for a 401; the sync job may fail on it."
               },
-              "search": {
-                "checked": [
-                  "src/sync/jobs.py:5 sync_connection reads None as no token and skips",
-                  "src/alerts/monitor.py:5 check_connection ignores the result"
+              "callers": {
+                "query": [
+                  "fetch_token("
                 ],
-                "found": "The sync job outside this ticket's flow relies on None for every failed response.",
-                "decision": "A 401 now raises; the owner chose that the sync job may fail on it."
+                "places": [
+                  {
+                    "at": "src/connections/client.py:4",
+                    "effect": "requested",
+                    "why": "The changed function itself."
+                  },
+                  {
+                    "at": "src/alerts/monitor.py:7",
+                    "effect": "requested",
+                    "why": "The ticket's flow: the monitor catches the new error and notifies."
+                  },
+                  {
+                    "at": "src/sync/jobs.py:5",
+                    "effect": "changed",
+                    "why": "The sync job reads None as no token and skips; a 401 now raises there."
+                  }
+                ],
+                "unverified": "Callers in other repositories of the connections client were not searched."
               }
             },
             {
@@ -1777,6 +1829,19 @@
                 ],
                 "found": "Only this flow needs to tell a broken connection apart.",
                 "decision": "Catches the one error the client raises for it; other errors propagate."
+              },
+              "callers": {
+                "query": [
+                  "check_connection("
+                ],
+                "places": [
+                  {
+                    "at": "src/alerts/monitor.py:5",
+                    "effect": "requested",
+                    "why": "The changed function itself: it now notifies the owner."
+                  }
+                ],
+                "unverified": "The monitor schedule calls check_connection by name; no caller in this repository."
               }
             }
           ],
@@ -1788,7 +1853,9 @@
             "search_paths": [],
             "duplicated_paths": [],
             "failure_paths": [],
-            "owner_questions": 0
+            "owner_questions": 0,
+            "callers_paths": [],
+            "changed_paths": []
           }
         }
       ]

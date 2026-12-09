@@ -4,7 +4,9 @@ A blocking finding normally needs a fix and a fresh review. The owner may instea
 or disprove any finding. A disproof cites either a captured `prompt:<id>` recorded after the
 review ran (verified) or, where prompt-capture hooks are not allowed (for example a workplace
 that forbids agent hooks), the chat reference plus the owner's exact words (owner-asserted, not
-verified); a P2 waiver needs the same. The gate JSON keeps the redacted excerpt or quote; the PR
+verified); a P2 waiver needs the same. A disproof also shows its evidence: `path:line` citations of
+existing lines that contradict the finding, so the owner decides on the code, not on an argument. The gate JSON
+keeps the redacted excerpt or quote; the PR
 body names the reference and whether it is verified. Neither is a separate human identity. A
 captured prompt must postdate the review, so a decision made before a re-review is restated.
 Dispositions match by finding content and the current contract, so an identical finding that a
@@ -111,6 +113,25 @@ def review_followup_schema(schema, history):
     return schema
 
 
+def _disproof_evidence(root, evidence):
+    """A disproof shows the code that contradicts the finding: `path:line` citations of lines that exist."""
+    from .review.justification_sessions import MAX_EVIDENCE
+    from .review.tracing import citations, cites, missing_citations, place, read_corpus
+    if (not 1 <= len(evidence) <= MAX_EVIDENCE
+            or not all(cites(item) for item in evidence)):
+        raise ValueError('A disproof needs --evidence, 1 to ' + str(MAX_EVIDENCE) + ' times, each citing as path:line '
+                         'the code that contradicts the finding; first try to prove the finding right')
+    for item in evidence:
+        text(item, 'evidence', limit=1000)
+    root = Path(root).resolve()
+    # Only files of this repository are evidence: a path that leaves it is never opened.
+    paths = {found[0] for item in evidence for citation in citations(item)
+             for found in [place(citation)] if found and (root / found[0]).resolve().is_relative_to(root)}
+    missing = [citation for item in evidence for citation in missing_citations(item, read_corpus(root, sorted(paths)))]
+    if missing:
+        raise ValueError('Disproof evidence cites lines that do not exist: ' + ', '.join(missing[:10]))
+
+
 def _excerpt(text, limit=300):
     """Credential-redacted tail of the owner prompt (decisions tend to come last); local JSON only."""
     from .core import redact
@@ -131,7 +152,7 @@ def disposition_result(finding, disposition):
     return {'id': finding_id(finding), 'severity': finding['severity'], 'message': finding.get('message'),
             'disposition': disposition['disposition'], 'user_message_ref': disposition['user_message_ref'],
             'verified': bool(disposition.get('verified')), 'prompt_excerpt': disposition.get('prompt_excerpt'),
-            'owner_quote': disposition.get('owner_quote')}
+            'owner_quote': disposition.get('owner_quote'), 'evidence': disposition.get('evidence', [])}
 
 
 def _effective_row(row, dispositions):
@@ -375,11 +396,15 @@ class Findings:
             raise ValueError('Unknown finding id for the current review receipt')
         return finding, receipt, []
 
-    def dispose(self, task_id, key, disposition, *, reason, user_message_ref, owner_quote=None):
+    def dispose(self, task_id, key, disposition, *, reason, user_message_ref, owner_quote=None, evidence=()):
         if disposition not in DISPOSITIONS:
             raise ValueError('Disposition must be waive or disprove')
         text(reason, 'reason', limit=4000)
         text(user_message_ref, 'user_message_ref', limit=2000)
+        # Evidence belongs to a disproof; a waiver accepts the finding and records none.
+        evidence = list(evidence or ()) if disposition == 'disprove' else []
+        if disposition == 'disprove':
+            _disproof_evidence(self.store.repo, evidence)
         from .tasks import TaskService
         from .state import now
         tasks = TaskService(self.store)
@@ -405,7 +430,7 @@ class Findings:
                  # Capture proves when the owner wrote, not what it covers; the excerpt lets readers check.
                  'prompt_excerpt': _excerpt(captured['text']) if captured else None,
                  'owner_quote': _excerpt(owner_quote) if owner_quote and captured is None else None,
-                 'contract_hash': contract_hash, 'recorded': now()}
+                 'evidence': evidence, 'contract_hash': contract_hash, 'recorded': now()}
         with transaction(self.store.db) as db:
             latest = self.journal(task_id) if journal_rows else []
             if (tasks.snapshot(task_id)['contract_hash'] != contract_hash

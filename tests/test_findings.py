@@ -14,9 +14,14 @@ from test_runner import patched_verify_receipt
 
 P1 = {"severity": "P1", "path": "app.py", "line": 3, "message": "Null dereference"}
 P2 = {"severity": "P2", "path": "app.py", "line": 9, "message": "Style-only duplication"}
+# A disproof cites code that exists; this repository's own source stands in for the reviewed project.
+REPOSITORY = Path(__file__).resolve().parents[1]
+EVIDENCE = ['ase/findings.py:1 the module the finding names']
 
 
 class _Store:
+    repo = REPOSITORY
+
     def __init__(self):
         self.db = sqlite3.connect(':memory:', isolation_level=None)
         self.db.execute('CREATE TABLE runtime_records(kind TEXT, key TEXT, revision INT, payload TEXT, updated TEXT, PRIMARY KEY(kind,key))')
@@ -55,20 +60,36 @@ class FindingServiceTests(unittest.TestCase):
 
     def test_disprove_needs_owner_reference_and_known_finding(self):
         with self.assertRaises(ValueError):
-            self.service.dispose('t', finding_id(P1), 'disprove', reason='guarded at caller', user_message_ref='')
+            self.service.dispose('t', finding_id(P1), 'disprove', evidence=EVIDENCE, reason='guarded at caller', user_message_ref='')
         with self.assertRaisesRegex(ValueError, 'Unknown finding'):
-            self.service.dispose('t', 'deadbeefdeadbeef', 'disprove', reason='x', user_message_ref='chat:3')
+            self.service.dispose('t', 'deadbeefdeadbeef', 'disprove', evidence=EVIDENCE, reason='x', user_message_ref='chat:3')
         with self.assertRaisesRegex(ValueError, 'waive or disprove'):
             self.service.dispose('t', finding_id(P1), 'ignore', reason='x', user_message_ref='chat:3')
         with self.assertRaisesRegex(ValueError, 'owner prompt'):
-            self.service.dispose('t', finding_id(P1), 'disprove', reason='guarded at caller', user_message_ref='chat:3')
+            self.service.dispose('t', finding_id(P1), 'disprove', evidence=EVIDENCE, reason='guarded at caller', user_message_ref='chat:3')
         early = self.owner_prompt(captured='2026-11-21T09:00:00+00:00')
         with self.assertRaisesRegex(ValueError, 'predates this review'):
-            self.service.dispose('t', finding_id(P1), 'disprove', reason='guarded at caller', user_message_ref=early)
-        entry = self.service.dispose('t', finding_id(P1), 'disprove', reason='guarded at caller', user_message_ref=self.owner_prompt())
+            self.service.dispose('t', finding_id(P1), 'disprove', evidence=EVIDENCE, reason='guarded at caller', user_message_ref=early)
+        entry = self.service.dispose('t', finding_id(P1), 'disprove', evidence=EVIDENCE, reason='guarded at caller', user_message_ref=self.owner_prompt())
         self.assertTrue(entry['verified'])
         self.assertIn(finding_id(P1), self.service.current('t'))
         self.assertFalse([row for row in self.service.list('t')['findings'] if row['id'] == finding_id(P1)][0]['blocking'])
+
+    def test_a_disproof_shows_existing_code_that_contradicts_the_finding_and_a_waiver_needs_none(self):
+        for evidence, needle in (([], 'needs --evidence'), (['guarded at the caller'], 'needs --evidence'),
+                                 (['ase/findings.py:999999 the guard'], 'do not exist: ase/findings.py:999999'),
+                                 (['ase/no_such_module.py:1 the guard'], 'do not exist'),
+                                 (['../outside/notes.py:1 the guard'], 'do not exist: ../outside/notes.py:1')):
+            with self.subTest(evidence=evidence), self.assertRaisesRegex(ValueError, needle):
+                self.service.dispose('t', finding_id(P1), 'disprove', evidence=evidence, reason='guarded at caller',
+                                     user_message_ref=self.owner_prompt())
+        entry = self.service.dispose('t', finding_id(P1), 'disprove', evidence=EVIDENCE, reason='guarded at caller',
+                                     user_message_ref=self.owner_prompt())
+        self.assertEqual(entry['evidence'], EVIDENCE)
+        disposed = [row for row in self.service.list('t')['findings'] if row['id'] == finding_id(P1)][0]
+        self.assertFalse(disposed['blocking'])
+        waived = self.service.dispose('t', finding_id(P2), 'waive', reason='debt', user_message_ref=self.owner_prompt())
+        self.assertEqual(waived['evidence'], [])
 
     def test_any_cited_prompt_must_postdate_the_review_and_its_text_is_kept(self):
         early = self.owner_prompt('ok', captured='2026-11-21T09:00:00+00:00')
@@ -79,15 +100,15 @@ class FindingServiceTests(unittest.TestCase):
 
     def test_prompt_excerpt_is_redacted_and_keeps_the_end_of_long_prompts(self):
         secret = 'ghp_' + 'a' * 30
-        entry = self.service.dispose('t', finding_id(P1), 'disprove', reason='guarded',
+        entry = self.service.dispose('t', finding_id(P1), 'disprove', evidence=EVIDENCE, reason='guarded',
                                      user_message_ref=self.owner_prompt('x' * 400 + ' token ' + secret + ' — отклони P1'))
         self.assertNotIn(secret, entry['prompt_excerpt'])
         self.assertTrue(entry['prompt_excerpt'].endswith('отклони P1'))
 
     def test_without_prompt_capture_the_owner_quote_allows_an_unverified_disproof(self):
         with self.assertRaisesRegex(ValueError, 'owner_quote'):
-            self.service.dispose('t', finding_id(P1), 'disprove', reason='guarded', user_message_ref='chat:9', owner_quote='  ')
-        entry = self.service.dispose('t', finding_id(P1), 'disprove', reason='guarded at caller',
+            self.service.dispose('t', finding_id(P1), 'disprove', evidence=EVIDENCE, reason='guarded', user_message_ref='chat:9', owner_quote='  ')
+        entry = self.service.dispose('t', finding_id(P1), 'disprove', evidence=EVIDENCE, reason='guarded at caller',
                                      user_message_ref='chat:9', owner_quote='Это не баг, отклони')
         self.assertEqual((entry['verified'], entry['owner_quote']), (False, 'Это не баг, отклони'))
         self.assertTrue(entry['owner_asserted'])
@@ -111,14 +132,14 @@ class FindingServiceTests(unittest.TestCase):
                 with patch('ase.tasks.TaskService.snapshot', side_effect=lambda task_id: task):
                     service = Findings(store)
                     with self.assertRaisesRegex(ValueError, 'uses prompt capture'):
-                        service.dispose('t', finding_id(P1), 'disprove', reason='guarded', user_message_ref='chat:9',
+                        service.dispose('t', finding_id(P1), 'disprove', evidence=EVIDENCE, reason='guarded', user_message_ref='chat:9',
                                         owner_quote='Это не баг')
                     waived = service.dispose('t', finding_id(P2), 'waive', reason='debt', user_message_ref='chat:9',
                                              owner_quote='P2 оставляем')
                 self.assertTrue(waived['owner_asserted'])
 
     def test_contract_revision_drops_earlier_dispositions(self):
-        self.service.dispose('t', finding_id(P1), 'disprove', reason='guarded', user_message_ref=self.owner_prompt())
+        self.service.dispose('t', finding_id(P1), 'disprove', evidence=EVIDENCE, reason='guarded', user_message_ref=self.owner_prompt())
         self.contract_hash = 'c2'
         self.assertEqual(self.service.current('t'), {})
 
@@ -323,7 +344,8 @@ class ReviewJournalIntegrationTests(unittest.TestCase):
         journal = Findings(store).list('journal')['journal']
         self.assertEqual([(row['id'], row['status']) for row in journal], [(key, 'OPEN')])
         self.assertEqual(review({'findings': [], 'finding_followup': []})['status'], 'BLOCKED')
-        Findings(store).dispose('journal', key, 'disprove', reason='Explicit owner observation',
+        Findings(store).dispose('journal', key, 'disprove', evidence=['guide.md:1 the guide the finding names'],
+                                reason='Explicit owner observation',
                                 user_message_ref='test:owner-finding-decision', owner_quote='This is an invalid finding.')
         final = review({'findings': []})
         self.assertEqual(final['status'], 'APPROVED')

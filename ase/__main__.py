@@ -392,6 +392,8 @@ def parser():
     dispose.add_argument("--reason", required=True)
     dispose.add_argument("--user-message-ref", required=True)
     dispose.add_argument("--owner-quote", help="Owner's exact words when prompt capture is unavailable (reported as not verified)")
+    dispose.add_argument("--evidence", action="append", default=[],
+                         help="Required for disprove, repeatable: the code that contradicts the finding, as path:line and what it shows")
     hunks = task.add_parser("hunks", help="List current diff hunks with stable ids, detected categories and ledger status")
     hunks.add_argument("task_id")
     ledger = task.add_parser("ledger", help="Record the change ledger: one reason per hunk (implements:Rk or required_by:<hunk>) "
@@ -400,7 +402,14 @@ def parser():
     ledger.add_argument("--file", required=True, help="Ledger JSON outside the repository or in an ignored folder")
     ablate = task.add_parser("ablate", help="Revert each ledger chain in a disposable copy and rerun the acceptance checks")
     ablate.add_argument("task_id")
-    answers = task.add_parser("author-answers", help="Answer the ticket-author questions, each grounded in the hunk's Rk or an owner approval")
+    find = task.add_parser("find", help="Run a search the way the gate runs it and print every place it finds, ready for "
+                           "the places of an intent trace or a ledger callers list")
+    find.add_argument("task_id")
+    find.add_argument("--query", action="append", required=True, dest="queries",
+                      help="Literal text, or re: and a regular expression; repeatable (places of any query)")
+    find.add_argument("--before", action="store_true", help="Search the base version the intent trace describes")
+    answers = task.add_parser("author-answers", help="Answer the ticket-author questions, each grounded in the hunk's Rk or an "
+                              "owner approval, with the path:line evidence that settles it")
     answers.add_argument("task_id")
     answers.add_argument("--file", required=True, help="Answers JSON outside the repository or in an ignored folder")
     quick = task.add_parser("quick", help="Small LOW-risk change: create, discover and propose in one step; the owner approves the plan")
@@ -412,7 +421,7 @@ def parser():
     quick.add_argument("--user-message-ref", required=True)
     quick.add_argument("--backend", default="claude", choices=("codex", "claude", "copilot"))
     quick.add_argument("--intent", required=True, help="Path to the intent contract JSON file: problem, pattern, requirements "
-                       "R1..Rn, unchanged (see references/change-justification.md)")
+                       "R1..Rn, unchanged, trace (see references/change-justification.md)")
     quick.add_argument("--base", help="Default branch; refuses the quick lane if the branch is already over its budget")
     finish = task.add_parser("finish", help="Before push/PR: gate + clean tree + ci-check + PR body in one answer")
     finish.add_argument("task_id")
@@ -482,7 +491,7 @@ def _task_command(store, action, args):
     if action == "status":
         from .usage import task_usage
         return {**task, "readiness": tasks.readiness(args.task_id, include_progress=True), "usage": task_usage(store, args.task_id)}
-    if action in {"hunks", "ledger", "ablate", "author-answers"}:
+    if action in {"hunks", "ledger", "ablate", "author-answers", "find"}:
         return _justification_command(store, tasks, task, action, args)
     if action in {"findings", "dispose-finding"}:
         from .findings import Findings
@@ -490,7 +499,8 @@ def _task_command(store, action, args):
         if action == "findings":
             return service.list(args.task_id)
         return service.dispose(args.task_id, args.finding_id, args.disposition,
-                               reason=args.reason, user_message_ref=args.user_message_ref, owner_quote=args.owner_quote)
+                               reason=args.reason, user_message_ref=args.user_message_ref, owner_quote=args.owner_quote,
+                               evidence=args.evidence)
     if action == "revise":
         return tasks.revise(args.task_id, load(args.file), expected_revision=args.expected_revision)
     if task["legacy_v1"]:
@@ -611,18 +621,36 @@ def _justification_command(store, tasks, task, action, args):
         from .review.ablation import ablate
         return ablate(store, task_id, task["contract"], tasks.execution_plan(task_id)["checks"], hunks, files,
                       source["fingerprint"])
+    versions = justification.corpora(store, baseline, source, files) if baseline else None
+    if action == "find":
+        from .review.tracing import validate_enumeration
+        validate_enumeration({"query": args.queries, "places": []}, "find")
+        if versions is None:
+            # Before the first run: the base the owner approved, else the contract's base ref, else the tree.
+            versions = justification.base_versions(store, task["contract"], task_id)
+        corpus = versions[1] if args.before else versions[0]
+        return {"task_id": task_id, "version": "base" if args.before else "current", "query": args.queries,
+                "places": [{"at": place, "effect": "", "why": "",
+                            "line": corpus.lines(place.rsplit(":", 1)[0])[int(place.rsplit(":", 1)[1]) - 1].strip()[:200]}
+                           for place in corpus.hits(args.queries)],
+                "note": "Give each place its effect (requested, unchanged, changed or unrelated) and why; drop the line "
+                        "field before recording it"}
     intent = task["contract"].get("intent") or {"requirements": []}
     entries = justification.current_entries(store, task_id, hunks)
     rows = [{"id": hunk["id"], "header": hunk["header"], "categories": hunk["categories"],
              "structural": hunk.get("structural", []), "new_values": hunk.get("new_values", []),
              "member_conditions": hunk.get("member_conditions", []), "defensive": hunk.get("defensive", []),
              "helper_names": hunk.get("helper_names", {}), "failure_lines": hunk.get("failure_lines", []),
-             "duplicated_values": hunk.get("duplicated_values", []),
+             "duplicated_values": hunk.get("duplicated_values", []), "changed_units": hunk.get("changed_units", []),
              "removed": hunk["removed"][:20], "added": hunk["added"][:20],
              "ledger": entries.get(hunk["id"]),
-             "problems": justification.entry_problems(store, intent, entries, hunk, hunks) if "intent" in task["contract"] else []}
+             "problems": (justification.entry_problems(store, intent, entries, hunk, hunks)
+                          + justification.evidence_problems(store, hunk, entries.get(hunk["id"]), *(versions or (None, None))))
+                         if "intent" in task["contract"] else []}
             for hunk in hunks]
     stale = sorted({row["hunk"] for row in justification.ledger(store, task_id)["entries"]} - set(entries))
+    if versions is not None and "intent" in task["contract"]:
+        problems = problems + justification.trace_problems(intent, versions[1], versions[0], {hunk["path"] for hunk in hunks})
     return {"task_id": task_id, "hunks": rows, "problems": problems, "stale_ledger_entries": stale,
             "held": justification.held(store, task_id)}
 

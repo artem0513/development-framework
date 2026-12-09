@@ -50,8 +50,11 @@ component; expose it to another area through a thin endpoint in the controller o
 owns the required role, never by widening another area's endpoint; give a reused view a generic
 display option (read-only, active only), not one tied to a business rule.
 
-The runtime holds the result to this: an intent contract before code, a change ledger during
-implementation, and validators that do not see the implementer's reasoning. New CLI tasks turn it
+The runtime holds the result to this: an intent contract with its traced path before code, a change
+ledger with the callers of every changed function during implementation, and validators that do not
+see the implementer's reasoning. A claim about code is a hypothesis until these records show it:
+each cites `path:line` lines that exist, each "every caller" or "no other use" is the complete list
+a search returns, and what was not checked is listed as unverified. New CLI tasks turn it
 on (`change_justification: {"version": 1}`); the quick lane takes `--intent FILE`.
 
 ## 1. Intent contract (planning, before code)
@@ -61,9 +64,37 @@ on (`change_justification: {"version": 1}`); the quick lane takes `--intent FILE
   "problem": "Who is harmed, what happens, through which entry point (one line).",
   "pattern": "upload limit -> options class + settings endpoint, server check: src/a.cs:12, src/b.cs:40, src/c.ts:8",
   "requirements": [{"id": "R1", "text": "A behaviour change the ticket asks for."}],
-  "unchanged": ["access", "visibility", "order", "messages", "signatures", "shared_files"]
+  "unchanged": ["access", "visibility", "order", "messages", "signatures", "shared_files"],
+  "trace": {
+    "path": ["src/api/orders.py:41 the endpoint passes the order id", "src/orders/service.py:88 cancel lets only open orders through"],
+    "entry_points": {"query": ["cancel_order("], "places": [
+      {"at": "src/api/orders.py:41", "effect": "requested", "why": "The endpoint the ticket names."},
+      {"at": "src/jobs/expiry.py:20", "effect": "unchanged", "why": "Expiry passes only open orders, which still cancel."}]},
+    "consumers": {"query": ["OrderCancelled"], "places": [
+      {"at": "src/billing/refunds.py:12", "effect": "requested", "why": "Refunds the newly cancellable held orders."}]},
+    "unverified": ["Clients of the public endpoint outside this repository."]
+  }
 }
 ```
+
+- `trace` is the analysis walked before code; `task propose` refuses a plan without it. `path` lists
+  the steps from the entry point to the consumer, each `path:line` and what happens to the data
+  there. `entry_points` and `consumers` each give the searches you ran (`query`: literal text, or
+  `re:` and a regular expression) and every place they find in the base version, each with its
+  `effect`: `requested` (the ticket's flow), `unchanged` (behaviour here stays the same: why),
+  `changed` (behaviour changes here outside the ticket's flow: put it to the owner in the plan) or
+  `unrelated` (the match is not a use of the traced code). `unverified` names what no search here
+  reaches (calls through an interface, a registration, reflection or configuration; other
+  repositories; stored data), or is empty. `ase task find TASK --query ...` prints the places as
+  the gate finds them, with paths as citations use them (from the workspace root; a path with a
+  space, or a file without an extension, is cited in backticks: `` `docs/Release Notes.md:4` ``);
+  `--before` searches the base: the recorded baseline, else the contract's base ref, else the tree.
+  A regular expression must not repeat a repeated group and reads the first 4000 characters of a
+  line (literal text reads all of it); a trace search finding over 300 places is narrowed, it is
+  not listed. `task propose` checks the trace against the
+  base, and the gate again on the final diff: a found place left out, a cited line that does not
+  exist, a search that finds nothing, or (at the gate) no cited file the diff changes blocks it.
+  A contract from before this requirement is reported as unverified.
 
 - `pattern` records the discovery in one line: `<class> -> <where the codebase handles it>`, with
   two or three references (`path:line`), or `none found` with where you looked. The validators do
@@ -116,12 +147,25 @@ outside the repository or in an ignored folder (it is not part of the diff):
   extension class, a helper, utility or common module, a base type) whose name uses a word of the
   task that the file and its path do not (`helper_names`): name it for what it does to its type,
   not for the feature.
-- A change to what callers see on failure: where a throw or raise of an error, or a null-like
-  return, appears in or disappears from an existing code file (`failure_lines`), the record names
-  the callers of that code that were checked (each `path:line`), what they rely on, and whether
-  that changes for them. Where it changes for callers outside the ticket's flow and the ticket does
-  not ask for that contract to change, the owner decides (§1): hold the dependent code and record
-  the reply as `owner_approval`.
+- A change to an existing function: a hunk that changes or removes lines of a function or method the
+  base version already has (`task hunks` lists them as `changed_units`), or where a throw or raise of
+  an error, or a null-like return, appears in or disappears from an existing code file
+  (`failure_lines`), lists in `callers` every place a search for that code finds in the current
+  version, in the same form as the trace's lists:
+  `"callers": {"query": ["cancel_order("], "places": [{"at": "src/jobs/expiry.py:20", "effect": "unchanged", "why": "..."}], "unverified": "..."}`.
+  The query names the changed function or text of its changed lines; `ase task find TASK --query
+  ...` prints what the gate will find. A search that finds nothing in either version proves
+  nothing; finding a function only in the base proves no use is left, and is accepted only when the
+  change removes that function. One that finds only the changed code itself (its own lines and
+  declaration) names no caller: `unverified` then says what calls it (a framework route or
+  registration, reflection, another repository). A place where behaviour
+  changes outside the ticket's flow (`changed`) is the owner's decision unless the ticket asks for
+  that contract to change (§1): hold the dependent code and record the reply as the entry's
+  `owner_approval`. A search that finds more than 300 places is broad impact: the owner decides it,
+  and with their reply as the list's own `owner_approval` and an `unverified` note the places need
+  not be listed one by one; the gate reports that approval with the place count and whether a
+  captured prompt backs it, and the reviewer sees that the list claims it. Test files and new files are exempt. Configuration has no detected
+  functions: who reads a changed key is the reviewer's check.
 - Code in another language held in a string: two or more added lines of SQL, CSS declarations or
   HTML elements in a file of another language (`embedded_code`). The record names where the project
   keeps code in that language (procedures, migrations, query files, style sheets, view templates)
@@ -172,10 +216,12 @@ outside the repository or in an ignored folder (it is not part of the diff):
    So is a code comment a hunk adds, commented-out code included (`comments`, by the comment syntax
    of the file's language; generated code, tool directives such as build constraints and lint or
    type pragmas, a test's Arrange/Act/Assert markers and a comment that only moved are left out),
-   unless the entry carries `owner_approval`. So is a failure line (`failure_lines`) that appears
-   in or disappears from an existing code file without a search record of the callers checked: the
-   gate only asks; whether callers outside the ticket's flow see a different result is judged from
-   that record by the implementer and the reviewer. Tuned per project
+   unless the entry carries `owner_approval`. So is a hunk that changes an existing function or a
+   failure line without its `callers`, a callers list or trace that leaves out a place its own search
+   finds, a `changed` place without `owner_approval`, and a citation (`path:line` in a trace, a
+   search record, a held finding or an author answer) that names no existing line: the gate reruns
+   each search on the version it describes. It cannot tell whether a search was the right one;
+   the independent code review judges that (validator 6). Tuned per project
    in `.devframework/config.toml` under `[change_justification]`; never skipped. Keys (regular
    expressions unless noted): `access`, `access_predicates`, `conditions`, `visibility`,
    `signatures`, `definitions`, `error_types`, `messages`, `statuses`, `registrations`,
@@ -199,10 +245,11 @@ outside the repository or in an ignored folder (it is not part of the diff):
    task's own tests.
 4. **Ticket-author view** (session): asks the most uncomfortable questions about the diff,
    including "would the codebase owner expect this value or rule to live or be enforced elsewhere?"
-   when it can cite the existing pattern as `path:line`. Answer
-   each with `ase task author-answers TASK --file answers.json` (`grounds`: the hunk's own `Rk`
-   or an owner approval). An ungrounded question blocks; the questions and answers go
-   into the final report.
+   when it can cite the existing pattern as `path:line`. First try to prove each question right;
+   then answer it with `ase task author-answers TASK --file answers.json` (`grounds`: the hunk's
+   own `Rk` or an owner approval; `evidence`: the `path:line` lines that settle it). An answer
+   without grounds or with no existing cited line blocks; the questions and answers go into the
+   final report.
 5. **Complexity and workarounds**: a script counts what is new (types, exceptions, parameters,
    flags, conditions, endpoints, extension points); a session cites an existing mechanism that
    could replace each, and flags workarounds (a consumer compensating for a source fault, a flag
@@ -213,9 +260,19 @@ outside the repository or in an ignored folder (it is not part of the diff):
    an existing mapping or single source of truth is reuse, not a finding. A finding the owner
    decides otherwise is recorded as `owner_approval` on that hunk's entry and reported, not
    blocking.
+6. **Evidence check** (the whole-task independent code review): gets the trace and the ledger as
+   `_ase_context/change_evidence.json` after its own reading of the code. For each list it returns
+   an `evidence_check` row: its own searches for what the list may miss (an interface or base
+   method, a registration key, an event or message name, a configuration key), the places it saw
+   the list leave out, and a verdict. The review cannot search the repository; the gate runs its
+   searches there, and a place they find or the reviewer names that the list does not hold, or a
+   list judged incomplete, blocks: the work returns. A place marked `unchanged` or `unrelated`
+   whose behaviour does change is a P1 finding. The gate also blocks while the review judged other
+   records than the current ones, so evidence edited after the review is reviewed again.
 
 Fix each finding yourself, or raise it openly to the owner, then validate again. A human sees the
-PR only after every validator passes.
+PR only after every validator passes. What the records list as unverified reaches the owner in
+`ase task finish` before a push.
 
 ## Examples of hunks this catches
 

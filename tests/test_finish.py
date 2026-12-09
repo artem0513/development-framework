@@ -220,6 +220,15 @@ class FinishTests(unittest.TestCase):
                 self.assertEqual(any('chat:9, owner-asserted, not verified' in item for item in result['owner_asserted']),
                                  row['answered'])
 
+    def test_what_was_not_verified_is_listed_without_holding_ready(self):
+        gate = {'status': 'APPROVED', 'reasons': [],
+                'change_justification': {'unverified': ['Clients of the public endpoint outside this repository.']}}
+        with patch('ase.finish.GateService.gate', return_value=gate):
+            result = finish(self.store, 't', 'main')
+        self.assertEqual(result['status'], 'READY')
+        self.assertEqual(result['not_verified'], ['Clients of the public endpoint outside this repository.'])
+        self.assertIn('**Not verified**', result['pr_body'])
+
     def test_asserted_plan_approval_is_surfaced(self):
         from ase.state import write_record
         binding = {key: self.task[key] for key in ('contract_hash', 'proposal_hash')}
