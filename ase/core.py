@@ -44,6 +44,11 @@ def project_protected_paths(repo):
     return parse_protected_paths(content)
 
 
+def protected_patterns(repo, contract):
+    """Default, task-declared and project-listed patterns: one list for the gate and the protected snapshot."""
+    return [*PROTECTED, *contract.get("protected_paths", []), *project_protected_paths(repo)]
+
+
 def parse_protected_paths(content):
     """Parse protected-paths text; shared by the local gate and the base-revision CI check."""
     patterns = []

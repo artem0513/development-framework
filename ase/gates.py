@@ -4,8 +4,10 @@ from contextvars import ContextVar
 import fnmatch
 import hashlib
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+import stat
 
 from .profiles import evaluate_contract_profiles, has_software, stage_evidence_specs, validate_mixed_mapping
 from .runner import verify_receipt
@@ -256,6 +258,140 @@ def _directory_sources(root, directory, excluded_files=(), retained=None):
                 yield candidate
 
 
+# The same bound as a scoped repository inventory.
+PROTECTED_INVENTORY_LIMIT = 50000
+
+
+def _linked(path):
+    """A symbolic link or a junction; Path.is_junction is missing on Python 3.11, so lstat decides."""
+    try:
+        info = path.lstat()
+    except (OSError, ValueError):
+        return False  # Absent, or a name this file system cannot hold.
+    return stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) == stat.IO_REPARSE_TAG_MOUNT_POINT
+
+
+def _protected_scope(patterns):
+    """Where protected files can be: exact names, the folders on their way, and the folders before a wildcard."""
+    exact, folders, starts = set(), set(), set()
+    for pattern in patterns:
+        path = PurePosixPath(pattern)
+        if not pattern or path.is_absolute() or PureWindowsPath(pattern).drive or ".." in path.parts:
+            continue  # Names nothing inside the workspace.
+        parts = pattern.split("/")
+        wild = next((index for index, part in enumerate(parts) if any(mark in part for mark in "*?[")), None)
+        literal = parts if wild is None else parts[:wild]
+        folders.update("/".join(literal[:end]) for end in range(1, len(literal) + (wild is not None)))
+        if wild is None:
+            exact.add(pattern)
+        else:
+            starts.add("/".join(literal))
+    return exact, folders, starts
+
+
+def _protected_files(root, patterns, excluded_files=()):
+    """Hashes of the workspace files the protected patterns name, for a task without a repository snapshot.
+
+    A Git workspace lists tracked and nonignored files, as the repository snapshot does;
+    elsewhere exact names are read and the folder before each pattern's first wildcard is
+    walked. Private state, Git data and untracked bytecode are never inputs. Where a protected
+    file can be, the same inputs stop it as stop the repository snapshot: a link to a folder,
+    a broken link, a link out of the workspace or into private state, a hardlinked file, and
+    in a Git workspace a submodule or another repository. A link to a file is recorded by its
+    target and content.
+    """
+    from .inspection import is_bytecode_cache, safe_git_bytes
+    from .project_local import is_private_path
+    exact, folders, starts = _protected_scope(patterns)
+
+    def admitted(relative):
+        return (relative not in excluded_files and not is_private_path(relative)
+                and not any(part.lower() == ".git" for part in relative.split("/")))
+
+    def matched(relative):
+        return admitted(relative) and any(fnmatch.fnmatchcase(relative, pattern) for pattern in patterns)
+
+    def in_scope(relative):
+        return admitted(relative) and (relative in folders or relative in exact or any(
+            start == "" or relative == start or relative.startswith(start + "/") for start in starts))
+
+    def unsupported(relative):
+        return ValueError("Directory/broken symlink needs explicit verification support: " + relative)
+
+    def entry(name):
+        path = root / name
+        if _linked(path) and not path.is_file():
+            raise unsupported(name)
+        if not _linked(path) and path.is_dir():
+            raise ValueError("Git submodule/directory source requires separate verified project: " + name)
+        if path.stat().st_nlink > 1:
+            raise ValueError("Hardlinked source cannot be fingerprinted or included in packets")
+        resolved = path.resolve()
+        if not resolved.is_relative_to(root):
+            raise ValueError("Source escapes repository: " + name)
+        if is_private_path(resolved.relative_to(root)):
+            raise ValueError("Private project-local state cannot be source through an alias")
+        digest = _content_sha256(path)
+        if _linked(path):
+            return "link:" + os.readlink(path) + ":" + digest
+        return digest + (":x" if os.name != "nt" and path.stat().st_mode & 0o111 else "")
+
+    names = []
+    if (root / ".git").exists():
+        listed = safe_git_bytes(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z").decode("utf-8")
+        for name in (name for name in listed.split("\0") if name):
+            if name.endswith("/"):
+                if in_scope(name.rstrip("/")):  # An untracked repository inside: Git does not look in.
+                    raise ValueError("Git submodule/directory source requires separate verified project: " + name)
+            elif ((matched(name) and ((root / name).is_file() or _linked(root / name)))  # Never a pipe or a socket.
+                  or (in_scope(name) and (root / name).is_dir())):  # A folder link or a submodule.
+                names.append(name)
+        if any(is_bytecode_cache(name) for name in names):
+            tracked = set(safe_git_bytes(root, "ls-files", "--cached", "-z").decode("utf-8").split("\0"))
+            names = [name for name in names if not is_bytecode_cache(name) or name in tracked]
+    else:
+        for folder in sorted(folders):
+            if _linked(root / folder):
+                raise unsupported(folder)
+        names.extend(name for name in sorted(exact) if matched(name) and not is_bytecode_cache(name)
+                     and ((root / name).is_file() or _linked(root / name)))
+        count, pending = 0, [root / start for start in sorted(starts) if not any(
+            other != start and (other == "" or start.startswith(other + "/")) for other in starts)]
+        while pending:
+            folder = pending.pop()
+            if not folder.is_dir():
+                continue
+            for candidate in folder.iterdir():
+                relative = candidate.relative_to(root).as_posix()
+                if candidate.name.lower() == ".git" or is_private_path(relative):
+                    continue
+                count += 1
+                if count > PROTECTED_INVENTORY_LIMIT:
+                    raise ValueError("Protected path inventory exceeds limit")
+                if _linked(candidate) and candidate.is_dir():
+                    raise unsupported(relative)  # Protected files could lie behind it.
+                if candidate.is_dir() and not _linked(candidate):
+                    pending.append(candidate)
+                elif (matched(relative) and not is_bytecode_cache(relative)  # Nothing here is tracked.
+                      and (candidate.is_file() or _linked(candidate))):  # Never a pipe or a socket.
+                    names.append(relative)
+    files = {}
+    for name in sorted(set(names)):
+        try:
+            files[name] = entry(name)
+        except FileNotFoundError:
+            continue  # Removed between the listing and the read: absent now.
+    return files
+
+
+def _content_sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 _recovery_inventories = ContextVar('recovery_source_inventories', default=())
 
 
@@ -381,7 +517,14 @@ def source_snapshot(store, contract, task_id=None, *, _excluded_files=(), _runti
         observed = {**base, "fingerprint": hash_value({"base": base["fingerprint"], **additions}) if dependencies or unavailable else base["fingerprint"],
                     "files": files, "unavailable": unavailable, "dependency_paths": sorted(dependencies)}
     else:
-        observed = {"fingerprint": hash_value({"files": files, "external_resources": missing, "unavailable": unavailable}), "files": files, "unavailable": unavailable,
+        # No repository snapshot: the protected files are observed on their own, so the gate
+        # still sees a change to one and an authorization binds their content.
+        from .core import protected_patterns
+        patterns = protected_patterns(store.repo, contract)
+        protected = _protected_files(root, patterns, _excluded_files)
+        observed = {"fingerprint": hash_value({"files": files, "external_resources": missing, "unavailable": unavailable,
+                                               **({"protected_files": protected} if protected else {})}),
+                    "files": files, "unavailable": unavailable, "protected_files": protected, "protected_patterns": patterns,
                     "workspace_id": store.workspace_id, "timestamp": now()}
     if policy_sha256 is not None:
         observed["fingerprint"] = hash_value({"source_fingerprint": observed["fingerprint"], "discovery_policy_sha256": policy_sha256})
@@ -520,10 +663,18 @@ class GateService:
         baseline = read_record(self.store.db, "baseline", task_id)["payload"]
         changed_paths = ([p for p in set(baseline["files"]) | set(source["files"]) if baseline["files"].get(p) != source["files"].get(p)]
                          if baseline else [])
-        if has_software(task["contract"]) and baseline:
-            from .core import PROTECTED, project_protected_paths
-            patterns = [*PROTECTED, *task["contract"].get("protected_paths", []), *project_protected_paths(self.store.repo)]
-            changed = [p for p in set(baseline["files"]) | set(source["files"]) if baseline["files"].get(p) != source["files"].get(p)]
+        if baseline and (has_software(task["contract"]) or "protected_files" in baseline):
+            from .core import protected_patterns
+            patterns = protected_patterns(self.store.repo, task["contract"])
+            if has_software(task["contract"]):
+                before, after, observed = baseline["files"], source["files"], None
+            else:
+                # Only the protected files were recorded; a file under a pattern added after the
+                # baseline has no before state. A baseline from before this record is not compared.
+                before, after = baseline["protected_files"], source["protected_files"]
+                observed = baseline.get("protected_patterns", [])
+            changed = [p for p in set(before) | set(after) if before.get(p) != after.get(p) and (
+                observed is None or p in before or any(fnmatch.fnmatchcase(p, pattern) for pattern in observed))]
             authorization = read_record(self.store.db, "protected_approval", task_id)["payload"]
             allowed = authorization.get("paths", []) if authorization and authorization.get("fingerprint") == source["fingerprint"] and authorization.get("contract_hash") == task["contract_hash"] else []
             current["protected_changed"] = [p for p in changed if p not in allowed and any(fnmatch.fnmatchcase(p, pattern) for pattern in patterns)]
