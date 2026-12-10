@@ -7,8 +7,9 @@ runtime validation of configured host paths remains unchanged. Likewise, pin
 the child test process's temporary root to its physical path: hosted Windows
 TEMP may use an 8.3 spelling that deliberately fails lexical identity guards.
 
-With --parallel N the test files are split into N groups balanced by the
-durations recorded by earlier parallel runs (file size when none is recorded).
+With --parallel N the test files (all of them, or only the file names given
+after the options) are split into N groups balanced by the durations recorded
+by earlier parallel runs (file size when none is recorded).
 Each group runs in its own process and writes its own log; files in
 SERIAL_TEST_FILES run afterwards in one final group, alone, because their
 timing or launcher checks are sensitive to load. Groups share the same physical
@@ -164,6 +165,7 @@ def run_parallel(argv):
     parser.add_argument("--parallel", type=int, required=True, metavar="N", help="number of concurrent groups")
     parser.add_argument("--start", default="tests", help="test directory (default: tests)")
     parser.add_argument("--logs", type=Path, help="directory for group logs (default: outputs/test-runs/<time>)")
+    parser.add_argument("files", nargs="*", metavar="FILE", help="test file names to run (default: every test*.py)")
     args = parser.parse_args(argv)
     if args.parallel < 1:
         parser.error("--parallel must be at least 1")
@@ -171,6 +173,11 @@ def run_parallel(argv):
     paths = sorted(start.glob("test*.py"))
     if not paths:
         parser.error(f"no test files in {args.start}")
+    if args.files:
+        unknown = sorted(set(args.files) - {path.name for path in paths})
+        if unknown:
+            parser.error(f"not test files in {args.start}: {', '.join(unknown)}")
+        paths = [path for path in paths if path.name in set(args.files)]
     logs = args.logs or LOGS_ROOT / datetime.now(timezone.utc).strftime(RUN_STAMP_FORMAT)
     logs.mkdir(parents=True, exist_ok=True)
     temporary_root = physical_temporary_root()

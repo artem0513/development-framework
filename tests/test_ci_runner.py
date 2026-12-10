@@ -116,6 +116,17 @@ class CanonicalTestRunnerTests(unittest.TestCase):
         durations = json.loads((self.base / "outputs" / "test-durations.json").read_text(encoding="utf-8"))
         self.assertEqual(set(durations), {"test_pass.py", "test_fail.py", "test_temp.py"})
 
+    def test_parallel_run_of_named_files_runs_only_those(self):
+        self.write_test("test_named.py", " def test_one(self): pass\n")
+        self.write_test("test_other.py", " def test_fail(self): self.fail('not selected')\n")
+        result = self.run_tests("--parallel", "2", "--logs", "logs", "test_named.py")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Ran 1 tests", result.stdout)
+        self.assertNotIn("test_other.py", result.stdout)
+        unknown = self.run_tests("--parallel", "2", "--logs", "logs", "test_named.py", "test_missing.py")
+        self.assertEqual(unknown.returncode, 2, unknown.stdout + unknown.stderr)
+        self.assertIn("not test files in tests: test_missing.py", unknown.stderr)
+
     def test_tests_never_wait_on_the_callers_open_input(self):
         # A PowerShell launcher under test reads piped input to its end; an inherited open pipe hung the run.
         self.write_test("test_input.py", " def test_input_is_closed(self):\n"

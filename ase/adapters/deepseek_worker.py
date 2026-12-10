@@ -28,7 +28,7 @@ MAX_PROMPT_BYTES = 10 * 1024 * 1024
 # Above the Runner's default 1 MiB output cap: a larger answer could never be captured whole anyway.
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 # Same generic secret shapes as the HTTP observation worker; this worker cannot import the package (-I).
-_SECRET = re.compile(r'(?i)(?:sk-[a-z0-9_-]{16,}|Bearer\s+[a-z0-9._-]{12,}|(?:password|api[_-]?key|token|secret)\s*[=:]\s*[^\s,;]{8,})')
+_SECRET = re.compile(r'(?i)(?:sk-[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9_]{16,}|Bearer\s+[a-z0-9._-]{12,}|(?:password|api[_-]?key|token|secret)\s*[=:]\s*[^\s,;]{8,})')
 
 
 def _arguments(argv):

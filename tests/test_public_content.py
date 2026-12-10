@@ -149,6 +149,38 @@ class PublishTests(unittest.TestCase):
                 publish_public.require_noreply(ROOT)
         self.assertIn('Refused', str(raised.exception))
 
+    def test_content_check_fails_without_the_private_denylist(self):
+        import publish_public
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, home = Path(tmp) / 'repo', Path(tmp) / 'home'
+            repo.mkdir()
+            home.mkdir()
+            (repo / 'notes.md').write_text('clean\n', encoding='utf-8')
+            env = {key: value for key, value in os.environ.items() if key != check.DENYLIST_ENV}
+            env.update(HOME=str(home), USERPROFILE=str(home))
+            command = publish_public.content_check(ROOT, repo)
+            missing = subprocess.run(command, capture_output=True, text=True, env=env)
+            self.assertEqual(2, missing.returncode, missing.stdout + missing.stderr)
+            self.assertIn('Private denylist not found', missing.stderr)
+            denylist = home / '.config' / 'development-framework' / 'public-denylist.txt'
+            denylist.parent.mkdir(parents=True)
+            denylist.write_text('acme\n', encoding='utf-8')
+            present = subprocess.run(command, capture_output=True, text=True, env=env)
+            self.assertEqual(0, present.returncode, present.stdout + present.stderr)
+            self.assertIn('private denylist (1 patterns)', present.stderr)
+
+    def test_publishing_builds_every_content_check_through_the_helper(self):
+        import ast
+        import publish_public
+        tree = ast.parse(Path(publish_public.__file__).read_text(encoding='utf-8'))
+        functions = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+        outside = [node.lineno for name, function in functions.items() if name != 'content_check'
+                   for node in ast.walk(function) if isinstance(node, ast.Name) and node.id == 'CHECK']
+        self.assertEqual([], outside, 'the check script is run without content_check')
+        calls = [node for node in ast.walk(functions['main']) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Name) and node.func.id == 'content_check']
+        self.assertEqual(2, len(calls))
+
     def test_export_drops_outputs(self):
         import io
         import tarfile

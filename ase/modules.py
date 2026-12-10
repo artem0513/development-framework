@@ -2,15 +2,30 @@
 
 This catalogue is developer tooling, not the task acceptance/evidence gate.
 Run ``python -B -m ase.modules`` or ``python -B -m ase.modules memory --test``.
-While iterating, ``python -B -m ase.modules --affected FILE... --test`` runs the suites of the
-modules owning those files plus every module that depends on them; run the full suite before push.
+While iterating, ``python -B -m ase.modules --affected FILE... --test --parallel 4`` runs, in parallel
+groups, the suites of the modules owning those files or any file that imports them (also inside a
+function), every module declared to depend on those, and each test file that imports a changed file;
+run the full suite before push.
 """
 import argparse
+import ast
 from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
+import re
+import subprocess
 import sys
 import unittest
+
+
+ROOT = Path(__file__).resolve().parent.parent
+# Tests and scripts import files of these folders by bare name: they put the folders on sys.path.
+BARE_IMPORT_FOLDERS = ('tests', 'scripts', 'scripts/eval')
+# Scripts are also loaded by path (spec_from_file_location, a subprocess). Test file names in strings are mostly
+# fixtures or lists such as SERIAL_TEST_FILES, so those are not followed.
+PATH_LOADED_FOLDERS = ('scripts', 'scripts/eval')
+# The CLI started from a shell command line or through the installed launcher.
+CLI_COMMAND = re.compile(r'(?:^|[\s"\'])-m\s+ase(?:\s|$)|ase\.ps1')
 
 
 @dataclass(frozen=True)
@@ -108,10 +123,100 @@ def test_files(name, *, root=None):
     return sorted(set(paths))
 
 
-def affected(paths):
-    """Modules owning the given files plus all transitive dependents; tests and skills map by name."""
+def _python_files(root):
+    """The runtime package, the top-level test files and the scripts they import."""
+    files = list((root/'ase').rglob('*.py'))
+    for folder in BARE_IMPORT_FOLDERS:
+        files += (root/folder).glob('*.py')
+    return sorted({p.relative_to(root).as_posix() for p in files if p.is_file()})
+
+
+def _module_file(dotted, root, folders):
+    parts = dotted.split('.')
+    for folder in folders:
+        base = root/folder if folder else root
+        for candidate in (base.joinpath(*parts).with_suffix('.py'), base.joinpath(*parts, '__init__.py')):
+            if candidate.is_file():
+                return candidate.relative_to(root).as_posix()
+    return None
+
+
+def _imports(rel, root):
+    """Repository files that loading `rel` loads: any import statement, also one inside a function, a module it
+    starts as a process (`-m ase`, runpy, a shell command line or launcher) and a script it names by path
+    (spec_from_file_location, a subprocess)."""
+    try:
+        tree = ast.parse((root/rel).read_text(encoding='utf-8-sig'), rel)
+    except (OSError, SyntaxError, ValueError) as error:
+        raise ValueError('Cannot read the imports of ' + rel + '; run the full suite') from error
+    package = rel.removesuffix('.py').split('/')[:-1]
+    names, constants, called = set(), set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            base = package[:len(package) - node.level + 1] if node.level else []
+            module = '.'.join([*base, *([node.module] if node.module else [])])
+            names.add(module)
+            names.update(module + '.' + alias.name for alias in node.names if alias.name != '*')
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            constants.add(node.value)
+        elif isinstance(node, (ast.Name, ast.Attribute)):
+            called.add(node.id if isinstance(node, ast.Name) else node.attr)
+    started = {c for c in constants if c == 'ase' or c.startswith('ase.')} if '-m' in constants or 'run_module' in called else set()
+    if any(CLI_COMMAND.search(c) for c in constants):
+        started.add('ase')
+    names |= started
+    folders = ('',) if rel.startswith('ase/') else ('', *BARE_IMPORT_FOLDERS)
+    found = set()
+    for name in names:
+        if not name or name.startswith('.'):
+            continue
+        pieces = name.split('.')
+        # Importing a.b.c first runs the package files a/__init__.py and a/b/__init__.py.
+        for end in range(1, len(pieces) + 1):
+            file = _module_file('.'.join(pieces[:end]), root, folders)
+            if file:
+                found.add(file)
+        if file and name in started and file.endswith('/__init__.py') and (root/file).with_name('__main__.py').is_file():
+            found.add(file.removesuffix('__init__.py') + '__main__.py')
+        if not file and (pieces[0] == 'ase' or name.startswith('test_')):
+            # A module or package deleted or renamed in this change still has importers under its old path. An
+            # imported attribute (`from ase.tasks import name`) also lands here, as a path no file has: harmless.
+            found.update((('/'.join(pieces) + '.py', '/'.join(pieces) + '/__init__.py') if pieces[0] == 'ase'
+                          else ('tests/' + name + '.py',)))
+    for constant in constants:
+        if constant.endswith('.py'):
+            file_name = constant.replace('\\', '/').rsplit('/', 1)[-1]
+            found.update(folder + '/' + file_name for folder in PATH_LOADED_FOLDERS if (root/folder/file_name).is_file())
+    if rel.startswith('ase/'):
+        # A package's own files load only after its __init__.py and those of the packages above it.
+        found.update(init for init in ('/'.join(package[:end]) + '/__init__.py' for end in range(1, len(package) + 1))
+                     if (root/init).is_file())
+    found.discard(rel)
+    return found
+
+
+def _importers(changed, root):
+    """The changed files plus every file that imports one of them, directly or through other files."""
+    users = {}
+    for rel in _python_files(root):
+        for used in _imports(rel, root):
+            users.setdefault(used, set()).add(rel)
+    reached, pending = set(changed), list(changed)
+    while pending:
+        for user in users.get(pending.pop(), ()):
+            if user not in reached:
+                reached.add(user)
+                pending.append(user)
+    return reached
+
+
+def _selection(paths, root):
     normalized = {str(p).replace('\\', '/').removeprefix('./') for p in paths}
-    owners = {m.name for m in MODULES if normalized & set(m.sources)
+    changed_python = {p for p in normalized if p.endswith('.py')}
+    reached = normalized | (_importers(changed_python, root) if changed_python else set())
+    owners = {m.name for m in MODULES if reached & set(m.sources)
               or any(t in normalized for t in ('tests/' + name for name in m.tests))
               or any(p.startswith('skills/' + s + '/') for s in m.skills for p in normalized)}
     selected, grew = set(owners), True
@@ -121,7 +226,13 @@ def affected(paths):
             if m.name not in selected and selected & set(m.depends_on):
                 selected.add(m.name)
                 grew = True
-    return [m for m in MODULES if m.name in selected]
+    importing_tests = sorted(p for p in reached if p.startswith('tests/test_') and (root/p).is_file())
+    return [m for m in MODULES if m.name in selected], importing_tests
+
+
+def affected(paths, *, root=None):
+    """Modules owning the given files or any file importing them, plus all declared dependents; tests and skills map by name."""
+    return _selection(paths, Path(root) if root is not None else ROOT)[0]
 
 
 def main(argv=None):
@@ -129,14 +240,19 @@ def main(argv=None):
     parser.add_argument('module', nargs='?')
     parser.add_argument('--test', action='store_true', help='Run this module\'s real unittest suite')
     parser.add_argument('--list-tests', action='store_true', help='List test files without executing them')
-    parser.add_argument('--affected', nargs='+', metavar='FILE', help='Select modules owning these files and their dependents')
+    parser.add_argument('--affected', nargs='+', metavar='FILE', help='Select modules owning these files or importing them, their dependents and importing tests')
+    parser.add_argument('--parallel', type=int, metavar='N', help='With --test: run the selected test files in N parallel groups (scripts/run_tests.py)')
     args = parser.parse_args(argv)
     if (args.test or args.list_tests) and not (args.module or args.affected):
         parser.error('--test/--list-tests requires a module or --affected')
+    if args.parallel is not None and (not args.test or args.list_tests):
+        parser.error('--parallel requires --test')
+    if args.parallel is not None and args.parallel < 1:
+        parser.error('--parallel must be at least 1')
     try:
-        modules = (affected(args.affected) if args.affected else
-                   [get_module(args.module)] if args.module else list(MODULES))
-        if args.affected and not modules:
+        modules, importing_tests = (_selection(args.affected, ROOT) if args.affected else
+                   ([get_module(args.module)] if args.module else list(MODULES), []))
+        if args.affected and not modules and not importing_tests:
             raise ValueError('No module owns these files; run the full suite')
         unowned = sorted({p.replace('\\', '/').removeprefix('./') for p in args.affected or []}
                          - {s for m in MODULES for s in m.sources} - {'tests/' + t for m in MODULES for t in m.tests})
@@ -145,10 +261,19 @@ def main(argv=None):
             print(json.dumps({'warning': 'No module owns these files; cover them with the full suite', 'files': unowned}),
                   file=sys.stderr)
         if args.test or args.list_tests:
-            paths = sorted({p for m in modules for p in test_files(m.name)})
+            paths = sorted({p for m in modules for p in test_files(m.name)} | {ROOT/p for p in importing_tests})
+            if not paths:
+                # Without file names the parallel runner would run every test file.
+                raise ValueError('No test file selected; run the full suite')
             if args.list_tests:
                 print(json.dumps([str(p) for p in paths], indent=2))
                 return 0
+            if args.parallel:
+                runner = ROOT/'scripts'/'run_tests.py'
+                if not runner.is_file():
+                    raise ValueError('--parallel needs scripts/run_tests.py of the framework checkout')
+                return subprocess.call([sys.executable, '-B', str(runner), '--parallel', str(args.parallel),
+                                        *(p.name for p in paths)], cwd=str(ROOT))
             suite = unittest.TestSuite()
             for path in paths:
                 suite.addTests(unittest.TestLoader().discover(str(path.parent), pattern=path.name))

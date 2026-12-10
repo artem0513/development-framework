@@ -433,5 +433,29 @@ elif role == 'review': payload = {'findings':[],'summary':'Protocol-only transpo
         self.assertFalse(log.exists())
 
 
+class OutputEncodingTests(unittest.TestCase):
+    # Python before 3.15 writes a redirected Windows stream in the ANSI code page; cp1252 stands in for it.
+    def run_python(self, encoding, *arguments):
+        environment = {key: value for key, value in os.environ.items() if key != "PYTHONUTF8"}
+        environment.update(PYTHONPATH=str(ROOT), PYTHONIOENCODING=encoding)
+        return subprocess.run([sys.executable, "-B", *arguments], cwd=ROOT, env=environment, capture_output=True,
+                              timeout=20)
+
+    def test_json_results_parse_the_same_in_any_stream_encoding(self):
+        for encoding, raw in (("cp1252", b"\\u2713"), ("utf-8", "✓".encode("utf-8"))):
+            with self.subTest(encoding=encoding):
+                done = self.run_python(encoding, "-m", "ase", "✓")
+                self.assertEqual(done.returncode, 2, done.stderr.decode("utf-8", "replace"))
+                self.assertIn(raw, done.stdout)
+                result = json.loads(done.stdout.decode(encoding))
+                self.assertEqual(result["status"], "USAGE_ERROR")
+                self.assertIn("✓", result["error"])
+
+    def test_text_output_escapes_a_character_the_stream_cannot_hold(self):
+        done = self.run_python("cp1252", "-c", "from ase.__main__ import _safe_output; _safe_output(); print(chr(0x2713))")
+        self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace"))
+        self.assertEqual(done.stdout.strip(), b"\\u2713")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,7 +1,7 @@
 """Publish one commit of this private repository as a single release commit of the public repository.
 
 1. Export the commit with `git archive` into a temporary folder, without `outputs/`.
-2. Run `check_public_content.py` on the export (with the private denylist when present)
+2. Run `check_public_content.py` on the export with the private denylist, which must exist,
    and the test suite in the export.
 3. Only when everything passes: fresh-clone the public repository, replace its tree with
    the export, make one commit "Release <label>" and push it to `main` without force.
@@ -29,6 +29,11 @@ EXCLUDED = ('outputs',)
 NOREPLY_SUFFIX = '@users.noreply.github.com'
 CHECK = Path('scripts') / 'check_public_content.py'
 TESTS = [str(Path('scripts') / 'run_tests.py'), 'discover', '-s', 'tests']
+
+
+def content_check(tree, repo, *scope):
+    """The public-content check command; a missing private denylist fails it instead of passing silently."""
+    return [sys.executable, '-B', str(tree / CHECK), '--require-denylist', '--repo', str(repo), *scope]
 
 
 def git(top, *args, data=None, check=True, env=None):
@@ -120,7 +125,7 @@ def main(argv=None):
     try:
         tree = work / 'export'
         export(archive, tree)
-        run('public-content check', [sys.executable, '-B', str(tree / CHECK), '--repo', str(tree)], tree)
+        run('public-content check', content_check(tree, tree), tree)
         # The suite expects a git checkout; a throwaway local repository mirrors one.
         git(tree, 'init', '-q')
         git(tree, 'add', '-A')
@@ -145,8 +150,7 @@ def main(argv=None):
         recorded = git(clone, 'show', '-s', '--format=%ae%n%ce', 'HEAD').stdout.decode().split()
         if any(not email.lower().endswith(NOREPLY_SUFFIX) for email in recorded):
             raise SystemExit('Refused: the release commit does not carry the noreply identity; nothing was published.')
-        run('public-content check of the release commit',
-            [sys.executable, '-B', str(tree / CHECK), '--repo', str(clone), '--commit', 'HEAD'], clone)
+        run('public-content check of the release commit', content_check(tree, clone, '--commit', 'HEAD'), clone)
         if a.dry_run:
             print('Dry run: release commit prepared in ' + str(clone) + '; not pushed.')
             a.keep = True

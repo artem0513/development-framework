@@ -123,6 +123,13 @@ class DeepSeekAdapterTests(TransportFixture):
             deepseek_worker._connection("https://user:secret@api.example.invalid")
         self.assertEqual(deepseek_worker._connection(deepseek_worker.DEFAULT_BASE_URL).host, "api.deepseek.com")
 
+    def test_redaction_hides_the_same_generic_secret_shapes_as_the_http_worker(self):
+        from ase import _http_worker
+        # The worker runs isolated (-I) and cannot import the package, so it keeps its own copy of the pattern.
+        self.assertEqual(deepseek_worker._SECRET.pattern, _http_worker._SECRET.pattern)
+        token = "gh" + "p_" + "a" * 20
+        self.assertEqual(deepseek_worker._redacted("error for " + token, None), "error for [REDACTED]")
+
     def test_only_the_verifier_roles_may_run_on_deepseek(self):
         import copy
         from ase.tasks import validate_contract_v2

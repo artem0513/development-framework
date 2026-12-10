@@ -10,14 +10,79 @@ import unittest
 
 
 class ModuleBoundaryTests(unittest.TestCase):
-    def test_affected_selection_includes_owners_and_transitive_dependents(self):
-        from ase.modules import affected, MODULES
+    def test_affected_selection_includes_owners_importers_and_declared_dependents(self):
+        from ase.modules import affected, MODULES, ROOT, _importers
         names = {m.name for m in affected(['ase/findings.py'])}
         self.assertIn('review', names)
-        self.assertTrue(all(set(m.depends_on) & names or m.name == 'review' for m in MODULES if m.name in names))
-        storage = {m.name for m in affected([r'.\ase\store.py'])}
-        self.assertGreater(len(storage), len(names))
+        reached = _importers({'ase/findings.py'}, ROOT)
+        self.assertTrue(all(set(m.sources) & reached or set(m.depends_on) & names for m in MODULES if m.name in names))
+        self.assertEqual({m.name for m in affected([r'.\ase\store.py'])}, {m.name for m in affected(['ase/store.py'])})
+        # gates.py imports core only inside a function; the declared graph alone selected nothing but core's owner.
+        self.assertIn('evidence', {m.name for m in affected(['ase/core.py'])})
+        # This test runs the CLI only as a process (`-m ase`); nothing imports __main__.py.
+        from ase.modules import _selection
+        self.assertIn('tests/test_project_local_install.py', _selection(['ase/__main__.py'], ROOT)[1])
         self.assertEqual(affected(['README.md']), [])
+
+    def test_importers_follow_deferred_package_and_bare_name_imports(self):
+        from ase.modules import _importers
+        with tempfile.TemporaryDirectory(prefix='ase-importers-') as temp:
+            root = Path(temp)
+            files = {'ase/__init__.py': '', 'ase/base.py': 'X = 1\n',
+                     'ase/lazy.py': 'def f():\n    from .base import X\n    return X\n',
+                     'ase/pkg/__init__.py': '', 'ase/pkg/deep.py': 'from .. import lazy\n',
+                     'ase/other.py': 'import json\n', 'ase/__main__.py': 'from . import other\n',
+                     'tests/test_helper.py': 'import ase.pkg.deep\n',
+                     'tests/test_uses_helper.py': 'from test_helper import *\n',
+                     'tests/test_unrelated.py': 'import unittest\n', 'scripts/tool.py': 'import os\n',
+                     'tests/test_tool.py': 'def test():\n    import tool\n',
+                     'tests/test_cli.py': "import subprocess, sys\nsubprocess.run([sys.executable, '-m', 'ase'])\n",
+                     'tests/test_by_path.py': "import importlib.util\n"
+                                              "SPEC = importlib.util.spec_from_file_location('t', 'scripts/tool.py')\n",
+                     'tests/test_gone.py': 'from ase import gone\n', 'tests/test_gone_package.py': 'import ase.gonepkg\n',
+                     'tests/test_shell.py': "COMMAND = '\"python\" -m ase ci-check --text'\n",
+                     'tests/test_names.py': "SERIAL = {'test_helper.py': 'timing'}\n"}
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text, encoding='utf-8')
+            self.assertEqual(_importers({'ase/base.py'}, root), {'ase/base.py', 'ase/lazy.py', 'ase/pkg/deep.py',
+                                                                  'tests/test_helper.py', 'tests/test_uses_helper.py'})
+            self.assertEqual(_importers({'ase/pkg/__init__.py'}, root),
+                             {'ase/pkg/__init__.py', 'ase/pkg/deep.py', 'tests/test_helper.py', 'tests/test_uses_helper.py'})
+            self.assertEqual(_importers({'scripts/tool.py'}, root),
+                             {'scripts/tool.py', 'tests/test_tool.py', 'tests/test_by_path.py'})
+            # The CLI started as a process or from a shell command line, and a module or package this change deleted.
+            self.assertEqual(_importers({'ase/other.py'}, root),
+                             {'ase/other.py', 'ase/__main__.py', 'tests/test_cli.py', 'tests/test_shell.py'})
+            self.assertEqual(_importers({'ase/gone.py'}, root), {'ase/gone.py', 'tests/test_gone.py'})
+            self.assertEqual(_importers({'ase/gonepkg/__init__.py'}, root), {'ase/gonepkg/__init__.py', 'tests/test_gone_package.py'})
+            # A test file name in a string (a fixture, a list of names) does not load that test file.
+            self.assertNotIn('tests/test_names.py', _importers({'tests/test_helper.py'}, root))
+            (root / 'tests' / 'test_broken.py').write_text('def broken(:\n', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'tests/test_broken.py; run the full suite'):
+                _importers({'ase/base.py'}, root)
+
+    def test_affected_lists_tests_importing_an_unowned_script(self):
+        result = subprocess.run([sys.executable, '-B', '-m', 'ase.modules', '--affected', 'scripts/check_public_content.py',
+                                 '--list-tests'], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('test_public_content.py', result.stdout)
+        self.assertIn('No module owns these files', result.stderr)
+
+    def test_parallel_affected_run_delegates_the_selected_files_to_the_parallel_runner(self):
+        from ase import modules
+        selection = ([], ['tests/test_public_content.py'])
+        with patch.object(modules.subprocess, 'call', return_value=7) as call, patch('sys.stderr'), \
+                patch.object(modules, '_selection', return_value=selection):
+            self.assertEqual(modules.main(['--affected', 'scripts/check_public_content.py', '--test', '--parallel', '3']), 7)
+        command = call.call_args.args[0]
+        self.assertEqual(command[2:], [str(modules.ROOT / 'scripts' / 'run_tests.py'), '--parallel', '3',
+                                       'test_public_content.py'])
+        self.assertEqual(call.call_args.kwargs['cwd'], str(modules.ROOT))
+        for argv in (['--affected', 'ase/core.py', '--parallel', '2'], ['--affected', 'ase/core.py', '--test', '--parallel', '0']):
+            with self.subTest(argv=argv), patch('sys.stderr'), self.assertRaises(SystemExit) as raised:
+                modules.main(argv)
+            self.assertEqual(raised.exception.code, 2)
 
     def test_feature_services_have_independent_entry_points(self):
         for module,name,method in [('ase.testing.execution','CheckService','check'),

@@ -1,5 +1,6 @@
 """Dependency-free command interface. All output is structured JSON."""
 import argparse
+import codecs
 from dataclasses import asdict
 import json
 import os
@@ -773,7 +774,28 @@ def _contract_version(path):
     return contract.get("schema_version")
 
 
+def _safe_output():
+    """Before Python 3.15 a redirected Windows stream uses the ANSI code page, and printing a character it cannot
+    hold failed after the command's change had committed. Text results (doctor, ci-check, the Markdown report) escape
+    such a character instead. The encoding stays, so callers that decode with the locale still read the output."""
+    for stream, process_stream in ((sys.stdout, sys.__stdout__), (sys.stderr, sys.__stderr__)):
+        if stream is not None and stream is process_stream and hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
+
+
+def _dumps(value, **options):
+    """JSON for stdout: characters as they are on a UTF-8 stream, ASCII escapes on any other, so every reader parses
+    the same values (a backslash escape of a character outside the BMP would not be valid JSON)."""
+    encoding = getattr(sys.stdout, "encoding", None)
+    try:
+        utf8 = not encoding or codecs.lookup(encoding).name == "utf-8"
+    except LookupError:
+        utf8 = False
+    return json.dumps(value, ensure_ascii=not utf8, **options)
+
+
 def main(argv=None):
+    _safe_output()
     store = None
     args = None
     try:
@@ -794,7 +816,7 @@ def main(argv=None):
             if args.text:
                 print(doctor.text(result))
                 return 0 if result["status"] == "COMPLETE" else 2
-            print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+            print(_dumps(result, indent=2, default=str))
             return 0 if result["status"] == "COMPLETE" else 2
         elif cmd == "credentials":
             result = _credential_command(args)
@@ -938,7 +960,7 @@ def main(argv=None):
                 elif cmd == "decision": result = records.decision(args.context, args.decision, args.rationale, args.task_id)
                 elif cmd == "time": result = records.record_time(args.task_id, args.activity, args.start, args.end, args.source, args.confirmed)
                 else: raise ValueError("Unsupported command: " + cmd)
-        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        print(_dumps(result, indent=2, default=str))
         status = result.get("status") or result.get("quality_gate", {}).get("status")
         # verify reports its substantive verdict in JSON; successful execution is
         # distinct from gate approval. `gate` supplies the required CI exit code.
@@ -949,14 +971,14 @@ def main(argv=None):
         raw_args = sys.argv[1:] if argv is None else argv
         # Argument values may be secrets for these commands; the usage line holds none.
         sensitive = any(x in {"credentials", "access"} for x in raw_args)
-        print(json.dumps({"status": "USAGE_ERROR", "error": "invalid arguments" if sensitive else redact(ex),
-                          "usage": ex.usage}, ensure_ascii=False))
+        print(_dumps({"status": "USAGE_ERROR", "error": "invalid arguments" if sensitive else redact(ex),
+                      "usage": ex.usage}))
         return 2
     except (ValueError, OSError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as ex:
         raw_args = sys.argv[1:] if argv is None else argv
         sensitive_command = (args is not None and args.command in {"credentials", "access"}) or (args is None and any(x in {"credentials", "access"} for x in raw_args))
         error = (ex.code if isinstance(ex, CredentialError) else "command_failed") if sensitive_command else redact(ex)
-        print(json.dumps({"status": "BLOCKED", "error": error}, ensure_ascii=False))
+        print(_dumps({"status": "BLOCKED", "error": error}))
         return 3
     finally:
         if store:
