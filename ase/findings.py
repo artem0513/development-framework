@@ -144,6 +144,8 @@ def reconcile_review(rows, payload, receipt_sha256, source_sha256, presented, so
             row = copy.deepcopy(presented[key])
             if part_id is not None:
                 row['part_id'] = part_id
+        elif part_id is not None and finding_id(row['finding']) in {finding_id(claim) for claim in reported.get(key, ())}:
+            row['part_id'] = part_id  # A claim the part reports again is its own, as after a single report.
         return row
 
     def claim_objection(key, row):

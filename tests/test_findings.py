@@ -948,6 +948,30 @@ class ReviewProjectionTests(unittest.TestCase):
                     self.project('fixed', followup=[fixed], ledger='changed')
                     self.assertEqual(list(self.assert_gate([P2]).values()), [held])
 
+    def test_split_task_duplicate_part_repetition_of_an_unchanged_claim_keeps_it_with_the_part(self):
+        for case in ('repeated', 'disputed', 'closed', 'waived', 'whole'):
+            with self.subTest(case=case):
+                key = self.start(P2)
+                part = [{**P2, 'same_finding_id': key}] * 2
+                if case == 'waived':  # The owner waives the whole-review claim while the part review runs.
+                    partial = self.history(True)
+                    self.waive(key)
+                    self.project('review-part', part, part_history=partial)
+                elif case == 'whole':  # A whole review repeats a claim that one part report made the part's own.
+                    self.pair([], part[:1])
+                    self.project('whole-repeat', part)
+                else:
+                    fixed = {'id': key, 'outcome': 'FIXED', 'source': justification.EVIDENCE_FILE,
+                             'evidence': 'Changed records.'}
+                    self.pair([], part, whole_followup=[fixed] if case == 'closed' else (),
+                              part_followup=[self.objection(key)] if case == 'disputed' else ())
+                self.replace()
+                held, = self.assert_gate([P2]).values()
+                self.assertEqual((held['id'], held['part_id']), (key, 'alpha'))
+                self.assertEqual(held['last_objection_in'], held['objection_receipts']['whole' if case == 'whole' else 'part'])
+                with self.assertRaisesRegex(ValueError, 'Split review findings'):
+                    self.waive(key)
+
     def test_split_task_ordinary_waiver_outside_presented_history(self):
         key = self.start(P1, split=False)
         self.project('lowered', [{**P2, 'same_finding_id': key}])
@@ -1263,10 +1287,11 @@ class SplitReviewTests(test_change_justification.GateFixture):
         journal = Findings(self.store)
         disputed, = self.review_split('sp', 'Renames the call and identifies its first caller.')
         self.assertEqual(disputed['resolution']['source'], justification.EVIDENCE_FILE)
-        self.assertEqual((disputed['status'], disputed['part_id'], disputed['finding']), ('OPEN', None, opened['finding']))
+        self.assertEqual((disputed['status'], disputed['part_id'], disputed['finding']), ('OPEN', 'alpha', opened['finding']))
         receipt = read_record(self.store.db, 'verification_part', part_key('sp', None, 'alpha'))['payload']
         self.assertIn('same finding more than once', journal.projection_error('sp', None, receipt))
-        self.assertEqual(journal._disposition_target('sp', opened['id'])[0], opened['finding'])
+        with self.assertRaisesRegex(ValueError, 'Split review findings'):
+            journal._disposition_target('sp', opened['id'])
         (markers / 'duplicate-prior').unlink()
         (markers / 'uncertain').touch()
         self.review_split('sp')
