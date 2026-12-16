@@ -3,6 +3,7 @@ from contextlib import closing
 import concurrent.futures
 import hashlib
 import json
+import os
 import tempfile
 import threading
 import subprocess
@@ -574,6 +575,33 @@ with closing(Store(Path(sys.argv[1]),Path(sys.argv[2]))) as s:
         self.assertEqual(len(recovered['events']), 3)
         self.assertEqual(self.service.recover('delegated')['events'], recovered['events'])
         self.assertIsNone(read_record(self.store.db, 'verification', 'delegated:review')['payload'])
+
+    def test_recovery_skips_an_attempt_a_later_backend_replaced(self):
+        from unittest.mock import patch
+        from ase.adapters.codex import CodexAdapter
+        from ase.adapters.deepseek import DeepSeekAdapter, worker_args
+        from ase.adapters.deepseek_worker import KEY_VARIABLE
+        from ase.review.service import _run_first_available
+        from ase.runner import Runner
+        from ase.workflow import WorkflowController
+        from test_runner import TransportFixture, SCHEMA, UNHURRIED_SECONDS
+        fixture = TransportFixture()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        sessions = self.store.root / 'tasks' / 'delegated' / 'sessions'
+        request = WorkflowController(self.store)._request('delegated', 'review', SCHEMA, {'stage_id': 'draft'})
+        keyless = {'executable': sys.executable, 'executable_args': worker_args(), 'trusted_cwd': str(fixture.trusted)}
+        chain = [('deepseek', Runner(keyless, sessions), DeepSeekAdapter()),
+                 ('codex', Runner(fixture.config(), sessions), CodexAdapter())]
+        with patch.dict('ase.child_environment._HELD', {}, clear=True), patch.dict(os.environ, {}):
+            os.environ.pop(KEY_VARIABLE, None)
+            outcome = _run_first_available(chain, request, UNHURRIED_SECONDS, lambda: False)
+        self.assertEqual(outcome['result']['status'], 'COMPLETE', outcome)
+        self.assertEqual(outcome['receipt']['fallback_from'][0]['blocker'], 'API_KEY_MISSING')
+        self.assertEqual(len([path for path in sessions.iterdir() if path.is_dir()]), 2)
+        recovered = self.service.recover('delegated')
+        self.assertEqual([event['payload']['content']['source_id'] for event in recovered['events']],
+                         ['verification:' + outcome['receipt']['execution_id']])
 
 
 if __name__ == '__main__':

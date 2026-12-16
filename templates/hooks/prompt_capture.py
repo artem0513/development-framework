@@ -1,4 +1,4 @@
-"""Claude Code UserPromptSubmit hook: record the owner's prompt via `ase prompt capture`.
+"""Claude Code UserPromptSubmit / Copilot userPromptSubmitted hook: record the owner's prompt via `ase prompt capture`.
 
 Runs with an explicit interpreter and path so the hook command needs no `cd`, `&&` or
 environment syntax (Claude Code runs hook commands through its POSIX shell, Git Bash on Windows). It prints nothing

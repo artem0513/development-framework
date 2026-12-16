@@ -301,11 +301,12 @@ def known_sessions(store, task_id, stage_id, current, extra=()):
 
 
 def review_session_verdict(store, contract, current, receipt, label, executions, sessions, extra_bindings, *,
-                           dismissed=frozenset()):
+                           dismissed=frozenset(), unverified_notes=None):
     """(blocked, rejected) for one additional independent review session bound to the current gate identities.
 
     Adds the session to `executions`/`sessions`, so sibling sessions cannot share it. A blocking finding whose
-    content ID is in `dismissed` was reconciled against the requirement by the caller and does not reject.
+    content ID is in `dismissed` was reconciled against the requirement by the caller and does not reject. With
+    `unverified_notes`, the session's unverified material goes there instead of blocking.
     """
     from pathlib import Path
     from ..findings import finding_id, substantive_review
@@ -349,7 +350,8 @@ def review_session_verdict(store, contract, current, receipt, label, executions,
         blocked.append(label + ": result lacks the review format v2 fields")
     unverified = payload.get("unverified_material")
     for item in (unverified[:MAX_LISTED_REASONS] if isinstance(unverified, list) else []):
-        blocked.append(label + ": could not verify material change: " + str(item)[:MAX_QUOTED_CHARACTERS])
+        (blocked if unverified_notes is None else unverified_notes).append(
+            label + ": could not verify material change: " + str(item)[:MAX_QUOTED_CHARACTERS])
     for finding in payload["findings"]:
         if not isinstance(finding, dict) or finding.get("severity") not in {"P0", "P1", "P2", "P3"}:
             blocked.append(label + ": malformed review finding")

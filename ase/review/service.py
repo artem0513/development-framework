@@ -1,5 +1,6 @@
 """Independent AC and review orchestration; no implementation or self-approval."""
 import copy
+import time
 from ..adapters import get_adapter
 from ..evidence.representation import part_key, parts as review_parts
 from ..findings import Findings, review_followup_schema
@@ -34,12 +35,17 @@ def _with_finding_history(journal, task, stage_id, part_id, schema, handoff):
             handoff['instruction'] += (' Earlier stage closures in resolved_stage_findings are historical. '
                 'Use them when judging the whole task and report a current regression only with current evidence.')
     if history:
+        from .justification import enabled
         handoff['finding_history'] = list(history.values())
         handoff['instruction'] += (
             ' Reconcile earlier findings using handoff.finding_history. Focus the follow-up on the changed '
             'source and actual checks of each OPEN finding. List its ID in finding_followup with '
             'FIXED or DISPROVED only with concrete current evidence and its exact packet path in source. '
             'For a repair that removed the offending file, cite its removal in _ase_context/source_changes.json. '
+            + (('For a finding about the intent trace or the change ledger, cite _ase_context/change_evidence.json. '
+                + ('A finding owned by a review part closes here only by citing a path this packet holds. '
+                   if review_parts(task['contract']) else ''))
+               if stage_id is None and part_id is None and enabled(task['contract']) else '') +
             'Return STILL_OPEN or UNVERIFIED when the defect remains or proof is missing. For a still-current '
             'defect, report the current actionable finding and set same_finding_id to its prior ID even '
             'if the line or wording changed. RESOLVED and OWNER_DISPOSED findings are historical. Report one again only with '
@@ -96,12 +102,7 @@ class VerificationService:
         approved_stage = stage_id or approved[0]
         context.tasks.require_approval(task_id, approved_stage, allow_terminal=task["state"] == "COMPLETED")
         authority = context._authority_binding(task_id, stage_id)
-        from ..tasks import backend_for
-        runners, adapters = {}, {}
-        for role in ('ac', 'review'):
-            backend = backend_for(task['contract'], role)
-            if backend not in adapters:
-                runners[backend], adapters[backend] = context._runner(task_id, role), get_adapter(backend)
+        chains = _build_backend_chains(context, task_id, task['contract'])
         # Read before any session (the blind pass included) starts: a corrupted receipt row must
         # fail before a paid session runs, not discard completed ones.
         from ..candidate_capture import implementation_receipts
@@ -138,8 +139,7 @@ class VerificationService:
         if blind.enabled(task['contract']):
             # The blind pass sees the change and its base, not the request, proposal or earlier verdicts. It runs
             # first, so the scope review can show which of its blocking findings the requirement explicitly asks for.
-            backend = backend_for(task['contract'], 'review')
-            blind_planned = [(blind.LABEL, runners[backend], adapters[backend], context._request(task_id, 'review',
+            blind_planned = [(blind.LABEL, chains['review'], context._request(task_id, 'review',
                 review_schema_for(task['contract'], self.review_schema),
                 {'instruction': blind.INSTRUCTION, 'stage_id': stage_id, 'purpose': blind.PURPOSE}))]
             blind_results, blind_error = context._call(
@@ -155,11 +155,12 @@ class VerificationService:
                 blind_sha256 = hash_value(blind_receipt)
             except (ValueError, OSError, KeyError, TypeError):
                 blind_findings = []  # The gate reports the unusable blind receipt.
-        _justification_passes(context, task, task_id, stage_id, runners, adapters,
+        _justification_passes(context, task, task_id, stage_id, chains['review'],
                               review_schema_for(task['contract'], self.review_schema))
         planned = []
         journal = Findings(context.store)
         journal_scopes = {}
+        sibling_evidence = None
         for label, role, schema in sessions:
             instruction = ("Independently assess the configured criteria against the original request, actual packet source, source_changes baseline manifest, captured before-files and command logs. Return exactly the configured criterion IDs and preserve expected wording. Evaluate original-request constraints under the relevant criteria; a missing material constraint is UNVERIFIED/BLOCKED, never an extra ignored criterion. PASS needs meaningful evidence. Broader limitations do not invalidate concrete evidenced behavior."
                            if role == "ac" else "Independently review actual source for actionable defects P0-P3. P0/P1/P2 block. Do not downgrade to obtain approval. State coverage limits in summary, or in limits when the schema has it; list in unverified_material each material change whose necessity or correctness the packet does not let you establish.")
@@ -220,8 +221,12 @@ class VerificationService:
                         handoff['evidence_lists'] = lists
                         handoff['instruction'] += justification.EVIDENCE_INSTRUCTION
                         schema = justification.evidence_check_schema(schema, lists)
-            backend = backend_for(task['contract'], role)
-            planned.append((label, runners[backend], adapters[backend], context._request(task_id, role, schema, handoff)))
+            request = context._request(task_id, role, schema, handoff)
+            planned.append((label, chains[role], request))
+            if label == 'review' and stage_id is None and review_parts(task['contract']):
+                from ..evidence.compact import expand_packet
+                from ..findings import _change_evidence_sha256
+                sibling_evidence = _change_evidence_sha256(expand_packet(request['source_packet'])['files'])
         for part in review_parts(task['contract']):
             # Owner-approved split: each part's changed files get their own independent review session.
             handoff = {'instruction': ('Independently review actual source for actionable defects P0-P3. P0/P1/P2 block. '
@@ -232,17 +237,15 @@ class VerificationService:
                 'limits when the schema has it; list in unverified_material each material change of this part whose necessity '
                 'or correctness the packet does not let you establish.' + peer_instruction),
                 'stage_id': stage_id, 'verification_scope': verification_scope, 'review_part': part}
-            backend = backend_for(task['contract'], 'review')
             label = 'review_part:' + part['id']
             schema, history = _with_finding_history(journal, task, stage_id, part['id'],
                                                    review_schema_for(task['contract'], self.review_schema), handoff)
             journal_scopes[label] = (part['id'], history)
-            planned.append((label, runners[backend], adapters[backend],
-                            context._request(task_id, 'review', schema, handoff)))
+            planned.append((label, chains['review'], context._request(task_id, 'review', schema, handoff)))
         results, error = context._call(task_id, lambda timeout: _run_sessions(context, task_id, planned, timeout))
         # Completed sessions keep their receipts even when a sibling failed, so a retry is visible
         # and the gate judges each receipt on its own bindings.
-        for label, _, _, request in planned:
+        for label, _, request in planned:
             if label in results and (error is None or results[label]['receipt'].get('status') == 'COMPLETE'):
                 receipt = results[label]['receipt']
                 if label.startswith('review_part:'):
@@ -262,6 +265,7 @@ class VerificationService:
                                     receipt['execution_id'] == other.get('execution_id') for other in others)):
                                 raise ValueError('The review reused another role or lacked an independent provider session')
                             journal.record_review(task, stage_id, part_id, receipt, presented=history, expected_request=request,
+                                sibling_evidence_sha256=sibling_evidence if part_id is not None else None,
                                 check_current=lambda: _review_inputs_current(context, task_id, stage_id, approved_stage,
                                                                               authority, request['bindings']))
                         except (ValueError, OSError, KeyError, TypeError) as journal_error:
@@ -273,12 +277,11 @@ class VerificationService:
         return GateService(context.store).gate(task_id, stage_id=stage_id)
 
 
-def _justification_passes(context, task, task_id, stage_id, runners, adapters, base_schema):
+def _justification_passes(context, task, task_id, stage_id, chain, base_schema):
     """Blind justification and the skeptical-lead pass: ticket, intent and diff only (whole-task verification)."""
     from . import justification, justification_sessions as passes
     from .complexity import count
     from .hunks import load_patterns
-    from ..tasks import backend_for
     if stage_id is not None or not justification.enabled(task['contract']):
         return
     baseline = read_record(context.store.db, 'baseline', task_id)['payload']
@@ -290,8 +293,7 @@ def _justification_passes(context, task, task_id, stage_id, runners, adapters, b
     except ValueError:
         return  # The invalid project patterns are a gate blocker; no validator session can be judged against them.
     requirements = [row['id'] for row in (task['contract'].get('intent') or {}).get('requirements', [])]
-    backend = backend_for(task['contract'], 'review')
-    planned = [(passes.LABELS[purpose], runners[backend], adapters[backend], context._request(
+    planned = [(passes.LABELS[purpose], chain, context._request(
         task_id, 'review', passes.schema(base_schema, purpose, ids, requirements, new_things),
         {'instruction': passes.INSTRUCTIONS[purpose], 'stage_id': None, 'purpose': purpose,
          'hunks': passes.hunk_view(hunks), **({'new_things': new_things} if purpose == passes.COMPLEXITY else {})}))
@@ -305,6 +307,42 @@ def _justification_passes(context, task, task_id, stage_id, runners, adapters, b
         raise error
 
 
+def _build_backend_chains(context, task_id, contract):
+    from ..tasks import list_role_backends
+    built, missing, chains = {}, {}, {}
+    for role in ('ac', 'review'):
+        names = list_role_backends(contract, role)
+        for backend in names:
+            if backend in built or backend in missing:
+                continue
+            try:
+                built[backend] = (context._runner(task_id, role, backend), get_adapter(backend))
+            except ValueError as error:
+                if not str(error).startswith('CLI_NOT_INSTALLED'):
+                    raise
+                missing[backend] = error
+        if all(backend in missing for backend in names):
+            raise missing[names[0]]
+        chains[role] = [(backend, *built.get(backend, (None, None))) for backend in names]
+    return chains
+
+
+def _run_first_available(chain, request, timeout, cancel_requested):
+    deadline = time.monotonic() + timeout
+    last = max(index for index, (_, runner, _) in enumerate(chain) if runner is not None)
+    skipped, remaining = [], timeout
+    for index, (backend, runner, adapter) in enumerate(chain):
+        if runner is None:
+            skipped.append({'backend': backend, 'blocker': 'CLI_NOT_INSTALLED'})
+            continue
+        outcome = runner.run(adapter, request, timeout=remaining, cancel_requested=cancel_requested, fallback_from=skipped)
+        receipt = outcome['receipt']
+        remaining = deadline - time.monotonic()
+        if index == last or receipt['capabilities'].get('available') or cancel_requested() or remaining <= 0:
+            return outcome
+        skipped.append({'backend': backend, 'blocker': receipt['error'], 'execution_id': receipt['execution_id']})
+
+
 def _run_sessions(context, task_id, planned, timeout):
     """Run independent sessions concurrently in one accounted call; each stays its own process.
 
@@ -312,14 +350,14 @@ def _run_sessions(context, task_id, planned, timeout):
     the workers through an event.
     """
     if len(planned) == 1:
-        label, runner, adapter, request = planned[0]
-        return {label: runner.run(adapter, request, timeout=timeout, cancel_requested=lambda: context._stop_requested(task_id))}, None
+        label, chain, request = planned[0]
+        return {label: _run_first_available(chain, request, timeout, lambda: context._stop_requested(task_id))}, None
     import concurrent.futures
     import threading
     stop = threading.Event()
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(planned)) as pool:
-        futures = {label: pool.submit(runner.run, adapter, request, timeout=timeout, cancel_requested=stop.is_set)
-                   for label, runner, adapter, request in planned}
+        futures = {label: pool.submit(_run_first_available, chain, request, timeout, stop.is_set)
+                   for label, chain, request in planned}
         pending = set(futures.values())
         while pending:
             done, pending = concurrent.futures.wait(pending, timeout=0.5)

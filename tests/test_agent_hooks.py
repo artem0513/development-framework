@@ -37,7 +37,10 @@ class GuardTests(unittest.TestCase):
                         'gh api -X DELETE repos/o/r/branches/main/protection', 'git --git-dir=.git push origin main',
                         '(git push origin main)', 'bash -c "git push origin main"', 'git push --all origin',
                         'bash -c "cd r && git push origin main"', 'echo $(git push origin main)',
-                        'sleep 1 & git push origin main'):
+                        'sleep 1 & git push origin main', 'echo "$(git push origin "main")"',
+                        'echo "$(git push origin $\'main\')"', 'bash -c \'echo "$( git push origin HEAD:"main" )"\'',
+                        'echo "$(bash -c "git push \\"--force\\" origin feature/x")"',
+                        'echo "`git push origin \\"main\\"`"', 'powershell -Command \'git push `\n origin main\''):
             with self.subTest(command=command):
                 decision = self.decide(command, branch='main' if command == 'cd repo && git push' else 'feature/x')
                 self.assertEqual(decision[0] if decision else None, 'deny')
@@ -57,6 +60,12 @@ class GuardTests(unittest.TestCase):
             self.assertEqual(self.decide('git push origin feature/x', ci_base='origin/main'), ('deny', 'ci failed'))
             self.assertIsNone(self.decide('git status', ci_base='origin/main'))
         self.assertEqual(ci.call_count, 2)
+        with patch.object(guard, '_ci', return_value=None) as ci:
+            self.assertIsNone(self.decide('pwsh -Command "git push origin feature/x"', ci_base='origin/main'))
+        self.assertEqual(ci.call_count, 1)
+        with patch.object(guard, '_ci', return_value=('warn', 'owner review')):
+            decision = self.decide("pwsh -Command 'git pu`sh origin feature/x'; git push origin main", ci_base='origin/main')
+        self.assertEqual(decision[0], 'deny')
 
     def test_only_fail_findings_deny_and_review_items_are_reported(self):
         def run(findings, stdout=None):
@@ -74,6 +83,21 @@ class GuardTests(unittest.TestCase):
         with patch.object(guard.subprocess, 'run', side_effect=subprocess.TimeoutExpired('ase', 180)):
             self.assertEqual(guard._ci('.', 'origin/main', None)[0], 'deny')
 
+    def test_powershell_commands_use_powershell_escaping(self):
+        def decide(command, branch='feature/x'):
+            with patch.object(guard, '_current_branch', return_value=branch):
+                return guard.check(command, '.', powershell=True)
+        for command in ('git push `\n  origin main', 'git push `\n  --force origin feature/x',
+                        'git push `\r\n  origin main', 'Write-Output "$(git push origin "main")"',
+                        'cd D:\\repo\\; git push origin main', 'cd "D:\\repo\\"; git push origin main',
+                        'bash -c "git push origin main"', 'Write-Output $(git push origin main)',
+                        'git push origin HEAD:"main"'):
+            with self.subTest(command=command):
+                self.assertEqual((decide(command) or ('none',))[0], 'deny')
+        self.assertIsNone(decide('gh pr create --body "never run `git push --force` here"'))
+        self.assertEqual(decide('git push `\n  origin', branch='main')[0], 'deny')
+        self.assertIsNone(decide('git push origin feature/x'))
+
     def test_hook_protocol_emits_deny_json(self):
         def stdin(value):
             # A cp1252 text layer must not matter: the hook decodes the raw bytes as UTF-8.
@@ -87,6 +111,24 @@ class GuardTests(unittest.TestCase):
         with patch('sys.stdin', stdin({'tool_name': 'Read', 'tool_input': {}})), redirect_stdout(out):
             guard.main([])
         self.assertEqual(out.getvalue(), '')
+
+    def test_copilot_shell_tools_get_a_top_level_decision(self):
+        def run(event):
+            out = io.StringIO()
+            with patch('sys.stdin', io.TextIOWrapper(io.BytesIO(json.dumps(event).encode('utf-8')))), redirect_stdout(out):
+                self.assertEqual(guard.main([]), 0)
+            return out.getvalue()
+        for tool, arguments in (('powershell', json.dumps({'command': 'git push origin main'})),
+                                ('bash', {'command': 'git push --force origin feature/x'})):
+            with self.subTest(tool=tool):
+                output = json.loads(run({'toolName': tool, 'toolArgs': arguments, 'cwd': '.'}))
+                self.assertEqual(output['permissionDecision'], 'deny')
+                self.assertTrue(output['permissionDecisionReason'])
+        self.assertEqual(run({'toolName': 'view', 'toolArgs': {'command': 'git push origin main'}, 'cwd': '.'}), '')
+        self.assertEqual(run({'toolName': 'powershell', 'toolArgs': 'not json', 'cwd': '.'}), '')
+        with patch.object(guard, 'check', return_value=('warn', 'owner review needed')):
+            output = json.loads(run({'toolName': 'bash', 'toolArgs': {'command': 'git push'}, 'cwd': '.'}))
+        self.assertEqual(output, {'type': 'progress', 'message': 'owner review needed'})
 
 
 @unittest.skipUnless(shutil.which('git'), 'git required')
@@ -112,6 +154,30 @@ class InstallerTests(unittest.TestCase):
         capture = data['hooks']['UserPromptSubmit'][0]['hooks'][0]['command']
         self.assertIn('prompt_capture.py', capture)
         self.assertNotIn('&&', capture)
+
+    def test_copilot_target_writes_shell_free_local_settings_once(self):
+        settings = self.repo / '.github' / 'copilot' / 'settings.local.json'
+        settings.parent.mkdir(parents=True)
+        (self.repo / '.gitignore').write_text('.github/copilot/settings.local.json\n', encoding='utf-8')
+        existing = {'model': 'kept', 'hooks': {'postToolUse': [{'type': 'command', 'bash': 'lint'}]}}
+        settings.write_text(json.dumps(existing), encoding='utf-8')
+        first = installer.install(self.repo, ci_base='origin/main', target='copilot')
+        second = installer.install(self.repo, ci_base='origin/main', target='copilot')
+        self.assertEqual((first['added'], second['added'], first['warnings']),
+                         (['preToolUse', 'userPromptSubmitted'], [], []))
+        data = json.loads(settings.read_text(encoding='utf-8'))
+        self.assertEqual((data['model'], data['hooks']['postToolUse']), ('kept', existing['hooks']['postToolUse']))
+        guard_entry = data['hooks']['preToolUse'][0]
+        self.assertEqual((guard_entry['exec'], guard_entry['matcher']), (sys.executable, 'bash|powershell'))
+        self.assertEqual(guard_entry['args'][0], str(installer.GUARD))
+        self.assertEqual(guard_entry['args'][-2:], ['--ci-base', 'origin/main'])
+        capture_entry = data['hooks']['userPromptSubmitted'][0]
+        self.assertEqual(capture_entry['args'], [str(installer.CAPTURE), '--repo', str(self.repo.resolve())])
+        self.assertFalse({'command', 'bash', 'powershell'} & (set(guard_entry) | set(capture_entry)))
+        installer.install(self.repo)
+        self.assertIn('.claude/settings.json', installer.install(self.repo, target='copilot')['warnings'][0])
+        (self.repo / '.gitignore').unlink()
+        self.assertIn('not ignored', installer.install(self.repo, target='copilot')['warnings'][-1])
 
     def test_prompt_capture_script_is_silent_even_on_failure(self):
         capture = _load('prompt_capture', ROOT / 'templates/hooks/prompt_capture.py')
@@ -141,6 +207,8 @@ class PromptReferenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             prompts.capture(self.store, {'prompt': '  '})
         self.assertEqual(prompts.recent(self.store)[0]['excerpt'], 'Да, пушь')
+        copilot = prompts.capture(self.store, {'prompt': 'Да', 'sessionId': 'copilot-session'})
+        self.assertEqual(copilot['session_id'], 'copilot-session')
 
 
 if __name__ == '__main__':

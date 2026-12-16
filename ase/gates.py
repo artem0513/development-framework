@@ -227,6 +227,9 @@ def source_resources(store, contract, task_id=None):
     return declared_source_resources(contract, discovery)
 
 
+DIRECTORY_ENTRY_LIMIT = 1000
+
+
 def _directory_sources(root, directory, excluded_files=(), retained=None):
     """Bound generic directory inventory without traversing private Git data."""
     from .inspection import is_bytecode_cache
@@ -243,8 +246,8 @@ def _directory_sources(root, directory, excluded_files=(), retained=None):
                     and not candidate.is_symlink() and candidate.is_file()):
                 continue  # Untracked interpreter output, as in safe_snapshot.
             count += 1
-            if count > 1000:
-                raise ValueError("Scoped source inventory exceeds limit")
+            if count > DIRECTORY_ENTRY_LIMIT:
+                raise ValueError(f"Scoped source inventory exceeds limit (at least {count} entries, maximum {DIRECTORY_ENTRY_LIMIT})")
             resolved = candidate.resolve()
             if (candidate.is_symlink() or getattr(candidate, "is_junction", lambda: False)()
                     or not resolved.is_relative_to(root)
@@ -418,7 +421,8 @@ def source_snapshot(store, contract, task_id=None, *, _excluded_files=(), _runti
         if owner is store and task_id in task_ids:
             _excluded_files.update(authenticate())
     from .project_local import is_private_path
-    from .source_coverage import source_path, source_hash, declared_source_resources, normalized_discovery_policy
+    from .source_coverage import (REPOSITORY_FILE_LIMIT, source_path, source_hash,
+                                  declared_source_resources, normalized_discovery_policy)
     row = store.db.execute("SELECT payload FROM task_discoveries WHERE task_id=? ORDER BY revision DESC LIMIT 1", (task_id,)).fetchone() if task_id is not None else None
     discovery = json.loads(row[0]) if row else None
     policy_sha256 = hash_value(normalized_discovery_policy(discovery)) if discovery is not None else None
@@ -475,8 +479,8 @@ def source_snapshot(store, contract, task_id=None, *, _excluded_files=(), _runti
                 if nested not in inventories:
                     inventories[nested] = repository_snapshot(root, nested, _excluded_files=_excluded_files)["files"]
                 inventory = {name: value for name, value in inventories[nested].items() if (root / name).is_relative_to(path)}
-                if len(inventory) > 50000:
-                    raise ValueError("Scoped source inventory exceeds limit")
+                if len(inventory) > REPOSITORY_FILE_LIMIT:
+                    raise ValueError(f"Scoped source inventory exceeds limit ({len(inventory)} files, maximum {REPOSITORY_FILE_LIMIT})")
                 for name, value in inventory.items():
                     if name not in files:
                         dependencies[name] = value
@@ -488,8 +492,10 @@ def source_snapshot(store, contract, task_id=None, *, _excluded_files=(), _runti
                                                          base["files"] if base is not None else None)))
         else:
             candidates = [path]
-        if len(candidates) > (50000 if repository is not None and not required_directory else 1000):
-            raise ValueError("Scoped source inventory exceeds limit")
+        repository_scope = base is not None and (path == root or repository is not None) and not required_directory
+        limit = REPOSITORY_FILE_LIMIT if repository_scope else DIRECTORY_ENTRY_LIMIT
+        if len(candidates) > limit:
+            raise ValueError(f"Scoped source inventory exceeds limit ({len(candidates)} files, maximum {limit})")
         for candidate in candidates:
             if (candidate.is_symlink() or not candidate.resolve().is_relative_to(root)
                     or any(p.lower() == ".git" for p in candidate.resolve().relative_to(root).parts)):

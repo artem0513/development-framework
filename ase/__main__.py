@@ -254,7 +254,7 @@ def parser():
     ci.add_argument("--text", action="store_true", help="Print a human summary instead of JSON")
     prompt = commands.add_parser("prompt", help="Captured owner prompts for verifiable prompt:<id> approval references")
     prompt_commands = prompt.add_subparsers(dest="action", required=True)
-    prompt_commands.add_parser("capture", help="Read a UserPromptSubmit hook event from stdin; prints nothing")
+    prompt_commands.add_parser("capture", help="Read a UserPromptSubmit or userPromptSubmitted hook event from stdin; prints nothing")
     prompt_list = prompt_commands.add_parser("list")
     prompt_list.add_argument("--limit", type=int, default=20)
     commands.add_parser("init", help="Inspect repository and show candidate commands")

@@ -1,6 +1,6 @@
 """The environment ase gives the processes it starts.
 
-API keys of the judgment backends ase calls itself (not CLIs that bring their own login) reach
+API keys of the API backends ase calls itself (not CLIs that bring their own login) reach
 only that backend's pinned worker. Importing ase moves them out of this process's environment
 into memory, so every child, including ones started without an explicit environment (Git and
 its hooks or fsmonitor, project test and access commands, the other backends), starts without
@@ -9,10 +9,10 @@ this narrows exposure, it is not a sandbox.
 """
 import os
 
-from .adapters.deepseek_worker import KEY_VARIABLE as DEEPSEEK_KEY_VARIABLE
+from .adapters.deepseek_worker import KEY_VARIABLE as DEEPSEEK_KEY_VARIABLE, OPENAI_COMPATIBLE_KEY_VARIABLE
 
 # Backend name -> the API key variables only its own worker receives.
-BACKEND_KEYS = {'deepseek': (DEEPSEEK_KEY_VARIABLE,)}
+BACKEND_KEYS = {'deepseek': (DEEPSEEK_KEY_VARIABLE,), 'openai-compatible': (OPENAI_COMPATIBLE_KEY_VARIABLE,)}
 BACKEND_KEY_VARIABLES = tuple(name for names in BACKEND_KEYS.values() for name in names)
 # Taken out of os.environ at import; only backend_environment hands them back to one worker.
 _HELD = {name: os.environ.pop(name) for name in BACKEND_KEY_VARIABLES if name in os.environ}

@@ -1,6 +1,6 @@
 ---
 name: project-bootstrap
-description: "Use when the user explicitly requests adoption, update or backend preflight of DevelopmentFramework in a selected project or local workspace."
+description: "Use when the user explicitly asks to install, update or adopt DevelopmentFramework in a selected project or local workspace, or for its backend preflight."
 ---
 
 # Explicit workspace adoption
@@ -18,6 +18,26 @@ Register project identity with the local `ase` CLI; new projects use `local` rep
 Use software checks for code/config implementation, domain evidence for documents/research, and real resource observations for infrastructure. Native role pointers and protocol tests do not prove live model support. Missing subscribed backends remain explicitly unavailable; do not install them merely to complete a support matrix.
 
 Read [skill routing](references/skill-routing.md) when selecting optional methods. Inspect and pin a vendor package before explicitly scoped copying; downloaded scripts are not executed. A shared runtime never activates project routing globally.
+
+## Install or update, step by step
+
+These steps cover the project-local install, the README default. Use a shared install only when the owner asks for it, and then follow docs/project-adoption.md in the framework checkout. Run the installer from a framework checkout outside the project, and keep its manifest outside the project too (for example in the OS temp directory). In a POSIX shell use `.devframework/bin/ase` where these steps name `.devframework/bin/ase.ps1`.
+
+Install:
+1. Check Python 3.11+ and Git, and ask which of codex, claude and copilot the owner uses. A target adds that bot's instruction file, skills and role files (codex also skill entries in `.codex/config.toml`); it installs no CLI.
+2. Use the checkout the owner names. Without one, ask the owner where to put it and for the repository URL (the framework README shows it; never guess or search for one), then run `git clone --branch main --single-branch URL`.
+3. Preview: `python CHECKOUT/scripts/install.py --project PATH --project-local --target codex --preview > MANIFEST`, one `--target` per selected bot. Show the owner the changed paths, backups and any `owner_cleanup` entries, and apply once the owner agrees.
+4. Apply: `python CHECKOUT/scripts/install.py --apply-manifest MANIFEST`. The install is done only when its output has `update_status: COMPLETE`; otherwise (exit code 2) report the checks listed under `doctor.failing` and `doctor.unavailable`. If it stops with an error and prints no `update_status`, report it and preview again; never edit the manifest.
+5. Register the project (`.devframework/bin/ase.ps1 project register --root . --kind software`, `--kind workspace` for a folder without code) and propose hints as described above. Hints reach the instruction files only at the next install, so after the owner confirms any, repeat steps 3-4. Then tell the owner to open a new bot session in the project.
+
+Update:
+1. Read `.devframework/autonomous-se/installation.json`: `framework_commit`, `framework_dirty` and `framework_source_root`, the folder the last installer ran from. Take the targets from `targets` in `.devframework/config.toml`. If `installation.json` does not exist there, the project has a shared install or none: do not switch it to project-local; ask the owner.
+2. Use `framework_source_root` only if that folder itself contains `.git`. An installed runtime under `.devframework` does not count, even inside the project's repository: run no Git command there. Otherwise use the checkout the owner names, or clone one as in install step 2. In the checkout, `git branch --show-current` must print `main` and `git status --short` must print nothing; then run `git pull --ff-only` if `git rev-parse --abbrev-ref '@{upstream}'` succeeds. Without an upstream, the checkout's current commit is the update. Report another branch, uncommitted changes or a failed fast-forward to the owner; never stash, reset or discard anything.
+3. If HEAD is the installed commit, `framework_dirty` is false and `.devframework/bin/ase.ps1 doctor --text --source CHECKOUT` reports COMPLETE, report that the framework is current and stop. If `framework_commit` is missing or `unknown`, or `git merge-base --is-ancestor INSTALLED HEAD` fails, ask the owner first: the update could go back or to a diverged history.
+4. Preview as in install step 3 with every installed target. If the preview reports `review_policy_changed: true`, record the follow-up as the next section requires. Then apply as in install step 4.
+5. Report the old and new commit, complete the next two sections, and tell the owner to start new bot sessions.
+
+The installer copy in `.devframework/autonomous-se/runtime/scripts/install.py` reinstalls its own commit: use it only to refresh machine-local paths after the project folder moves, never to update. It reports at best UNVERIFIED because no checkout vouches for it. Then reattach the moved project with `.devframework/bin/ase.ps1 project attach PROJECT_ID --root . --expected-revision REVISION`, both taken from `project list`. After a clone, install again from a checkout.
 
 ## Re-review after updating the policy
 

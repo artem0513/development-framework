@@ -1591,18 +1591,99 @@ PROVIDER = test_review_packet.PROVIDER.replace(
     " if purpose == 'complexity_review':\n"
     "  payload.update(existing_mechanisms=[{'item': n + 1, 'existing': 'none found', 'reason': 'searched'}\n"
     "   for n in range(len(request['handoff']['new_things']))], existing_alternatives=[], workarounds=[], pattern_gaps=[])\n")
+# Review format v2 replies; the ticket-author view also lists what it could not verify.
+NOTING_PROVIDER = PROVIDER + (
+    " payload.update(inspected=['src/svc'], limits=[], unverified_material=(\n"
+    "  ['callers outside the repository'] if purpose == 'ticket_author_view' else []))\n")
+# The whole-task review reports a P1 while the marker exists, then closes it as fixed in the change evidence.
+CLOSING_PROVIDER = PROVIDER + (
+    " history = request['handoff'].get('finding_history') or []\n"
+    " mixed = pathlib.Path('mixed').exists()\n"
+    " repeat_whole = pathlib.Path('repeat-whole').exists()\n"
+    " if not purpose and part == 'whole':\n"
+    "  if pathlib.Path('p1-whole').exists():\n"
+    "   payload['findings'] = [{'severity': 'P1', 'path': 'src/svc/alpha/m000.py', 'line': 11,\n"
+    "    'message': 'The ledger leaves out a caller.'}]\n"
+    "   if mixed:\n"
+    "    payload['findings'].append({**payload['findings'][0], 'message': 'Another call lacks a check.'})\n"
+    "  for item in (payload['findings'] if history else []):\n"
+    "   item['same_finding_id'] = ''\n"
+    "  opened = [row['id'] for row in history if row['status'] == 'OPEN']\n"
+    "  if opened:\n"
+    "   payload['finding_followup'] = [{'id': key, 'outcome': 'FIXED', 'source': '_ase_context/change_evidence.json',\n"
+    "    'evidence': 'The ledger now explains every caller.'} for key in opened]\n"
+    "   for item in payload['finding_followup']:\n"
+    "    if any(row['id'] == item['id'] and row['finding']['message'].startswith('Additional') for row in history):\n"
+    "     item.update(outcome='UNVERIFIED', source='', evidence='No evidence for this caller.')\n"
+    "   if mixed:\n"
+    "    for item in payload['finding_followup']:\n"
+    "     if any(row['id'] == item['id'] and row['finding']['message'].startswith('Another') for row in history):\n"
+    "      item['outcome'] = 'UNVERIFIED'\n"
+    "   if pathlib.Path('uncertain').exists():\n"
+    "    payload['finding_followup'][0]['outcome'] = 'UNVERIFIED'\n"
+    "   if pathlib.Path('relocate').exists():\n"
+    "    payload['findings'] = [{**history[0]['finding'], 'same_finding_id': opened[0],\n"
+    "      'path': pathlib.Path('relocate').read_text(encoding='utf-8')}]\n"
+    "    payload['finding_followup'][0]['outcome'] = 'UNVERIFIED'\n"
+    "   if repeat_whole:\n"
+    "    repeated = next(row for row in history if row['finding']['message'].startswith('The ledger'))\n"
+    "    payload['findings'] = [{**repeated['finding'], 'same_finding_id': repeated['id']}]\n"
+    "    payload['findings'].append({**repeated['finding'], 'same_finding_id': '', 'message': 'Additional caller is missing.'})\n"
+    "    for item in payload['finding_followup']:\n"
+    "     if item['id'] == repeated['id']: item['outcome'] = 'STILL_OPEN'\n"
+    "     else: item.update(outcome='FIXED', source='absent.txt')\n"
+    "   if pathlib.Path('standalone').exists():\n"
+    "    previous = next(row for row in history if row['finding']['message'].startswith('Another'))\n"
+    "    payload['findings'] = [{**previous['finding'], 'same_finding_id': '', 'message': 'Additional path is unsafe.'}]\n"
+    "    payload['finding_followup'] = [{'id': previous['id'], 'outcome': 'FIXED', 'source': 'absent.txt',\n"
+    "      'evidence': 'Outside the packet.'}]\n"
+    "  if pathlib.Path('waiver').exists():\n"
+    "   phase = pathlib.Path('waiver').read_text(encoding='utf-8')\n"
+    "   if opened: payload['finding_followup'] = []\n"
+    "   if phase == 'open':\n"
+    "    payload['findings'] = [{**payload['findings'][0], 'line': line, 'severity': severity}\n"
+    "                           for line, severity in ((11, 'P2'), (12, 'P2'), (13, 'P1'))]\n"
+    "   elif phase == 'lower':\n"
+    "    prior = next(row for row in history if row['finding']['line'] == 13)\n"
+    "    payload['findings'] = [{**prior['finding'], 'severity': 'P2', 'same_finding_id': prior['id']}]\n"
+    "   elif phase == 'repeat':\n"
+    "    for row in history:\n"
+    "     prior = '' if row['finding']['line'] == 13 else row['id']\n"
+    "     issue = {**row['finding'], 'severity': 'P1', 'same_finding_id': prior}\n"
+    "     payload['findings'].extend([issue, issue])\n"
+    " elif not purpose and history and pathlib.Path('duplicate-prior').exists():\n"
+    "  original = history[0]\n"
+    "  repeated = {**original['finding'], 'same_finding_id': original['id']}\n"
+    "  payload['findings'] = [repeated, repeated]\n"
+    "  if any(row['status'] == 'OPEN' for row in history): payload['finding_followup'] = []\n"
+    " elif not purpose and history:\n"
+    "  if pathlib.Path('duplicate').exists():\n"
+    "   item = {**history[0]['finding'], 'same_finding_id': '', 'message': 'Unrelated duplicate.'}\n"
+    "   payload['findings'] = [item, item]\n"
+    "  for row in history:\n"
+    "   if row['status'] != 'OPEN': continue\n"
+    "   if pathlib.Path('p1-part').exists():\n"
+    "    payload['findings'].append({**row['finding'], 'same_finding_id': row['id']})\n"
+    "   if mixed and not repeat_whole and row['finding']['message'].startswith('Another'):\n"
+    "    outcome, source, proof = 'FIXED', 'absent.txt', 'A file outside the packet.'\n"
+    "   elif pathlib.Path('still-open').exists():\n"
+    "    outcome, source, proof = 'STILL_OPEN', row['finding']['path'], 'A caller is missing.'\n"
+    "   else:\n"
+    "    outcome, source, proof = 'UNVERIFIED', '', 'The ledger is outside this packet.'\n"
+    "   payload.setdefault('finding_followup', []).append({'id': row['id'], 'outcome': outcome,\n"
+    "    'source': source, 'evidence': proof})\n")
 
 
 @unittest.skipUnless(shutil.which('git'), 'git required')
-class GateIntegrationTests(PacketFixture):
+class GateFixture(PacketFixture):
     FILES_PER_FOLDER = 1
     LINES_PER_FILE = 20
 
-    def approve(self, task_id):
+    def approve(self, task_id, **extra):
         from ase.tasks import record_baseline
         calls = [{'at': 'src/svc/%s/m000.py:11' % folder, 'effect': 'requested', 'why': 'A call the ticket renames.'}
                  for folder in test_review_packet.FOLDERS]
-        value = {**packet_contract(task_id), 'change_justification': dict(justification.POLICY),
+        value = {**packet_contract(task_id), **extra, 'change_justification': dict(justification.POLICY),
                  'intent': {**INTENT, 'problem': 'Callers still reach the retired helper through every module.',
                             'requirements': [{'id': 'R1', 'text': 'Every call uses new_helper.'},
                                              {'id': 'R2', 'text': 'The release note names the rename.'}],
@@ -1632,6 +1713,32 @@ class GateIntegrationTests(PacketFixture):
         verdict = self.gate_at_protocol_boundary(task_id)
         return [reason for reason in verdict['reasons'] if reason.startswith(prefix)]
 
+    def record_ledger(self, task_id, why):
+        listed = self.command('hunks', task_id)
+        ledger_file = self.base / ('ledger-' + task_id + '.json')
+        ledger_file.write_text(json.dumps({'version': 1, 'entries': [
+            {'hunk': row['id'], 'reason': 'implements:R1', 'why': why} for row in listed['hunks']]}), encoding='utf-8')
+        self.command('ledger', task_id, file=str(ledger_file))
+
+    def verify_with(self, task_id, provider, *, journal=False):
+        with patch.object(test_review_packet, 'PROVIDER', provider):
+            controller = PacketFixture.controller(self, task_id)
+            if not journal:
+                controller.verify(task_id)
+                return
+            from ase.adapters.codex import CodexAdapter
+            real_probe = CodexAdapter.probe
+
+            def independent_fixture(adapter, *args, **kwargs):
+                # Only a protocol seam so the finding journal records the fixture's reply; no model judges anything.
+                return {**real_probe(adapter, *args, **kwargs), 'protocol_only': False}
+
+            controller.check(task_id)
+            with patch.object(CodexAdapter, 'probe', new=independent_fixture):
+                controller.verify(task_id)
+
+
+class GateIntegrationTests(GateFixture):
     def test_gate_requires_ledger_ablation_and_both_independent_passes(self):
         self.approve('cj')
         # The search the gate runs: the trace describes the base version, a callers list the current one.
@@ -1702,6 +1809,46 @@ class GateIntegrationTests(PacketFixture):
         mismatches = self.reasons('cj', 'Blind reader')
         self.assertTrue(self.reasons('cj', 'Ticket-author view: question 1'))  # R1 no longer matches the hunk's ledger R2
         self.assertTrue(mismatches and all('derives R1' in item and 'ledger says R2' in item for item in mismatches), mismatches)
+
+    def test_a_justification_pass_reports_its_unverified_material_and_its_own_fields_still_block(self):
+        self.approve('uv', review_format={'version': 2})
+        self.record_ledger('uv', 'Renames the call the ticket names.')
+        self.verify_with('uv', NOTING_PROVIDER)
+        verdict = self.gate_at_protocol_boundary('uv')
+        self.assertEqual([r for r in verdict['reasons'] if 'could not verify material change' in r], [])
+        self.assertIn('Ticket-author view: could not verify material change: callers outside the repository',
+                      verdict['change_justification']['unverified'])
+        # The pass was judged on its own field: its question needs a grounded answer.
+        self.assertTrue([r for r in verdict['reasons'] if r.startswith('Ticket-author view: question 1')])
+
+    def test_a_review_closes_its_finding_about_the_ledger_once_the_ledger_changed(self):
+        from ase.findings import JOURNAL, Findings
+        from ase.state import read_record, transaction, write_record
+        self.approve('fx')
+        self.record_ledger('fx', 'Renames the call the ticket names.')
+        marker = self.base / 'provider' / 'p1-whole'
+        marker.parent.mkdir(exist_ok=True)
+        marker.write_text('', encoding='utf-8')
+        self.verify_with('fx', CLOSING_PROVIDER, journal=True)
+        (key, row), = {row['id']: row for row in Findings(self.store).journal('fx')}.items()
+        self.assertEqual(row['status'], 'OPEN')
+        marker.unlink()
+        # The same records: the review's FIXED is refused and the finding stays open.
+        self.verify_with('fx', CLOSING_PROVIDER, journal=True)
+        self.assertEqual(Findings(self.store).journal('fx')[0]['status'], 'OPEN')
+        receipt = read_record(self.store.db, 'verification', 'fx:review')['payload']
+        self.assertIn('requires changed records', Findings(self.store).projection_error('fx', None, receipt))
+        # A row from before the records were tracked takes them from the review that last reported it.
+        with transaction(self.store.db) as db:
+            stored = read_record(db, JOURNAL, 'fx:')
+            rows = {name: {field: value for field, value in item.items() if field != 'open_evidence_sha256'}
+                    for name, item in stored['payload'].items()}
+            write_record(db, JOURNAL, 'fx:', rows, expected_revision=stored['revision'])
+        self.record_ledger('fx', 'Renames the call the ticket names, at every caller the search lists.')
+        self.verify_with('fx', CLOSING_PROVIDER, journal=True)
+        closed = Findings(self.store).journal('fx')[0]
+        self.assertEqual((closed['id'], closed['status']), (key, 'RESOLVED'))
+        self.assertEqual(closed['resolution']['source'], justification.EVIDENCE_FILE)
 
     def test_a_plan_is_proposed_only_after_the_path_is_traced(self):
         value = {**packet_contract('nt'), 'change_justification': dict(justification.POLICY), 'intent': INTENT}

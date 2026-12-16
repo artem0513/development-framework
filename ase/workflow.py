@@ -15,7 +15,7 @@ import weakref
 from .evidence.compact import MAX_EXPANDED, expand_packet
 from .protocol import MAX_DECLARED_PACKET_BYTES
 
-from .adapters import get_adapter
+from .adapters import API_BACKENDS, get_adapter
 from .candidate_capture import blocked_attempt_key
 from .gates import GateService, source_resources, source_snapshot, stage_checks, verification_context_hash, verification_context_hashes
 from .profiles import validate_access, validate_evidence_spec, has_software, evaluate_contract_profiles
@@ -1170,16 +1170,16 @@ class WorkflowController:
         return {"role": role, "project": {"root": str(self.store.repo), "project_id": self.store.project_id}, "schema": schema,
                 "bindings": bindings, "source_packet": packet, "handoff": handoff}
 
-    def _runner(self, task_id, role=None):
+    def _runner(self, task_id, role=None, backend=None):
         if self.runner is not None:
             return self.runner
         contract = self.tasks.snapshot(task_id)["contract"]
         from .tasks import backend_for
-        backend = backend_for(contract, role)
+        backend = backend or backend_for(contract, role)
         from .model_limits import runner_limits
         config = {**runner_limits(contract, self.store.db, backend),
                   **(read_record(self.store.db, "backend_config", backend)["payload"] or {})}
-        if backend == "deepseek" and not config.get("executable"):
+        if backend in API_BACKENDS and not config.get("executable"):
             # No agent CLI: this interpreter runs the isolated API worker shipped with the adapter.
             from .adapters.deepseek import worker_args
             config = {**config, "executable": sys.executable, "executable_args": worker_args()}

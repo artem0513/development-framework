@@ -37,37 +37,172 @@ def substantive_review(payload):
             and isinstance(payload.get('summary'), str) and bool(payload['summary'].strip()))
 
 
-def reconcile_review(rows, payload, receipt_sha256, source_sha256, presented, source_paths, part_id, *, deleted=()):
-    """Project an independent result while retaining older findings and their closure evidence."""
-    current = copy.deepcopy(rows)
-    reported = set()
+def _content_ids(history):
     by_content = {}
-    for key, row in presented.items():
-        by_content.setdefault(finding_id(row['finding']), []).append(key)
+    for row in history:
+        by_content.setdefault(finding_id(row['finding']), []).append(row['id'])
+    return by_content
+
+
+def _presented_id(finding, by_content):
+    exact = by_content.get(finding_id(finding), ())
+    return finding.get('same_finding_id') or (exact[0] if len(exact) == 1 else None)
+
+
+def _journal_request(receipt):
+    from .runner import _read
+    raw = _read(receipt['artifacts']['request']['path'], 8388608)
+    if sha256(raw) != receipt['request_sha256']:
+        raise ValueError('Review journal request changed after verification')
+    return decode_json(raw)
+
+
+def _duplicate_objections(receipt, payload):
+    from collections import Counter
+    by_content = _content_ids(_journal_request(receipt)['handoff'].get('finding_history', []))
+    counts = Counter(_presented_id(finding, by_content) or finding_id(finding)
+                     for finding in payload['findings'] if finding['severity'] in MATERIAL)
+    return {key for key, count in counts.items() if count > 1}
+
+
+def _split_history(row):
+    return 'open_snapshot_sha256' in row or row.get('part_id') is not None
+
+
+def reconcile_review(rows, payload, receipt_sha256, source_sha256, presented, source_paths, part_id, *, deleted=(),
+                     evidence_sha256=None, shared=(), objections=None, snapshot_sha256=None, recombined=False,
+                     ordinary_source=None, dispositions=None):
+    """Project an independent result while retaining older findings and their closure evidence."""
+    from .review.justification import EVIDENCE_FILE
+    current = copy.deepcopy(rows)
+    reported = {}
+    separated = {}
+
+    def tracked(key):
+        return snapshot_sha256 is not None and (not recombined or _split_history(rows.get(key, {})))
+
+    def owner_disposed(key):
+        if key in presented:
+            return presented[key]['status'] == 'OWNER_DISPOSED'
+        return key in rows and _effective_row(rows[key], dispositions or {})['status'] == 'OWNER_DISPOSED'
+
+    def open_baseline(row):
+        source = source_sha256 if tracked(row['id']) else ordinary_source or source_sha256
+        if tracked(row['id']) and snapshot_sha256 != row.get('open_snapshot_sha256'):
+            row.pop('open_part_source_sha256', None)
+            row['open_source_sha256'] = source_sha256
+            row['open_snapshot_sha256'] = snapshot_sha256
+        sibling_closed = (part_id is not None and row.get('status') == 'RESOLVED'
+                          and presented.get(row['id'], {}).get('status') == 'OPEN')
+        if row.get('status') == 'RESOLVED' and not sibling_closed:
+            if not tracked(row['id']):
+                row.pop('open_snapshot_sha256', None)
+            row.pop('open_part_source_sha256', None)
+            row.pop('last_objection_in', None)
+            row.pop('objection_receipts', None)
+            row.pop('open_shared', None)
+        if part_id is not None and row['id'] in shared and (row.get('status') == 'OPEN' or sibling_closed):
+            row['open_part_source_sha256'] = source
+            if sibling_closed:
+                row['open_source_sha256'] = row['resolution']['source_sha256']
+        else:
+            row['open_source_sha256'] = source
+        if row.get('status') == 'OPEN':
+            if evidence_sha256 is not None:
+                row['open_evidence_sha256'] = evidence_sha256
+            return
+        row['open_evidence_sha256'] = (row['resolution'].get('evidence_sha256') if sibling_closed
+                                       else evidence_sha256)
+
+    def independent_claim(key, content, owner):
+        while True:
+            key = hash_value({'same_finding_id': key, 'finding_id': content})[:16]
+            existing = current.get(key)
+            if not existing or (existing['part_id'] == owner and finding_id(existing['finding']) == content):
+                return key
+
+    def note_objection(row):
+        row['last_objection_in'] = receipt_sha256
+        row.setdefault('objection_receipts', {})['whole' if part_id is None else 'part'] = receipt_sha256
+
+    def preserved_claim(key):
+        row = copy.deepcopy(rows[key])
+        if key in presented and finding_id(row['finding']) != finding_id(presented[key]['finding']):
+            sibling = independent_claim(key, finding_id(row['finding']), row['part_id'])
+            existing = current.get(sibling, {})
+            row['id'] = sibling
+            row['opened_in'] = existing.get('opened_in', row['last_reported_in'])
+            for name in ('last_objection_in', 'objection_receipts', 'resolution'):
+                if name in existing and (name == 'resolution' or existing['status'] == 'OPEN'):
+                    row[name] = existing[name]
+                else:
+                    row.pop(name, None)
+            current[sibling] = row
+            separated[key] = sibling
+            if objections is not None:
+                objections[sibling] = copy.deepcopy(row)
+            row = copy.deepcopy(presented[key])
+            if part_id is not None:
+                row['part_id'] = part_id
+        return row
+
+    def claim_objection(key, row):
+        open_baseline(row)
+        note_objection(row)
+        row['status'] = 'OPEN'
+        current[key] = row
+        if objections is not None:
+            objections[key] = copy.deepcopy(row)
+
+    def retain_objection(key):
+        claim_objection(key, preserved_claim(key))
+
+    def repeat_revision(key, row):
+        if part_id is not None:
+            row['part_id'] = part_id
+        claim_objection(key, row)
+
+    def report(key, finding):
+        issue = {name: value for name, value in finding.items() if name != 'same_finding_id'}
+        row = current.setdefault(key, {'id': key, 'part_id': part_id, 'opened_in': receipt_sha256})
+        if part_id is not None:
+            row['part_id'] = part_id
+        rediscovered = (row.get('status') == 'OPEN' and part_id is None and tracked(key)
+                        and evidence_sha256 is not None and key not in presented)
+        if row.get('status') != 'OPEN' or key in shared or tracked(key):
+            open_baseline(row)
+        row.update(status='OPEN', finding=issue, last_reported_in=receipt_sha256)
+        if rediscovered:
+            row['open_shared'] = True
+
+    by_content = _content_ids(row for row in presented.values()
+                              if part_id is None or row['status'] != 'OWNER_DISPOSED')
+    followup = payload.get('finding_followup', [])
+    disputed = {item['id'] for item in followup if item['outcome'] == 'STILL_OPEN'
+                and presented.get(item['id'], {}).get('status') == 'OPEN'}
+    invalid_report = None
     for finding in payload['findings']:
         if finding['severity'] not in MATERIAL:
             continue
         related = finding.get('same_finding_id')
         if related and (related not in presented or related not in current):
-            raise ValueError('A repeated finding must name a finding presented to this reviewer')
-        issue = {name: value for name, value in finding.items() if name != 'same_finding_id'}
-        content_id = finding_id(issue)
-        exact = by_content.get(content_id, ())
-        key = related or (exact[0] if len(exact) == 1 else None)
+            invalid_report = ValueError('A repeated finding must name a finding presented to this reviewer')
+            continue
+        key = _presented_id(finding, by_content)
         if key is None:
+            content_id = finding_id(finding)
             key = content_id if part_id is None else hash_value({'part_id': part_id, 'finding_id': content_id})[:16]
-        if key in reported:
-            raise ValueError('Review reported the same finding more than once')
-        reported.add(key)
-        row = current.setdefault(key, {'id': key, 'part_id': part_id, 'opened_in': receipt_sha256})
-        if part_id is not None:
-            row['part_id'] = part_id
-        if row.get('status') != 'OPEN':
-            row['open_source_sha256'] = source_sha256
-        row.update(status='OPEN', finding=issue, last_reported_in=receipt_sha256)
+            if (key in current and content_id != finding_id(current[key]['finding'])
+                    and not owner_disposed(key)):
+                key = independent_claim(key, content_id, part_id)
+        claims = reported.setdefault(key, [])
+        claims.append(finding)
+        if len(claims) > 1:
+            invalid_report = ValueError('Review reported the same finding more than once')
 
     seen = set()
-    for resolution in payload.get('finding_followup', []):
+
+    def apply_followup(resolution):
         key, outcome = resolution['id'], resolution['outcome']
         prior = presented.get(key) or {}
         if key in seen or prior.get('status') != 'OPEN':
@@ -75,21 +210,109 @@ def reconcile_review(rows, payload, receipt_sha256, source_sha256, presented, so
         seen.add(key)
         row = current[key]
         if outcome in ('STILL_OPEN', 'UNVERIFIED'):
-            continue
+            return
         if key in reported:
             raise ValueError('A review cannot report and close the same finding')
-        if row['last_reported_in'] != prior['last_reported_in'] or row['status'] != 'OPEN':
-            continue  # A sibling re-reported or resolved it while these reviews were in flight.
+        if (row['last_reported_in'] != prior['last_reported_in'] or row['status'] != 'OPEN'
+                or row.get('last_objection_in') != prior.get('last_objection_in')):
+            return  # A sibling re-reported or resolved it while these reviews were in flight.
         removal = resolution['source'] == SOURCE_CHANGES and outcome == 'FIXED' and row['finding']['path'] in deleted
         if resolution['source'] not in source_paths and not removal:
             raise ValueError('Finding closure requires a source or check log from the current packet')
         text(resolution['evidence'], 'finding closure evidence', limit=4000)
         if outcome not in ('FIXED', 'DISPROVED'):
             raise ValueError('Invalid finding follow-up outcome')
-        if outcome == 'FIXED' and row.get('open_source_sha256') == source_sha256:
+        source = source_sha256 if tracked(key) else ordinary_source or source_sha256
+        if outcome == 'FIXED' and resolution['source'] == EVIDENCE_FILE:
+            if 'open_evidence_sha256' not in row:
+                raise ValueError('This finding was opened before the trace and ledger were tracked and its last review '
+                                 'is unavailable: it closes as FIXED only through changed source; otherwise the owner '
+                                 'decides')
+            # A finding raised without the records in view, or records unchanged since, is not fixed in them.
+            if row['open_evidence_sha256'] in (None, evidence_sha256):
+                raise ValueError('A finding fixed in the trace or ledger requires changed records or an explicit disproof')
+        elif outcome == 'FIXED' and (row.get('open_source_sha256') == source
+                                     or (key in shared and row.get('open_part_source_sha256') == source)
+                                     or (tracked(key)
+                                         and row.get('open_snapshot_sha256') in (None, snapshot_sha256))):
             raise ValueError('A fixed finding requires different source evidence or an explicit disproof')
         row.update(status='RESOLVED', resolution={**resolution, 'receipt_sha256': receipt_sha256,
-                                                   'source_sha256': source_sha256})
+                                                   'source_sha256': source})
+        if evidence_sha256 is not None and row.get('open_evidence_sha256') is not None:
+            row['resolution']['evidence_sha256'] = evidence_sha256
+
+    if not invalid_report:
+        try:
+            for resolution in followup:
+                apply_followup(resolution)
+        except ValueError as error:
+            current = copy.deepcopy(rows)
+            invalid_report = error
+
+    for key in disputed:
+        if key not in shared and not tracked(key):
+            continue
+        claims = reported.get(key, ())
+        revision = finding_id(claims[0]) if len(claims) == 1 else None
+        if revision is None or (revision != finding_id(rows[key]['finding'])
+                                and (invalid_report or revision == finding_id(presented[key]['finding']))):
+            retain_objection(key)
+
+    material = set()
+    retained = set()
+    for key, claims in reported.items():
+        prior = presented.get(key) or rows.get(key)
+        disposed = owner_disposed(key)
+        duplicate = len(claims) > 1 and key in rows
+        if (len(claims) == 1 and key in shared and key not in disputed
+                and presented.get(key, {}).get('status') == 'OPEN'
+                and finding_id(claims[0]) == finding_id(prior['finding']) != finding_id(rows[key]['finding'])):
+            current[key] = preserved_claim(key)
+        if duplicate and not disposed:
+            revision = finding_id(rows[key]['finding'])
+            repeated = {finding_id(claim) for claim in claims}
+            if key not in disputed and (key in shared or tracked(key)):
+                disputed.add(key)
+                if repeated == {revision} != {finding_id(prior['finding'])}:
+                    repeat_revision(key, copy.deepcopy(rows[key]))
+                else:
+                    retain_objection(key)
+            if revision in repeated and key in separated:
+                repeat_revision(separated[key], current[separated[key]])
+            if not tracked(key):
+                continue
+        unseen_report = (key in current and (tracked(key) or key in retained)
+                         and (current[key]['last_reported_in'] != presented.get(key, {}).get('last_reported_in')
+                              or rows.get(key, {}).get('last_objection_in') != presented.get(key, {}).get('last_objection_in')))
+        for item in claims:
+            content = finding_id(item)
+            if disposed and content == finding_id(prior['finding']):
+                if part_id is None:
+                    report(key, item)
+                    if invalid_report and objections is not None:
+                        objections[key] = copy.deepcopy(current[key])
+                continue
+            if duplicate and content in (finding_id(rows[key]['finding']), finding_id(current[key]['finding'])):
+                continue
+            if not disposed or item.get('same_finding_id'):
+                material.add(key)
+            target = key
+            conflicting = key in current and content != finding_id(current[key]['finding'])
+            if disposed or duplicate or (conflicting and (unseen_report or invalid_report)):
+                target = independent_claim(key, content, part_id)
+            if target not in retained:
+                report(target, item)
+                if target == key and key in disputed and len(claims) == 1 and (key in shared or tracked(key)):
+                    note_objection(current[target])
+                retained.add(target)
+                if disposed and duplicate and objections is not None:
+                    objections[target] = copy.deepcopy(current[target])
+    if (objections is not None and snapshot_sha256 is not None
+            and (not recombined or any(tracked(key) for key in material | disputed))):
+        for key in retained:
+            objections[key] = copy.deepcopy(current[key])
+    if invalid_report:
+        raise invalid_report
     return current
 
 
@@ -162,13 +385,17 @@ def _effective_row(row, dispositions):
     return row
 
 
-def _review_evidence(files, action_context):
+def _review_evidence(files, action_context, *, changes_only=False):
     from .evidence.check_inputs import captured_hashes
+    from .review.justification import EVIDENCE_FILE
 
     sources = {file['path']: file['sha256'] for file in files if not file['path'].startswith('_ase_')}
     paths = {*sources, *(file['path'] for file in files
-                         if file['path'].startswith(('_ase_diff/', '_ase_context/logs/', '_ase_check_inputs/')))}
+                         if file['path'].startswith(('_ase_diff/', '_ase_context/logs/', '_ase_check_inputs/'))
+                         or file['path'] == EVIDENCE_FILE)}
     manifest = next((decode_json(file['content']) for file in files if file['path'] == SOURCE_CHANGES), None)
+    if changes_only and manifest is not None:
+        sources = {}
     deleted = set()
     for change in (manifest or {}).get('changes', []):
         path, after = change['path'], change['after_sha256']
@@ -177,6 +404,26 @@ def _review_evidence(files, action_context):
             deleted.add(path)
     basis = hash_value({'files': sources, 'actions': action_context, 'check_inputs': captured_hashes(files)})
     return basis, paths, deleted
+
+
+def _review_snapshot(bindings):
+    return hash_value({'fingerprint': bindings['fingerprint'], 'actions': bindings.get('verification_context_sha256')})
+
+
+def _comparison_snapshot(bindings, split, rows):
+    if split or any(_split_history(row) for row in rows.values()):
+        return _review_snapshot(bindings)
+    return None
+
+
+def _evidence_hash(content):
+    return None if content is None else sha256(content.encode('utf-8'))
+
+
+def _change_evidence_sha256(files):
+    """The trace and ledger the review was given, or None when its packet carried none."""
+    from .review.justification import EVIDENCE_FILE
+    return _evidence_hash(next((file['content'] for file in files if file['path'] == EVIDENCE_FILE), None))
 
 
 def capture_in_use(store, task_id):
@@ -256,14 +503,18 @@ class Findings:
         return opened, disposed
 
     def for_review(self, task, stage_id, part_id=None):
-        from .evidence.representation import owners
+        from .evidence.representation import owners, parts
 
         stored = read_record(self.store.db, JOURNAL, self._key(task['task_id'], stage_id))['payload'] or {}
+        split_whole_task = stage_id is None and part_id is None and bool(parts(task['contract']))
+        if split_whole_task:
+            stored = self._evidence_baselines(task['task_id'], stored)
         dispositions = self.current(task['task_id'])
         selected = {}
         for key, row in stored.items():
             covering = owners(task['contract'], row['finding']['path'])
-            if part_id == (covering[0] if len(covering) == 1 else None):
+            with_records = isinstance(row.get('open_evidence_sha256'), str)
+            if part_id == (covering[0] if len(covering) == 1 else None) or (split_whole_task and with_records):
                 selected[key] = _effective_row(row, dispositions)
         closed = [key for key, row in selected.items() if row['status'] != 'OPEN']
         return {key: row for key, row in selected.items() if row['status'] == 'OPEN' or key in closed[-40:]}
@@ -283,13 +534,14 @@ class Findings:
                 # authentic independent proof, or be unavailable.
                 pass
 
-    def record_review(self, task, stage_id, part_id, receipt, *, presented=None, expected_request=None, check_current=None):
+    def record_review(self, task, stage_id, part_id, receipt, *, presented=None, expected_request=None,
+                      check_current=None, sibling_evidence_sha256=None):
         """Accept only a sealed independent review in the selected task and stage boundary."""
         if receipt.get('status') != 'COMPLETE' or receipt.get('evidence_kind') != 'independent_cli':
             return
-        from .runner import _read, verify_receipt
+        from .runner import verify_receipt
         from .evidence.compact import expand_packet
-        from .evidence.representation import part_hash, parts
+        from .evidence.representation import owners, part_hash, parts
         from .native_paths import logical_path
 
         task_id = task['task_id']
@@ -309,10 +561,7 @@ class Findings:
         part = next((part for part in parts(task['contract']) if part['id'] == part_id), None)
         if receipt['bindings'].get('review_part_sha256') != (part_hash(part) if part else None):
             raise ValueError('Review journal receipt belongs to another review part')
-        raw = _read(receipt['artifacts']['request']['path'], 8388608)
-        if sha256(raw) != receipt['request_sha256']:
-            raise ValueError('Review journal request changed after verification')
-        request = decode_json(raw)
+        request = _journal_request(receipt)
         if logical_path(request['project']['root']).resolve() != logical_path(self.store.repo).resolve():
             raise ValueError('Review journal request belongs to another project root')
         if expected_request:
@@ -328,7 +577,6 @@ class Findings:
         if not payload['findings'] and not payload.get('finding_followup'):
             return
         files = expand_packet(request['source_packet'])['files']
-        review_basis, paths, deleted = _review_evidence(files, receipt['bindings'].get('verification_context_sha256'))
         key = self._key(task_id, stage_id)
         receipt_hash = hash_value(receipt)
         with transaction(self.store.db) as db:
@@ -337,15 +585,83 @@ class Findings:
             if check_current is not None and not check_current():
                 raise ValueError('Review source, approval or executed checks changed while the review was in flight')
             old = read_record(db, JOURNAL, key)
-            updated = reconcile_review(old['payload'] or {}, payload, receipt_hash, review_basis,
-                                       presented or {}, paths, part_id, deleted=deleted)
+            split = stage_id is None and bool(parts(task['contract']))
+            stored = old['payload'] or {}
+            snapshot = _comparison_snapshot(receipt['bindings'], split, stored) if stage_id is None else None
+            actions = receipt['bindings'].get('verification_context_sha256')
+            review_basis, paths, deleted = _review_evidence(files, actions, changes_only=snapshot is not None)
+            ordinary = _review_evidence(files, actions)[0] if not split and snapshot is not None else None
+            rows = self._evidence_baselines(task_id, stored, include_snapshot=split) if stage_id is None else stored
+            shared = set()
+            if split:
+                covered = {item for history in (rows, presented or {}) for item, row in history.items()
+                           if row.get('open_shared') or len(owners(task['contract'], row['finding']['path'])) == 1}
+                covered.update(issue.get('same_finding_id') for issue in payload['findings']
+                               if issue['severity'] in MATERIAL and len(owners(task['contract'], issue['path'])) == 1)
+                shared = {item for item in covered if isinstance(rows.get(item, {}).get('open_evidence_sha256'), str)}
+            dispositions = self.current(task_id) if rows.keys() - (presented or {}).keys() else {}
+            objections = {}
+            projection = {}
+            try:
+                updated = reconcile_review(rows, payload, receipt_hash, review_basis, presented or {}, paths, part_id,
+                                           deleted=deleted, evidence_sha256=_change_evidence_sha256(files), shared=shared,
+                                           objections=objections, dispositions=dispositions,
+                                           snapshot_sha256=snapshot, recombined=not split, ordinary_source=ordinary)
+            except ValueError as error:
+                if not objections:
+                    raise
+                from .core import redact
+                updated = {**rows, **objections}
+                projection['withheld'] = redact(str(error))[:1000]
+            for item in objections.keys() & shared:
+                if (part_id is not None and sibling_evidence_sha256 is not None
+                        and (presented or {}).get(item, {}).get('status') == 'OPEN'):
+                    updated[item]['open_evidence_sha256'] = sibling_evidence_sha256
+                if updated[item].get('open_evidence_sha256') is not None:
+                    updated[item]['open_shared'] = True
             write_record(db, JOURNAL, key, updated, expected_revision=old['revision'])
             append_event(db, event, 'review_findings', task_id, {'stage_id': stage_id, 'part_id': part_id,
-                         'receipt_sha256': receipt_hash, 'artifact_root': str(root)})
+                         'receipt_sha256': receipt_hash, 'artifact_root': str(root), **projection})
 
     @staticmethod
     def _event_key(task_id, receipt):
         return 'review-findings:' + task_id + ':' + receipt['execution_id']
+
+    def _evidence_baselines(self, task_id, rows, *, include_snapshot=False):
+        """Open rows recorded before the trace and ledger were tracked take them from the review that last reported
+        the finding; a row whose review is unavailable keeps no baseline."""
+        from .evidence.compact import expand_packet
+        from .review.justification import reviewed_evidence
+        from .runner import _read, verify_receipt
+        rows = copy.deepcopy(rows)
+        for row in rows.values():
+            need_snapshot = (include_snapshot or _split_history(row)) and not row.get('open_snapshot_sha256')
+            if row.get('status') != 'OPEN' or (not need_snapshot and 'open_evidence_sha256' in row):
+                continue
+            if need_snapshot:
+                row['open_snapshot_sha256'] = None
+            found = self.store.db.execute(
+                "SELECT payload FROM runtime_events WHERE task_id=? AND kind='review_findings' "
+                "AND json_extract(payload,'$.receipt_sha256')=?", (task_id, row['last_reported_in'])).fetchone()
+            event = decode_json(found[0]) if found else {}
+            if not event.get('artifact_root'):
+                continue
+            try:
+                receipt = decode_json(_read(Path(event['artifact_root']) / 'receipt.json', 8388608))
+                if hash_value(receipt) != event['receipt_sha256']:
+                    continue
+                verify_receipt(receipt, require_current_policy=False)
+                if need_snapshot:
+                    files = expand_packet(_journal_request(receipt)['source_packet'])['files']
+                    if any(file['path'] == SOURCE_CHANGES for file in files):
+                        actions = receipt['bindings'].get('verification_context_sha256')
+                        row['open_source_sha256'] = _review_evidence(files, actions, changes_only=True)[0]
+                        row['open_snapshot_sha256'] = _review_snapshot(receipt['bindings'])
+            except (ValueError, OSError, KeyError, TypeError):
+                continue  # Only a verified review whose packet had no records gives a None baseline.
+            if 'open_evidence_sha256' not in row:
+                row['open_evidence_sha256'] = _evidence_hash(reviewed_evidence(receipt))
+        return rows
 
     def withhold(self, task_id, stage_id, part_id, receipt, reason):
         """Keep a captured result visible without allowing it to seed the journal on the next pass."""
@@ -364,32 +680,52 @@ class Findings:
             if saved.get('receipt_sha256') == hash_value(receipt):
                 return saved.get('withheld')
 
+    def _disposition_rows(self, task_id, key):
+        opened = [row for row in self.journal(task_id) if row['status'] == 'OPEN']
+        matches = [row for row in opened if key == row['id'] or key == finding_id(row['finding'])]
+        identities = {finding_id(row['finding']) for row in matches if row['part_id'] is None}
+        if len(identities) > 1:
+            raise ValueError('Finding ID is ambiguous across stages; use the current finding content ID')
+        if matches and not identities:
+            raise ValueError('Split review findings require an independent correction or disproof')
+        return [row for row in opened if row['part_id'] is None and finding_id(row['finding']) in identities]
+
     def _disposition_target(self, task_id, key):
-        matches = [row for row in self.journal(task_id) if row['status'] == 'OPEN'
-                   and (key == row['id'] or key == finding_id(row['finding']))]
-        eligible = [row for row in matches if row['part_id'] is None]
+        eligible = self._disposition_rows(task_id, key)
         if eligible:
-            findings = {finding_id(row['finding']) for row in eligible}
-            if len(findings) != 1:
-                raise ValueError('Finding ID is ambiguous across stages; use the current finding content ID')
-            from .runner import _read
+            content = finding_id(eligible[0]['finding'])
+            from .runner import _read, verify_receipt
+            reports = {row['last_reported_in'] for row in eligible}
+            objections = {}
+            for row in eligible:
+                if row.get('last_objection_in'):
+                    objections.setdefault(row['last_objection_in'], set()).add(row['id'])
+                for digest in row.get('objection_receipts', {}).values():
+                    objections.setdefault(digest, set()).add(row['id'])
+            required = reports | objections.keys()
             events = self.store.db.execute(
                 "SELECT payload FROM runtime_events WHERE task_id=? AND kind='review_findings' "
-                "AND json_extract(payload,'$.receipt_sha256') IN (" + ','.join('?' for _ in eligible) + ")",
-                (task_id, *(row['last_reported_in'] for row in eligible)))
-            receipts = []
+                "AND json_extract(payload,'$.receipt_sha256') IN (" + ','.join('?' for _ in required) + ")",
+                (task_id, *required))
+            receipts = {}
             for (raw,) in events:
                 event = decode_json(raw)
                 receipt = decode_json(_read(Path(event['artifact_root']) / 'receipt.json', 8388608))
-                if hash_value(receipt) != event['receipt_sha256'] or not any(
-                        finding_id(finding) in findings for finding in self._review(task_id, receipt)):
+                digest = event['receipt_sha256']
+                if hash_value(receipt) != digest:
                     raise ValueError('Journal finding no longer matches its sealed review')
-                receipts.append(receipt)
-            if not receipts:
+                payload = verify_receipt(receipt, require_current_policy=False)['result']['payload']
+                if digest in reports and not any(finding_id(finding) == content for finding in payload['findings']):
+                    raise ValueError('Journal finding no longer matches its sealed review')
+                disputed = {item['id'] for item in payload.get('finding_followup', []) if item['outcome'] == 'STILL_OPEN'}
+                if objections.get(digest, set()) - disputed:
+                    disputed.update(_duplicate_objections(receipt, payload))
+                if not objections.get(digest, set()) <= disputed:
+                    raise ValueError('Journal objection no longer matches its sealed review')
+                receipts[digest] = receipt
+            if receipts.keys() != required:
                 raise ValueError('Journal finding has no authenticated last review')
-            return eligible[0]['finding'], max(receipts, key=lambda row: row.get('ended_at_utc') or ''), eligible
-        if matches:
-            raise ValueError('Split review findings require an independent correction or disproof')
+            return eligible[0]['finding'], max(receipts.values(), key=lambda row: row.get('ended_at_utc') or ''), eligible
         receipt = self._receipt(task_id)
         finding = next((row for row in self._review(task_id, receipt) if finding_id(row) == key), None)
         if finding is None:
@@ -432,9 +768,8 @@ class Findings:
                  'owner_quote': _excerpt(owner_quote) if owner_quote and captured is None else None,
                  'evidence': evidence, 'contract_hash': contract_hash, 'recorded': now()}
         with transaction(self.store.db) as db:
-            latest = self.journal(task_id) if journal_rows else []
             if (tasks.snapshot(task_id)['contract_hash'] != contract_hash
-                    or (journal_rows and any(row not in latest for row in journal_rows))
+                    or self._disposition_rows(task_id, key) != journal_rows
                     or (not journal_rows and self._receipt(task_id) != receipt)):
                 raise ValueError('Finding or contract changed before recording the owner decision')
             old = read_record(db, KIND, task_id)

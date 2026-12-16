@@ -1,4 +1,4 @@
-"""DeepSeek chat-completions backend for packet-only independent roles.
+"""DeepSeek chat-completions backend for packet-only sessions of every role.
 
 There is no DeepSeek agent CLI here: the pinned executable is a Python interpreter running the
 isolated worker beside this file, which makes one API call and prints one result line. The
@@ -12,14 +12,12 @@ import sys
 from urllib.parse import urlsplit
 
 from . import invocation, probe_cli
-from .deepseek_worker import DEFAULT_BASE_URL, LOOPBACK_HOSTS
+from .deepseek_worker import DEFAULT_BASE_URL, KEY_VARIABLE, LOOPBACK_HOSTS, is_allowed_base_url
 from ..protocol import decode_json, normalized, packet_prompt
 
 WORKER = Path(__file__).with_name('deepseek_worker.py')
 # Listed by the provider's /models endpoint and answered a live packet on 2026-11-28.
 DEFAULT_MODEL = 'deepseek-flash'
-# DeepSeek holds no tools here, so it may only judge a packet; implementation stays with a host CLI.
-ROLES = frozenset({'ac', 'review'})
 
 
 def worker_args():
@@ -39,31 +37,38 @@ def _interpreter():
     return sys.executable
 
 
-def _allowed_base_url(base_url, config):
-    """The key goes to the provider's own host, a loopback test server, or a host the owner opted into."""
-    return (base_url.rstrip('/') == DEFAULT_BASE_URL or urlsplit(base_url).hostname in LOOPBACK_HOSTS
-            or config.get('allow_custom_base_url') is True)
-
-
 class DeepSeekAdapter:
     name = 'deepseek'
+    key_variable = KEY_VARIABLE
+    default_model = DEFAULT_MODEL
+    default_base_url = DEFAULT_BASE_URL
+
+    def is_base_url_allowed(self, base_url, config):
+        """The key goes to the provider's own host, a loopback test server, or a host the owner opted into."""
+        return is_allowed_base_url(base_url) and (base_url.rstrip('/') == DEFAULT_BASE_URL
+            or urlsplit(base_url).hostname in LOOPBACK_HOSTS or config.get('allow_custom_base_url') is True)
 
     def probe(self, config, *, deadline=None, cancel_requested=None):
-        caps = probe_cli(self.name, config, ['--model', '--schema-file', '--base-url'],
+        caps = probe_cli(self.name, config, ['--model', '--schema-file', '--base-url', '--key-variable', '--max-tokens'],
                          deadline=deadline, cancel_requested=cancel_requested)
         from ..child_environment import backend_key_present
         # Presence only: the value is never read here, logged or stored.
         has_key = backend_key_present(self.name)
-        base_url = config.get('base_url') or DEFAULT_BASE_URL
+        base_url = config.get('base_url') or self.default_base_url
+        model = config.get('model') or self.default_model
+        max_tokens = config.get('max_output_tokens')
         # The receipt records the interpreter and its hash; the script it runs is recorded here.
-        caps.update(model=config.get('model') or DEFAULT_MODEL, base_url=base_url,
+        caps.update(model=model, base_url=base_url, max_output_tokens=max_tokens,
                     auth_availability='key-present' if has_key else 'key-missing', key_delivery=False,
                     permission_policy='packet-only; the model has no tools', **_worker_identity(caps['argv_prefix']))
         if not caps['available']:
             return caps
         interpreter = (caps['executable'] is not None and Path(caps['executable']).resolve() == Path(_interpreter()).resolve()
                        or config.get('allow_custom_interpreter') is True)
-        blocker = ('BASE_URL_NOT_ALLOWED' if not _allowed_base_url(base_url, config)
+        blocker = ('BASE_URL_MISSING' if not base_url
+                   else 'MODEL_MISSING' if not model
+                   else 'MAX_OUTPUT_TOKENS_INVALID' if max_tokens is not None and (type(max_tokens) is not int or max_tokens <= 0)
+                   else 'BASE_URL_NOT_ALLOWED' if not self.is_base_url_allowed(base_url, config)
                    else None if caps['protocol_only']
                    else 'WORKER_NOT_PINNED' if caps['worker'] != str(WORKER) or not interpreter
                    else 'API_KEY_MISSING' if not has_key else None)
@@ -74,11 +79,12 @@ class DeepSeekAdapter:
         return caps
 
     def build_invocation(self, request, capabilities):
-        if request.get('role') not in ROLES:
-            raise ValueError('DEEPSEEK_ROLE_UNSUPPORTED: only the packet-only ac and review roles run on deepseek')
-        call = invocation(capabilities, ['--model', capabilities.get('model') or DEFAULT_MODEL,
+        max_tokens = capabilities.get('max_output_tokens')
+        call = invocation(capabilities, ['--model', capabilities.get('model') or self.default_model,
                                          '--schema-file', capabilities['artifact_paths']['schema'],
-                                         '--base-url', capabilities.get('base_url') or DEFAULT_BASE_URL])
+                                         '--base-url', capabilities.get('base_url') or self.default_base_url,
+                                         '--key-variable', self.key_variable,
+                                         *(['--max-tokens', str(max_tokens)] if max_tokens else [])])
         call['stdin'] = packet_prompt(request)
         call['permission_description']['policy'] = 'packet-only; the model has no tools'
         return call

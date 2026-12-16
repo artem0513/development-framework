@@ -789,8 +789,10 @@ def justification_gate(store, contract, task_id, current, baseline, source):
     for purpose, item in keys.items():
         receipt = read_record(store.db, 'verification_justification', item)['payload']
         label = sessions.TITLES[purpose]
+        # These sessions never see the ledger that would settle their open questions: report them, do not block.
         session_blocked, session_rejected = review_session_verdict(store, contract, current, receipt, label,
-                                                                   executions, seen, {})
+                                                                   executions, seen, {},
+                                                                   unverified_notes=report['unverified'])
         blocked += session_blocked
         rejected += session_rejected
         if session_blocked or session_rejected:

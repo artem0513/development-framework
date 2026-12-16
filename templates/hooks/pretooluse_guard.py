@@ -1,4 +1,4 @@
-"""Claude Code PreToolUse guard for Bash: a local accident barrier, not a security boundary.
+"""PreToolUse guard for shell commands (Claude Code `Bash`, Copilot `bash`/`powershell`): a local accident barrier, not a security boundary.
 
 Denies pushes to the default branch, force pushes, --no-verify, `gh pr merge` and disabling
 branch protection. With --ci-base REF it also runs `ase ci-check` before `git push` and
@@ -14,6 +14,10 @@ import subprocess
 import sys
 
 PROTECTED_BRANCHES = {'main', 'master'}
+POWERSHELL_EXECUTABLES = {'pwsh', 'powershell'}
+POWERSHELL_ESCAPE = '`'
+COPILOT_POWERSHELL_TOOL = 'powershell'
+COPILOT_SHELL_TOOLS = {'bash', COPILOT_POWERSHELL_TOOL}
 
 
 def _emit(decision):
@@ -27,21 +31,33 @@ def _emit(decision):
     return 0
 
 
-def _split(command):
+def _emit_copilot(decision):
+    kind, message = decision
+    if kind == 'deny':
+        print(json.dumps({'permissionDecision': 'deny', 'permissionDecisionReason': message}))
+    else:
+        print(json.dumps({'type': 'progress', 'message': message}))
+    return 0
+
+
+def _split(command, powershell=False):
     """Split on && || ; | newline and at $( or ` outside single quotes and escapes, as the shell would.
 
     Quoted text such as a PR body mentioning `git push --force` stays inside its word; a real
-    command substitution inside double quotes still starts a command.
+    command substitution inside double quotes still starts a command. PowerShell escapes with a
+    backtick, so there a backtick never substitutes and a backslash is plain text.
     """
+    escape = POWERSHELL_ESCAPE if powershell else '\\'
     parts, current, quote, i = [], [], None, 0
     while i < len(command):
         ch = command[i]
         if quote == "'":
             current.append(ch)
             quote = None if ch == "'" else quote
-        elif ch == '\\':
-            current.append(command[i:i + 2])
-            i += 1
+        elif ch == escape:
+            width = 3 if powershell and command.startswith('\r\n', i + 1) else 2
+            current.append(command[i:i + width])
+            i += width - 1
         elif ch in '"\'' and quote is None:
             quote = ch
             current.append(ch)
@@ -63,15 +79,19 @@ def _split(command):
     return parts
 
 
-def _segments(command):
+def _segments(command, powershell=False):
     """Shell-like segments so `cd x && git push` and `$(git push ...)` are still seen."""
-    for part in _split(command):
+    for part in _split(command, powershell):
+        lexer = shlex.shlex(part, posix=True)
+        lexer.whitespace_split, lexer.commenters = True, ''
+        if powershell:
+            lexer.escape = POWERSHELL_ESCAPE
         try:
-            words = shlex.split(part, posix=True)
+            words = list(lexer)
         except ValueError:
             words = part.split()
         # Words may keep quote or subshell residue from the fallback split; strip it.
-        words = [w.lstrip('$').strip('()"\'`') for w in words]
+        words = [w.lstrip('$').strip('()"\'`' + ('\r\n\t ' if powershell else '')) for w in words]
         words = [w for w in words if w]
         if words:
             yield words
@@ -90,13 +110,16 @@ def _git_words(words):
     return ['git', *words[i:]]
 
 
-def check(command, cwd, ci_base=None, framework=None, depth=0):
+def check(command, cwd, ci_base=None, framework=None, depth=0, powershell=False):
     """Return ('deny'|'warn', message) or None."""
-    for words in _segments(command):
+    for words in _segments(command, powershell):
         while words and re.fullmatch(r'\w+=.*', words[0]):
             words = words[1:]
-        if len(words) >= 3 and words[0] in {'bash', 'sh', 'zsh', 'pwsh', 'powershell'} and words[1] in {'-c', '-lc', '-Command'} and depth < 3:
-            nested = check(' '.join(words[2:]), cwd, ci_base, framework, depth + 1)
+        if len(words) >= 3 and words[0] in {'bash', 'sh', 'zsh', *POWERSHELL_EXECUTABLES} and words[1] in {'-c', '-lc', '-Command'} and depth < 3:
+            nested_command = ' '.join(words[2:])
+            nested = check(nested_command, cwd, ci_base, framework, depth + 1, powershell and words[0] in POWERSHELL_EXECUTABLES)
+            if not nested and not powershell and words[0] in POWERSHELL_EXECUTABLES:
+                nested = check(nested_command, cwd, None, framework, depth + 1, True)
             if nested:
                 return nested
             continue
@@ -164,15 +187,29 @@ def main(argv=None):
     parser.add_argument('--framework', help='Path to the DevelopmentFramework checkout providing `ase`')
     args = parser.parse_args(argv)
     try:
-        # Claude Code sends UTF-8; the Windows console code page must not decode it.
+        # Claude Code and Copilot send UTF-8; the Windows console code page must not decode it.
         event = json.loads(sys.stdin.buffer.read().decode('utf-8-sig'))
     except (ValueError, AttributeError):
         return 0
-    if not isinstance(event, dict) or event.get('tool_name') != 'Bash':
+    if not isinstance(event, dict):
         return 0
-    command = (event.get('tool_input') or {}).get('command') or ''
-    decision = check(command, event.get('cwd') or '.', args.ci_base, args.framework)
-    return _emit(decision) if decision else 0
+    if 'toolName' in event:
+        if event.get('toolName') not in COPILOT_SHELL_TOOLS:
+            return 0
+        arguments, emit = event.get('toolArgs'), _emit_copilot
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except ValueError:
+                arguments = {}
+    elif event.get('tool_name') == 'Bash':
+        arguments, emit = event.get('tool_input'), _emit
+    else:
+        return 0
+    command = (arguments if isinstance(arguments, dict) else {}).get('command') or ''
+    decision = check(command, event.get('cwd') or '.', args.ci_base, args.framework,
+                     powershell=event.get('toolName') == COPILOT_POWERSHELL_TOOL)
+    return emit(decision) if decision else 0
 
 
 if __name__ == '__main__':

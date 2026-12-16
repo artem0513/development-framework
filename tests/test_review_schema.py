@@ -79,5 +79,28 @@ class ReviewGateTests(unittest.TestCase):
         self.assertEqual(self.gate({'findings': [], 'summary': 'reviewed'})['status'], 'APPROVED')
 
 
+class SessionNotesTests(unittest.TestCase):
+    def test_a_session_can_report_its_unverified_material_instead_of_blocking(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from ase.evidence.representation import review_session_verdict
+        with tempfile.TemporaryDirectory() as temporary:
+            store = SimpleNamespace(root=Path(temporary))
+            receipt = {'role': 'review', 'artifact_root': str(Path(temporary) / 'sessions' / 'one'), 'bindings': {}}
+            note = 'Ticket-author view: could not verify material change: callers outside the repository'
+            verified = {'evidence_kind': 'independent_cli', 'request_identity': {}, 'result': {'session_id': 's', 'payload': v2(
+                unverified_material=['callers outside the repository'])}}
+            with patch('ase.runner.verify_receipt', return_value=verified):
+                blocking = review_session_verdict(store, {}, {}, {**receipt, 'execution_id': 'a'}, 'Ticket-author view',
+                                                  set(), set(), {})
+                notes = []
+                reported = review_session_verdict(store, {}, {}, {**receipt, 'execution_id': 'b'}, 'Ticket-author view',
+                                                  set(), set(), {}, unverified_notes=notes)
+        self.assertEqual(blocking, ([note], []))
+        self.assertEqual(reported, ([], []))
+        self.assertEqual(notes, [note])
+
+
 if __name__ == '__main__':
     unittest.main()

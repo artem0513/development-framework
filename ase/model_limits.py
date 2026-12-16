@@ -87,13 +87,14 @@ def backend_budget(contract, db, backend):
 
 
 def packet_budget(contract, db, role=None):
-    """Bound for the packet of one role's request, sized for that role's backend.
+    """Bound for the packet of one role's request, sized for that role's backends.
 
-    Without a role the packet may go to both independent roles, so it must fit the smaller backend.
+    The request may go to any backend of the role's chain, and without a role to both independent roles,
+    so it must fit the smallest of those backends.
     """
-    from .tasks import backend_for
+    from .tasks import list_role_backends
     roles = (role,) if role is not None else ROLES
-    return min(backend_budget(contract, db, backend) for backend in {backend_for(contract, name) for name in roles})
+    return min(backend_budget(contract, db, backend) for name in roles for backend in list_role_backends(contract, name))
 
 
 def runner_limits(contract, db, backend):

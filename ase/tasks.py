@@ -4,6 +4,7 @@ import json
 import uuid
 
 from .state import append_event, encode, hash_value, identifier, read_record, text, transaction, write_record
+from .adapters import API_BACKENDS
 from .store import now
 from .profiles import stage_profile, validate_access, validate_evidence_spec, validate_mixed_mapping, stage_evidence_specs, has_software, validate_scope_effects
 from .projects import _safe_state
@@ -298,15 +299,27 @@ def status_next_action(task, discovery_present, store=None):
     return _post_run_next_action(store, task)
 
 
-# Host CLIs run every role; deepseek is an API backend for the independent packet-only roles only.
+# Host CLIs run every role; API backends (deepseek, openai-compatible) run packet-only sessions through the bundled worker.
 BACKENDS = {"codex", "claude", "copilot"}
-VERIFIER_BACKENDS = BACKENDS | {"deepseek"}
+VERIFIER_BACKENDS = BACKENDS | API_BACKENDS
 VERIFIER_ROLES = {"ac", "review"}
 
 
-def backend_for(contract, role=None):
+def list_role_backends(contract, role=None):
     policy = contract["execution_policy"]
-    return policy.get("role_backends", {}).get(role, policy["backend"])
+    choice = policy.get("role_backends", {}).get(role, policy["backend"])
+    return [choice] if isinstance(choice, str) else list(choice)
+
+
+def backend_for(contract, role=None):
+    return list_role_backends(contract, role)[0]
+
+
+def _is_verifier_choice(value):
+    if isinstance(value, str):
+        return value in VERIFIER_BACKENDS
+    return (isinstance(value, list) and bool(value) and all(isinstance(name, str) and name in VERIFIER_BACKENDS for name in value)
+            and len(set(value)) == len(value))
 
 
 DEFAULT_POLICY = {"recovery_mode": "progress", "stagnation_limit": 3,
@@ -496,10 +509,11 @@ def validate_contract_v2(value):
     if not isinstance(supplied, dict) or set(supplied) - set(DEFAULT_POLICY) - {"role_backends"}:
         raise ValueError("Unknown execution_policy field")
     role_backends = supplied.get("role_backends", {})
-    # Optional: run the independent sessions on another provider than implementation.
+    # Optional: run the independent sessions on another provider than implementation, or on the first available of several.
     if (not isinstance(role_backends, dict) or set(role_backends) - VERIFIER_ROLES
-            or not all(value in VERIFIER_BACKENDS for value in role_backends.values())):
-        raise ValueError("role_backends maps ac/review to codex, claude, copilot or deepseek")
+            or not all(_is_verifier_choice(value) for value in role_backends.values())):
+        raise ValueError("role_backends maps ac/review to codex, claude, copilot, deepseek or openai-compatible, "
+                         "or to a list of them in order of preference without repeats")
     policy.update(supplied)
     if "recovery_mode" not in supplied and any(supplied.get(key) is not None
             for key in ("max_stage_cycles", "max_task_cycles", "max_diagnostic_passes")):
@@ -518,8 +532,16 @@ def validate_contract_v2(value):
     budget = policy["active_time_budget_seconds"]
     if budget is not None and (type(budget) is not int or budget <= 0):
         raise ValueError("Invalid active time budget")
-    if policy["backend"] not in BACKENDS:
+    if policy["backend"] not in BACKENDS | API_BACKENDS:
         raise ValueError("Unknown backend")
+    if policy["backend"] in API_BACKENDS and any(not set(list_role_backends({"execution_policy": policy}, role)) <= BACKENDS
+                                                 for role in VERIFIER_ROLES):
+        raise ValueError("An API implementation backend needs role_backends for ac and review on codex, claude or copilot only")
+    if policy["backend"] in API_BACKENDS and c.get("lane") == "quick":
+        raise ValueError("The quick lane has no test adequacy session; an API implementation backend needs the full path")
+    if policy["backend"] in API_BACKENDS and has_software(c) and (c.get("test_adequacy") or {}).get("required") is not True:
+        raise ValueError('An API implementation backend needs required test adequacy for software work: '
+                         '"test_adequacy": {"version": 1, "required": true}')
     c["execution_policy"] = policy
     c.setdefault("reporting", {"timezone": "local"})
     text(encode(c), "contract", limit=200000)

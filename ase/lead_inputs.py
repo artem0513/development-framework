@@ -13,7 +13,7 @@ import stat
 from .native_paths import logical_path, state_io
 from .protocol import canonical, decode_json, sha256
 from .runner import verify_receipt
-from .source_coverage import source_bytes
+from .source_coverage import REPOSITORY_FILE_LIMIT, source_bytes
 from .state import hash_value, identifier, read_record, text
 
 MAX_SOURCE = 512000
@@ -43,7 +43,11 @@ def restore_line_delta(value, base, expected_sha256):
     content = base['content'].replace('\r\n', '\n') if normalized else base['content']
     lines = content.splitlines(keepends=True)
     edits = value['edits']
-    if len(lines) > MAX_DELTA_LINES or not isinstance(edits, list) or not (0 if normalized else 1) <= len(edits) <= MAX_REFS:
+    if len(lines) > MAX_DELTA_LINES:
+        raise ValueError(f'Historical delta exceeds bounded line edits ({len(lines)} lines, maximum {MAX_DELTA_LINES})')
+    if isinstance(edits, list) and len(edits) > MAX_REFS:
+        raise ValueError(f'Historical delta exceeds bounded line edits ({len(edits)} edits, maximum {MAX_REFS})')
+    if not isinstance(edits, list) or (not normalized and not edits):
         raise ValueError('Historical delta exceeds bounded line edits')
     pieces, cursor = [], 0
     for edit in edits:
@@ -99,7 +103,7 @@ def _digest(value):
 
 def _body(raw):
     if len(raw) > MAX_SOURCE:
-        raise ValueError('Historical input exceeds per-source bound')
+        raise ValueError(f'Historical input exceeds per-source bound ({len(raw)} bytes, maximum {MAX_SOURCE} bytes)')
     content = raw.decode('utf-8', errors='strict')
     # text rejects empty strings, which are legitimate whole input bodies.
     # Prefixing keeps its credential/NUL guard without changing archived bytes.
@@ -136,16 +140,24 @@ def _body(raw):
     return content
 
 
+def _check_total(bodies):
+    size = sum({sha256(raw): len(raw) for raw in bodies}.values())
+    if size > MAX_TOTAL:
+        raise ValueError(f'Historical input set exceeds total bound ({size} bytes, maximum {MAX_TOTAL} bytes)')
+
+
 def _read(path, limit):
     physical = state_io(path)
     flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0)
     with os.fdopen(os.open(physical, flags), 'rb') as stream:
         info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError('Unsafe or oversized historical input artifact')
+        if info.st_size > limit:
+            raise ValueError(f'Historical input artifact exceeds bound ({info.st_size} bytes, maximum {limit} bytes)')
         raw = stream.read(limit + 1)
     if len(raw) > limit:
-        raise ValueError('Historical input artifact exceeds bound')
+        raise ValueError(f'Historical input artifact exceeds bound ({len(raw)} bytes, maximum {limit} bytes)')
     return raw
 
 
@@ -154,7 +166,7 @@ def _seal(path, raw, limit):
     path = logical_path(path)
     physical = state_io(path)
     if len(raw) > limit:
-        raise ValueError('Historical input artifact exceeds bound')
+        raise ValueError(f'Historical input artifact exceeds bound ({len(raw)} bytes, maximum {limit} bytes)')
     if physical.exists():
         if _read(path, limit) != raw:
             raise ValueError('Conflicting immutable historical input artifact')
@@ -221,8 +233,10 @@ class LeadInputs:
                 or checks.get('plan_hash') != base['plan_hash']):
             raise ValueError('Historical check receipt bindings differ from prepared base')
         rows = checks.get('results', [])
-        if not isinstance(rows, list) or len(rows) > MAX_REFS:
+        if not isinstance(rows, list):
             raise ValueError('Historical check receipts exceed bound')
+        if len(rows) > MAX_REFS:
+            raise ValueError(f'Historical check receipts exceed bound ({len(rows)} checks, maximum {MAX_REFS})')
         by_id = {row['id']: row for row in rows}
         if len(by_id) != len(rows) or not set(base['check_ids']).issubset(by_id):
             raise ValueError('Missing or duplicate prepared historical checks')
@@ -237,22 +251,89 @@ class LeadInputs:
                 _digest(row.get('log_sha256'))
         return by_id
 
-    def basis(self, task_id, attempt_id, base):
-        directory = self._directory(task_id, attempt_id)
-        identity = self._identity(task_id, attempt_id, base)
+    @staticmethod
+    def _inventory(base):
         hashes = base.get('source_hashes')
-        if not isinstance(hashes, dict) or len(hashes) > MAX_REFS:
-            raise ValueError('Prepared source hashes are missing or unbounded')
+        if not isinstance(hashes, dict):
+            raise ValueError('Prepared source hashes are missing')
+        if len(hashes) > REPOSITORY_FILE_LIMIT:
+            raise ValueError(f'Prepared source inventory has {len(hashes)} files, maximum {REPOSITORY_FILE_LIMIT}')
+        paths = base.get('source_paths')
+        if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+            raise ValueError('Invalid prepared source paths')
+        allowed = set(paths)
         for path, digest in hashes.items():
-            if not isinstance(path, str) or path not in base['source_paths']:
+            if not isinstance(path, str) or path not in allowed:
                 raise ValueError('Prepared source hash has an unknown source')
             _digest(digest.removesuffix(':x') if isinstance(digest, str) else digest)
+        if allowed != hashes.keys() | set(base['check_sources'].values()):
+            raise ValueError('Incomplete prepared source inventory')
+        return hashes
+
+    def basis(self, task_id, attempt_id, base):
+        _, raw, _ = self.prepare_basis(task_id, attempt_id, base)
+        return self.seal_basis(task_id, attempt_id, raw)
+
+    def prepare_basis(self, task_id, attempt_id, base):
+        path = self._directory(task_id, attempt_id) / 'basis.json'
+        identity = self._identity(task_id, attempt_id, base)
+        hashes = self._inventory(base)
         checks = read_record(self.store.db, 'checks', task_id)['payload']
-        self._checks(base, checks)
-        value = {'version': 1, **identity, 'source_hashes': copy.deepcopy(hashes),
-                 'checks': copy.deepcopy(checks)}
-        reference = _seal(directory / 'basis.json', canonical(value), MAX_MANIFEST)
+        by_id = self._checks(base, checks)
+        raw = canonical({'version': 1, **identity, 'source_hashes': hashes, 'checks': checks})
+        return path, raw, self._usable_checks(task_id, base, by_id)
+
+    def seal_basis(self, task_id, attempt_id, raw):
+        reference = _seal(self._directory(task_id, attempt_id) / 'basis.json', raw, MAX_MANIFEST)
         return {key: reference[key] for key in ('path', 'sha256')}
+
+    def _source(self, hashes, source):
+        expected = hashes.get(source)
+        if expected is None:
+            raise ValueError('Historical source lacks a prepared raw hash')
+        raw = source_bytes(self.store.repo, source)
+        if sha256(raw) != expected.removesuffix(':x'):
+            raise ValueError('Historical source changed after preparation')
+        return raw
+
+    def shortest_source(self, base, below):
+        from .lead_review import _template_placeholder
+        sizes = [(len(canonical(path)), path) for path in base['source_hashes']
+                 if not path.startswith('_ase_context/') and not _template_placeholder(path)]
+        for size, path in sorted(sizes):
+            if size >= below:
+                break
+            try:
+                _body(self._source(base['source_hashes'], path))
+            except (OSError, ValueError):
+                continue
+            return path
+        return None
+
+    def _log(self, task_id, receipt):
+        task_root = logical_path(self.store.root / 'tasks' / identifier(task_id))
+        log = logical_path(receipt['log'])
+        if not log.is_relative_to(task_root):
+            raise ValueError('Historical log escapes its original task state')
+        raw = _read(log, MAX_SOURCE)
+        if sha256(raw) != receipt['log_sha256']:
+            raise ValueError('Historical log changed after preparation')
+        return raw
+
+    def _usable_checks(self, task_id, base, by_id):
+        usable = []
+        failure = None
+        for check in base['passing_check_ids']:
+            try:
+                if by_id[check].get('log'):
+                    _body(self._log(task_id, by_id[check]))
+            except (OSError, ValueError) as error:
+                failure = error
+                continue
+            usable.append(check)
+        if not usable and failure is not None:
+            raise failure
+        return usable
 
     def _owned_json(self, reference, expected):
         if not isinstance(reference, dict) or set(reference) - {'path', 'sha256', 'bytes'} or not {'path', 'sha256'} <= reference.keys():
@@ -290,18 +371,18 @@ class LeadInputs:
                 for proof in row['evidence']:
                     source, check_id = proof['source'], proof['check_id']
                     pairs.add((source, check_id))
-                    if len(pairs) > MAX_REFS:
-                        raise ValueError('Historical input references exceed bound')
                     if source not in base['source_paths'] or check_id not in base['check_ids']:
                         raise ValueError('Historical proof refers to an unprepared input')
                     if source.startswith('_ase_context/') and base['check_sources'].get(check_id) != source:
                         raise ValueError('Historical check source belongs to another check')
                     sources.add(source); check_ids.add(check_id)
+        if len(pairs) > MAX_REFS:
+            raise ValueError(f'Historical input references exceed bound ({len(pairs)} references, maximum {MAX_REFS})')
         # A production source and check ID pair also needs the actual check log,
         # even if the model did not separately cite the virtual log file.
         sources.update(base['check_sources'][check_id] for check_id in check_ids)
         if len(sources) > MAX_REFS:
-            raise ValueError('Historical source inventory exceeds bound')
+            raise ValueError(f'Historical source inventory exceeds bound ({len(sources)} sources, maximum {MAX_REFS})')
         return sorted(sources), sorted(check_ids), by_id
 
     def _blob(self, directory, raw):
@@ -320,10 +401,7 @@ class LeadInputs:
             return reference
         checks = basis['checks']; wanted, check_ids, by_id = self._required(capture, checks)
         checks_raw = canonical(checks)
-        if len(checks_raw) > MAX_SOURCE:
-            raise ValueError('Full historical checks exceed per-source bound')
         bodies = {'_ase_context/actual_checks.json': checks_raw}
-        task_root = logical_path(self.store.root / 'tasks' / identifier(task_id))
         for source in wanted:
             if source == '_ase_context/actual_checks.json':
                 continue
@@ -331,22 +409,11 @@ class LeadInputs:
                 check_id = next((key for key in check_ids if base['check_sources'][key] == source), None)
                 if check_id is None:
                     raise ValueError('Historical log has no prepared check')
-                receipt = by_id[check_id]; log = logical_path(receipt['log'])
-                if not log.is_relative_to(task_root):
-                    raise ValueError('Historical log escapes its original task state')
-                raw = _read(log, MAX_SOURCE)
-                if sha256(raw) != receipt['log_sha256']:
-                    raise ValueError('Historical log changed after preparation')
+                raw = self._log(task_id, by_id[check_id])
             else:
-                expected = basis['source_hashes'].get(source)
-                if expected is None:
-                    raise ValueError('Historical source lacks a prepared raw hash')
-                raw = source_bytes(self.store.repo, source)
-                if sha256(raw) != expected.removesuffix(':x'):
-                    raise ValueError('Historical source changed after preparation')
+                raw = self._source(basis['source_hashes'], source)
             bodies[source] = raw
-        if sum(len(raw) for raw in {sha256(raw): raw for raw in bodies.values()}.values()) > MAX_TOTAL:
-            raise ValueError('Historical input set exceeds total bound')
+        _check_total(bodies.values())
         # Validate ALL bodies before copying any, to avoid partial secret copies.
         for raw in bodies.values(): _body(raw)
         refs = {source: self._blob(directory, raw) for source, raw in sorted(bodies.items())}
@@ -408,8 +475,7 @@ class LeadInputs:
             elif basis['source_hashes'].get(source, '').removesuffix(':x') != sha256(raw):
                 raise ValueError('Historical source differs from prepared raw hash')
             bodies[source] = raw
-        if sum(len(raw) for raw in {sha256(raw): raw for raw in [*bodies.values(), checks_raw]}.values()) > MAX_TOTAL:
-            raise ValueError('Historical input set exceeds total bound')
+        _check_total([*bodies.values(), checks_raw])
         return {'status': 'AVAILABLE', 'sources': copy.deepcopy(value['sources']),
                 'checks': copy.deepcopy(value['checks']), 'provenance': copy.deepcopy(value['provenance']),
                 'manifest': copy.deepcopy(reference_or_none), 'missing': [],

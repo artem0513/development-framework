@@ -50,6 +50,9 @@ ELSEWHERE = ('would the codebase owner expect this value or rule to live, or be 
 IN_PLACE = ('Search for two or three places handling the same class. Where that pattern is an inline condition at the '
             'producer, an inline condition is in place; a condition derived from an existing mapping or other single '
             'source of truth is in place, not over-engineering.')
+# The gate reports these sessions' unverified material instead of blocking on it (justification_gate).
+UNVERIFIED_NOTE = (' What you list in unverified_material reaches the owner as a note and does not block; anything '
+                   'that must block belongs in the fields this pass defines.')
 INSTRUCTIONS = {
     BLIND: ('Blind reader. Explain every hunk in handoff.hunks from the ticket and its confirmed requirements (R1..Rn) '
             'alone. Give the requirement it serves; a test, or code a requirement\'s hunks need, takes that requirement. '
@@ -59,13 +62,13 @@ INSTRUCTIONS = {
             '(null versus throw, the errors it throws, its side effects) of an existing method touches signatures. '
             'Also ask for each hunk: ' + ELSEWHERE + ' ' + IN_PLACE + ' Set expected_elsewhere to true only when the '
             'answer is yes, and then put that existing pattern as path:line and why in elsewhere; otherwise set it to '
-            'false and leave elsewhere empty. Leave findings empty.'),
+            'false and leave elsewhere empty. Leave findings empty.' + UNVERIFIED_NOTE),
     AUTHOR: ('Ticket-author view. You wrote this ticket and see only it, its confirmed contract and the diff '
              '(handoff.hunks). Ask the most uncomfortable questions you would ask before accepting it, up to five, each '
              'tied to one hunk: why was this moved, why can everyone see this now, why a new type here, why does this '
              'signature change, why is this needed for my ticket at all. Ask about what looks least justified. When '
              'you can cite the existing pattern as path:line, one question may also be: ' + ELSEWHERE + ' ' + IN_PLACE
-             + ' Leave findings empty.'),
+             + ' Leave findings empty.' + UNVERIFIED_NOTE),
     COMPLEXITY: ('Complexity and workaround check. handoff.new_things lists what the diff adds (types, exceptions, '
                  'parameters, flags, conditions, endpoints, extension points), counted by a script. For each, search '
                  'the surrounding codebase for an existing mechanism that already does the same and cite it as path:line, '
@@ -81,7 +84,8 @@ INSTRUCTIONS = {
                  'values of its class in configuration or an options class exposed through its settings channel, or a '
                  'rule users can bypass by calling the server that the diff enforces on one tier only where the codebase '
                  'enforces such rules on the server too (not when the server already enforces it or the ticket limits '
-                 'the scope to the client). Cite the existing pattern as path:line in pattern. Leave findings empty.'),
+                 'the scope to the client). Cite the existing pattern as path:line in pattern. Leave findings empty.'
+                 + UNVERIFIED_NOTE),
 }
 
 

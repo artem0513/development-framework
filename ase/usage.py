@@ -15,13 +15,15 @@ def _int(value):
 
 
 def session_usage(terminal):
-    """Normalize Claude/Copilot result envelopes and Codex turn.completed usage; None if absent."""
+    """Normalize Claude/Copilot result envelopes, Codex turn.completed and API-worker chat-completions usage; None if absent."""
     if not isinstance(terminal, dict) or not isinstance(terminal.get('usage'), dict):
         return None
     raw = terminal['usage']
-    usage = {'input_tokens': _int(raw.get('input_tokens')),
-             'output_tokens': _int(raw.get('output_tokens')),
-             'cache_read_tokens': _int(raw.get('cache_read_input_tokens', raw.get('cached_input_tokens'))),
+    details = raw.get('prompt_tokens_details')
+    api_cached = raw.get('prompt_cache_hit_tokens', details.get('cached_tokens') if isinstance(details, dict) else None)
+    usage = {'input_tokens': _int(raw.get('input_tokens', raw.get('prompt_tokens'))),
+             'output_tokens': _int(raw.get('output_tokens', raw.get('completion_tokens'))),
+             'cache_read_tokens': _int(raw.get('cache_read_input_tokens', raw.get('cached_input_tokens', api_cached))),
              'cache_creation_tokens': _int(raw.get('cache_creation_input_tokens'))}
     cost = terminal.get('total_cost_usd')
     if type(cost) in (int, float) and cost >= 0:

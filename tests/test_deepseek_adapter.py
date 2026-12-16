@@ -12,6 +12,8 @@ from test_runner import TransportFixture
 from ase.adapters import get_adapter
 from ase.adapters import deepseek_worker
 from ase.adapters.deepseek import DeepSeekAdapter, worker_args
+from ase.adapters.deepseek_worker import OPENAI_COMPATIBLE_KEY_VARIABLE
+from ase.adapters.openai_compatible import OpenAICompatibleAdapter
 from ase.protocol import packet_prompt
 from ase.runner import Runner, verify_receipt
 
@@ -43,7 +45,7 @@ def completion(content, finish_reason="stop"):
             "choices": [{"finish_reason": finish_reason, "message": {"role": "assistant", "content": content}}]}
 
 
-class DeepSeekAdapterTests(TransportFixture):
+class FakeApiFixture(TransportFixture):
     def setUp(self):
         super().setUp()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeApi)
@@ -53,22 +55,24 @@ class DeepSeekAdapterTests(TransportFixture):
         FakeApi.seen = []
         FakeApi.reply = (200, completion(json.dumps({"verdict": "PASS"})))
 
+    def artifact_bytes(self, outcome):
+        root = Path(outcome["receipt"]["artifact_root"])
+        return b"".join(path.read_bytes() for path in root.rglob("*") if path.is_file())
+
+
+class DeepSeekAdapterTests(FakeApiFixture):
     def deepseek_config(self, **extra):
         return {"executable": sys.executable, "executable_args": worker_args(), "trusted_cwd": str(self.trusted),
                 "base_url": f"http://127.0.0.1:{self.server.server_address[1]}", **extra}
 
-    def run_deepseek(self, key=FAKE_KEY, **extra):
+    def run_deepseek(self, key=FAKE_KEY, request=None, **extra):
         environment = {deepseek_worker.KEY_VARIABLE: key} if key else {}
         # Never the owner's real key: the key held at import is hidden for every test run.
         with patch.dict("ase.child_environment._HELD", {}, clear=True), patch.dict(os.environ, environment):
             if not key:
                 os.environ.pop(deepseek_worker.KEY_VARIABLE, None)
             return Runner(self.deepseek_config(**extra), self.base / "artifacts").run(
-                DeepSeekAdapter(), self.request(), timeout=30)
-
-    def artifact_bytes(self, outcome):
-        root = Path(outcome["receipt"]["artifact_root"])
-        return b"".join(path.read_bytes() for path in root.rglob("*") if path.is_file())
+                DeepSeekAdapter(), request or self.request(), timeout=30)
 
     def test_a_schema_answer_completes_and_the_packet_travels_on_stdin(self):
         outcome = self.run_deepseek()
@@ -80,6 +84,7 @@ class DeepSeekAdapterTests(TransportFixture):
         self.assertEqual((sent["path"], sent["authorization"]), ("/chat/completions", "Bearer " + FAKE_KEY))
         self.assertEqual(sent["body"]["model"], "deepseek-flash")
         self.assertEqual(sent["body"]["response_format"], {"type": "json_object"})
+        self.assertNotIn("max_tokens", sent["body"])
         self.assertIn('"verdict"', sent["body"]["messages"][0]["content"])  # the schema reaches the model
         captured = json.loads(Path(outcome["receipt"]["artifacts"]["request"]["path"]).read_bytes())
         self.assertEqual(sent["body"]["messages"][1]["content"], packet_prompt(captured))
@@ -130,7 +135,7 @@ class DeepSeekAdapterTests(TransportFixture):
         token = "gh" + "p_" + "a" * 20
         self.assertEqual(deepseek_worker._redacted("error for " + token, None), "error for [REDACTED]")
 
-    def test_only_the_verifier_roles_may_run_on_deepseek(self):
+    def test_deepseek_implements_only_under_host_verifiers(self):
         import copy
         from ase.tasks import validate_contract_v2
         base = {"id": "t", "schema_version": 2, "profile": "document", "request": "r",
@@ -141,14 +146,45 @@ class DeepSeekAdapterTests(TransportFixture):
         verifier = copy.deepcopy(base)
         verifier["execution_policy"] = {"role_backends": {"ac": "deepseek", "review": "deepseek"}}
         self.assertEqual(validate_contract_v2(verifier)["execution_policy"]["role_backends"]["review"], "deepseek")
-        host = copy.deepcopy(base)
-        host["execution_policy"] = {"backend": "deepseek"}  # implementation needs tools DeepSeek does not have
-        with self.assertRaises(ValueError):
-            validate_contract_v2(host)
-        request = self.request(role="implementation")
-        caps = {"available": True, "argv_prefix": ["python"], "trusted_cwd": "x", "artifact_paths": {"schema": "s"}}
-        with self.assertRaisesRegex(ValueError, "DEEPSEEK_ROLE_UNSUPPORTED"):
-            DeepSeekAdapter().build_invocation(request, caps)
+        cheap = copy.deepcopy(base)
+        cheap["execution_policy"] = {"backend": "deepseek", "role_backends": {"ac": "codex", "review": ["claude", "codex"]}}
+        self.assertEqual(validate_contract_v2(cheap)["execution_policy"]["backend"], "deepseek")
+        for policy in ({"backend": "deepseek"}, {"backend": "deepseek", "role_backends": {"ac": "codex"}},
+                       {"backend": "openai-compatible", "role_backends": {"ac": "codex", "review": ["codex", "deepseek"]}}):
+            broken = copy.deepcopy(base)
+            broken["execution_policy"] = policy
+            with self.subTest(policy=policy), self.assertRaisesRegex(ValueError, "API implementation backend"):
+                validate_contract_v2(broken)
+        from ase.quick import contract as quick_contract
+        quick = quick_contract(task_id="q", request="r", resources=["app.py"], test_command="python -m unittest",
+                               source="chat:1", backend="codex")
+        self.assertEqual(validate_contract_v2(quick)["lane"], "quick")
+        quick["execution_policy"].update(backend="deepseek", role_backends={"ac": "codex", "review": "codex"})
+        with self.assertRaisesRegex(ValueError, "quick lane has no test adequacy"):
+            validate_contract_v2(quick)
+        full = copy.deepcopy(quick)
+        del full["lane"]
+        with self.assertRaisesRegex(ValueError, "needs required test adequacy"):
+            validate_contract_v2(copy.deepcopy(full))
+        full["test_adequacy"] = {"version": 1, "required": True}
+        self.assertEqual(validate_contract_v2(full)["execution_policy"]["backend"], "deepseek")
+
+    def test_an_implementation_packet_comes_back_as_edits_within_the_output_limit(self):
+        from ase.workflow import EDIT_SCHEMA
+        edits = {"edits": [{"path": "app.py", "operation": "write", "content": "value = 2\n",
+                            "before_sha256": "585c93666fcb046b7b264d3fa73202aa2a38254ae82a4b3ba19e873c2d5a9886"}],
+                 "summary": "raise the value"}
+        FakeApi.reply = (200, completion(json.dumps(edits)))
+        request = {**self.request(role="implementation"), "schema": EDIT_SCHEMA}
+        outcome = self.run_deepseek(request=request, max_output_tokens=32000)
+        self.assertEqual(outcome["result"]["status"], "COMPLETE", outcome)
+        self.assertEqual(outcome["result"]["payload"], edits)
+        self.assertEqual(FakeApi.seen[0]["body"]["max_tokens"], 32000)
+        self.assertTrue(verify_receipt(outcome["receipt"])["valid"])
+        self.assertEqual(self.run_deepseek(max_output_tokens=0)["result"]["blocker"], "MAX_OUTPUT_TOKENS_INVALID")
+        self.assertEqual(self.run_deepseek(max_output_tokens=True)["result"]["blocker"], "MAX_OUTPUT_TOKENS_INVALID")
+        self.assertEqual(self.run_deepseek(max_output_tokens="4000")["result"]["blocker"], "MAX_OUTPUT_TOKENS_INVALID")
+        self.assertEqual(len(FakeApi.seen), 1)
 
     def test_a_swapped_worker_or_foreign_host_never_receives_the_key(self):
         other = self.base / "other_worker.py"
@@ -246,6 +282,104 @@ class DeepSeekAdapterTests(TransportFixture):
         caps = DeepSeekAdapter().probe(runner.config)
         self.assertEqual(caps["worker"], str(WORKER))
         self.assertNotIn(caps.get("blocker"), ("WORKER_NOT_PINNED", "BASE_URL_NOT_ALLOWED"))
+        cheap = {"execution_policy": {"backend": "deepseek", "role_backends": {"ac": "codex", "review": "codex"}}}
+        with patch.object(controller.tasks, "snapshot", return_value={"contract": cheap}):
+            implementer = controller._runner("fixture")
+        self.assertEqual(implementer.config["executable_args"], ["-I", str(WORKER)])
+
+
+class OpenAICompatibleAdapterTests(FakeApiFixture):
+    def compatible_config(self, **extra):
+        return {"executable": sys.executable, "executable_args": worker_args(), "trusted_cwd": str(self.trusted),
+                "base_url": f"http://127.0.0.1:{self.server.server_address[1]}/v1", "model": "local-model", **extra}
+
+    def run_compatible(self, environment=None, **extra):
+        environment = {OPENAI_COMPATIBLE_KEY_VARIABLE: FAKE_KEY} if environment is None else environment
+        with patch.dict("ase.child_environment._HELD", {}, clear=True), patch.dict(os.environ, environment):
+            for name in deepseek_worker.KEY_VARIABLES:
+                if name not in environment:
+                    os.environ.pop(name, None)
+            return Runner(self.compatible_config(**extra), self.base / "artifacts").run(
+                OpenAICompatibleAdapter(), self.request(), timeout=30)
+
+    def test_a_configured_server_answers_under_its_path_prefix_with_its_own_key(self):
+        outcome = self.run_compatible()
+        self.assertEqual(outcome["result"]["status"], "COMPLETE", outcome)
+        self.assertEqual(outcome["result"]["payload"], {"verdict": "PASS"})
+        self.assertEqual(outcome["receipt"]["backend"], "openai-compatible")
+        self.assertEqual(get_adapter("openai-compatible").name, "openai-compatible")
+        sent = FakeApi.seen[0]
+        self.assertEqual((sent["path"], sent["authorization"]), ("/v1/chat/completions", "Bearer " + FAKE_KEY))
+        self.assertEqual(sent["body"]["model"], "local-model")
+        self.assertEqual(sent["body"]["response_format"], {"type": "json_object"})
+        self.assertTrue(verify_receipt(outcome["receipt"])["valid"])
+        self.assertNotIn(FAKE_KEY.encode(), self.artifact_bytes(outcome))
+
+    def test_without_its_server_model_or_own_key_nothing_is_sent(self):
+        self.assertEqual(self.run_compatible(base_url=None)["result"]["blocker"], "BASE_URL_MISSING")
+        self.assertEqual(self.run_compatible(model=None)["result"]["blocker"], "MODEL_MISSING")
+        self.assertEqual(self.run_compatible(base_url="http://llm.example.invalid/v1")["result"]["blocker"],
+                         "BASE_URL_NOT_ALLOWED")
+        outcome = self.run_compatible({deepseek_worker.KEY_VARIABLE: FAKE_KEY})
+        self.assertEqual(outcome["result"]["blocker"], "API_KEY_MISSING")
+        self.assertEqual(FakeApi.seen, [])
+        self.assertTrue(OpenAICompatibleAdapter().is_base_url_allowed("https://llm.example.invalid/v1", {}))
+
+    def test_each_api_backend_receives_only_its_own_key(self):
+        from ase.child_environment import backend_environment, child_environment
+        keys = {deepseek_worker.KEY_VARIABLE: FAKE_KEY, OPENAI_COMPATIBLE_KEY_VARIABLE: FAKE_KEY + "-other"}
+        with patch.dict("ase.child_environment._HELD", {}, clear=True), patch.dict(os.environ, keys):
+            self.assertFalse(set(keys) & set(child_environment()))
+            compatible = backend_environment("openai-compatible")
+            self.assertEqual(compatible[OPENAI_COMPATIBLE_KEY_VARIABLE], FAKE_KEY + "-other")
+            self.assertNotIn(deepseek_worker.KEY_VARIABLE, compatible)
+            self.assertNotIn(OPENAI_COMPATIBLE_KEY_VARIABLE, backend_environment("deepseek"))
+
+    def test_the_workflow_runs_each_backend_of_a_role_list_with_its_own_executable(self):
+        from ase.adapters.deepseek import WORKER
+        from ase.state import read_record, transaction, write_record
+        from ase.store import Store
+        from ase.workflow import WorkflowController
+        project = self.base / "workflow-project"
+        project.mkdir()
+        store = Store(project)
+        self.addCleanup(store.close)
+        with transaction(store.db):
+            write_record(store.db, "backend_config", "codex", {"executable": sys.executable},
+                         expected_revision=read_record(store.db, "backend_config", "codex")["revision"])
+        controller = WorkflowController(store)
+        contract = {"execution_policy": {"backend": "claude", "role_backends": {"review": ["openai-compatible", "codex"]}}}
+        with patch.object(controller.tasks, "snapshot", return_value={"contract": contract}):
+            compatible = controller._runner("fixture", "review", "openai-compatible")
+            codex = controller._runner("fixture", "review", "codex")
+        self.assertEqual(Path(compatible.config["executable"]).resolve(), Path(sys.executable).resolve())
+        self.assertEqual(compatible.config["executable_args"], ["-I", str(WORKER)])
+        self.assertNotIn("executable_args", codex.config)
+        caps = OpenAICompatibleAdapter().probe(compatible.config)
+        self.assertEqual((caps["worker"], caps["blocker"]), (str(WORKER), "BASE_URL_MISSING"))
+
+    def test_the_probe_refuses_malformed_or_insecure_base_urls(self):
+        adapter = OpenAICompatibleAdapter()
+        for url in ("ftp://localhost/v1", "https://user:secret@llm.example.invalid/v1",
+                    "https://llm.example.invalid/v1?version=1", "http://llm.example.invalid/v1", "http://[::1",
+                    "https://llm.example.invalid:99999/v1", "https://llm.example.invalid:port/v1"):
+            with self.subTest(url=url):
+                self.assertFalse(adapter.is_base_url_allowed(url, {}))
+        self.assertTrue(adapter.is_base_url_allowed("http://127.0.0.2:8080/v1", {}))
+        self.assertFalse(DeepSeekAdapter().is_base_url_allowed("https://user:secret@llm.example.invalid",
+                                                               {"allow_custom_base_url": True}))
+
+    def test_the_worker_reads_no_variable_outside_its_key_list(self):
+        import io
+        from contextlib import redirect_stdout
+        printed = io.StringIO()
+        with patch.dict(os.environ, {"UNRELATED_TOKEN": FAKE_KEY}), redirect_stdout(printed):
+            deepseek_worker.main(["--model", "m", "--schema-file", "unused.json", "--base-url",
+                                  f"http://127.0.0.1:{self.server.server_address[1]}", "--key-variable", "UNRELATED_TOKEN"])
+        result = json.loads(printed.getvalue())
+        self.assertEqual((result["subtype"], result["is_error"]), ("worker_error", True))
+        self.assertIn("unsupported key variable", result["error"])
+        self.assertEqual(FakeApi.seen, [])
 
 
 if __name__ == "__main__":

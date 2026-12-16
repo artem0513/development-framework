@@ -101,6 +101,15 @@ class ModelLimitTests(unittest.TestCase):
         self.assertEqual(limits.packet_budget(mixed, self.db, 'review'), limits.QUALITY_CAP_BYTES)
         self.assertEqual(limits.packet_budget(mixed, self.db, 'implementation'), limits.QUALITY_CAP_BYTES)
 
+    def test_a_role_packet_fits_every_backend_its_chain_may_fall_back_to(self):
+        self.receipt('a:review', 'claude', envelope(), '2026-11-25T01:00:00')
+        self.db.execute('INSERT INTO runtime_records VALUES(?,?,?,?,?)',
+                        ('backend_config', 'deepseek', 1, json.dumps({'max_packet_bytes': 300000}), 'x'))
+        chained = contract('claude', roles={'review': ['claude', 'deepseek']})
+        self.assertEqual(limits.packet_budget(chained, self.db, 'review'), 300000)
+        self.assertEqual(limits.packet_budget(chained, self.db, 'ac'), limits.QUALITY_CAP_BYTES)
+        self.assertEqual(limits.packet_budget(chained, self.db), 300000)
+
     def test_owner_bound_applies_but_never_beyond_the_observed_model(self):
         owner = {'version': 1, 'mode': 'lossless', 'max_packet_bytes': MAX_DECLARED_PACKET_BYTES}
         self.assertEqual(limits.packet_budget(contract(transport=owner), self.db), MAX_DECLARED_PACKET_BYTES)

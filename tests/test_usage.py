@@ -23,6 +23,12 @@ class UsageTests(unittest.TestCase):
         codex = {'type': 'turn.completed', 'usage': {'input_tokens': 3, 'cached_input_tokens': 2, 'output_tokens': 1}}
         self.assertEqual(session_usage(codex)['cache_read_tokens'], 2)
         self.assertNotIn('cost_usd', session_usage(codex))
+        api = {'type': 'result', 'usage': {'prompt_tokens': 40, 'completion_tokens': 6, 'total_tokens': 46,
+                                           'prompt_cache_hit_tokens': 32, 'prompt_cache_miss_tokens': 8}}
+        self.assertEqual(session_usage(api), {'input_tokens': 40, 'output_tokens': 6, 'cache_read_tokens': 32,
+                                              'cache_creation_tokens': 0})
+        compatible = {'usage': {'prompt_tokens': 12, 'completion_tokens': 3, 'prompt_tokens_details': {'cached_tokens': 8}}}
+        self.assertEqual(session_usage(compatible)['cache_read_tokens'], 8)
         for bad in (None, {}, {'usage': 'x'}):
             self.assertIsNone(session_usage(bad))
         self.assertEqual(session_usage({'usage': {'input_tokens': -1, 'output_tokens': True}})['input_tokens'], 0)

@@ -8,6 +8,7 @@ from ..protocol import normalized
 
 # Below the Windows 32,767-character CreateProcess limit, leaving room for quoting differences.
 WINDOWS_COMMAND_LINE_BUDGET = 28000
+API_BACKENDS = frozenset({'deepseek', 'openai-compatible'})
 
 
 class BackendAdapter(Protocol):
@@ -91,6 +92,8 @@ def get_adapter(name):
     from .claude import ClaudeAdapter
     from .copilot import CopilotAdapter
     from .deepseek import DeepSeekAdapter
-    backends = {"codex": CodexAdapter, "claude": ClaudeAdapter, "copilot": CopilotAdapter, "deepseek": DeepSeekAdapter}
+    from .openai_compatible import OpenAICompatibleAdapter
+    backends = {"codex": CodexAdapter, "claude": ClaudeAdapter, "copilot": CopilotAdapter, "deepseek": DeepSeekAdapter,
+                "openai-compatible": OpenAICompatibleAdapter}
     if name not in backends: raise ValueError("Unknown explicitly selected backend")
     return backends[name]()

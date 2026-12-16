@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 
-from .adapters import WINDOWS_COMMAND_LINE_BUDGET
+from .adapters import API_BACKENDS, WINDOWS_COMMAND_LINE_BUDGET
 from .child_environment import backend_environment, child_environment
 from .protocol import canonical, decode_json, normalized, sha256, validate_packet, validate_payload, DEFAULT_PACKET_BYTES, MAX_DECLARED_PACKET_BYTES
 
@@ -267,7 +267,8 @@ class Runner:
         self.artifact_root = Path(artifact_root)
         if not self.artifact_root.is_absolute(): raise ValueError("Absolute artifact root required")
 
-    def run(self, adapter, request, *, timeout=300, cancel_requested=None, execution_id=None, launch_guard=None):
+    def run(self, adapter, request, *, timeout=300, cancel_requested=None, execution_id=None, launch_guard=None,
+            fallback_from=None):
         if type(timeout) not in (int, float) or timeout <= 0:
             raise ValueError("Positive timeout required")
         deadline = time.monotonic() + timeout
@@ -327,6 +328,8 @@ class Runner:
                    "evidence_kind": "protocol_only" if caps.get("protocol_only") else "independent_cli",
                    "executable": caps["executable"], "executable_sha256": caps["executable_sha256"],
                    "version": caps["version"], "capabilities": caps, "artifacts": artifacts}
+        if fallback_from:
+            receipt["fallback_from"] = decode_json(canonical(fallback_from))
         from .framework import STAMP_FIELD, stamp
         receipt[STAMP_FIELD] = stamp()  # the framework commit and policy this verdict is produced under
         if not caps.get("available"):
@@ -436,7 +439,7 @@ def _verify_capture(receipt, *, expected_bindings, require_current_policy, requi
     if 'stdin' in data:
         argv = receipt.get('argv', [])
         argument_delivery = not data['stdin'] and argv[-2:] == ['-p', prompt]
-        if receipt['backend'] == 'deepseek':
+        if receipt['backend'] in API_BACKENDS:
             caps = receipt.get('capabilities', {})
             # The pinned interpreter must have run the worker whose hash the probe recorded.
             worker, digest = caps.get('worker'), caps.get('worker_sha256')

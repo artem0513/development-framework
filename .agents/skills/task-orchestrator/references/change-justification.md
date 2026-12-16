@@ -260,6 +260,10 @@ outside the repository or in an ignored folder (it is not part of the diff):
    an existing mapping or single source of truth is reuse, not a finding. A finding the owner
    decides otherwise is recorded as `owner_approval` on that hunk's entry and reported, not
    blocking.
+
+   The blind reader, ticket-author view and complexity check never see the ledger, so what they
+   list as unverified material is reported under "Not verified" before a push, not blocking; the
+   fields each of them fills, as described above, still block.
 6. **Evidence check** (the whole-task independent code review): gets the trace and the ledger as
    `_ase_context/change_evidence.json` after its own reading of the code. For each list it returns
    an `evidence_check` row: its own searches for what the list may miss (an interface or base
@@ -268,7 +272,12 @@ outside the repository or in an ignored folder (it is not part of the diff):
    searches there, and a place they find or the reviewer names that the list does not hold, or a
    list judged incomplete, blocks: the work returns. A place marked `unchanged` or `unrelated`
    whose behaviour does change is a P1 finding. The gate also blocks while the review judged other
-   records than the current ones, so evidence edited after the review is reviewed again.
+   records than the current ones, so evidence edited after the review is reviewed again. A later
+   review closes a finding about the trace or the ledger by citing
+   `_ase_context/change_evidence.json`, and only after those records changed. In a task split into
+   review parts, the whole-task review also follows up each finding it raised with those records in
+   view, beside the part that reviews the file the finding names. Either review can close it; a
+   part that still sees the defect reports it again, and the finding stays open.
 
 Fix each finding yourself, or raise it openly to the owner, then validate again. A human sees the
 PR only after every validator passes. What the records list as unverified reaches the owner in

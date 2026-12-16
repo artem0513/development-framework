@@ -199,14 +199,14 @@ class AdequacyGateTests(AdequacyFixture):
         with patch.object(controller, '_runner'), patch('ase.review.service._run_sessions', return_value=({}, None)) as sessions:
             controller.verify('adequacy', 'code')
         _, _, planned, _ = sessions.call_args.args
-        request = next(request for label, _, _, request in planned if label == 'adequacy')
+        request = next(request for label, _, request in planned if label == 'adequacy')
         handoff = request['handoff']
         guide = handoff['test_source_candidates']
         self.assertEqual(guide['repository_test_files'], ['tests/test_claim.py'])
         self.assertEqual(guide['checks'], {'suite': {'declared_scripts': [], 'configured_test_files': []}})
         self.assertIn('test_source_candidates', handoff['instruction'])
         for label in ('ac', 'review'):
-            peer = next(request for selected, _, _, request in planned if selected == label)
+            peer = next(request for selected, _, request in planned if selected == label)
             self.assertIn('Do not wait for another verification receipt', peer['handoff']['instruction'])
 
     def test_candidate_inventory_only_exposes_supplied_current_sources(self):

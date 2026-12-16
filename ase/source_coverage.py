@@ -9,6 +9,7 @@ from pathlib import Path, PureWindowsPath
 
 
 PACKET_FILE_LIMIT = 512000
+REPOSITORY_FILE_LIMIT = 50000
 
 
 def source_path(root, relative):
@@ -33,14 +34,17 @@ def source_path(root, relative):
     return candidate
 
 
+def _check_packet_size(size):
+    if size > PACKET_FILE_LIMIT:
+        raise ValueError(f"source exceeds per-file packet bound ({size} bytes, maximum {PACKET_FILE_LIMIT} bytes)")
+
+
 def source_bytes(root, relative):
     path = source_path(root, relative)
-    if path.stat().st_size > PACKET_FILE_LIMIT:
-        raise ValueError("source exceeds per-file packet bound")
+    _check_packet_size(path.stat().st_size)
     with path.open("rb") as stream:
         data = stream.read(PACKET_FILE_LIMIT + 1)
-    if len(data) > PACKET_FILE_LIMIT:
-        raise ValueError("source exceeds per-file packet bound")
+    _check_packet_size(len(data))
     return data
 
 

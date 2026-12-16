@@ -112,6 +112,13 @@ class RoleBackendTests(unittest.TestCase):
         self.assertEqual((backend_for(contract, 'review'), backend_for(contract, 'ac'), backend_for(contract)),
                          ('claude', 'codex', 'codex'))
 
+    def test_a_role_may_list_backends_in_order_of_preference(self):
+        from ase.tasks import list_role_backends
+        contract = self.contract(role_backends={'review': ['deepseek', 'openai-compatible', 'codex']})
+        self.assertEqual(list_role_backends(contract, 'review'), ['deepseek', 'openai-compatible', 'codex'])
+        self.assertEqual(backend_for(contract, 'review'), 'deepseek')
+        self.assertEqual((list_role_backends(contract, 'ac'), list_role_backends(contract)), (['codex'], ['codex']))
+
     def test_contract_validation_rejects_unknown_roles_and_backends(self):
         from ase.tasks import validate_contract_v2 as normalize_contract
         base = {'id': 't', 'schema_version': 2, 'profile': 'document', 'request': 'r',
@@ -120,13 +127,20 @@ class RoleBackendTests(unittest.TestCase):
                 'evidence': [{'id': 'm', 'kind': 'manual', 'required': True}], 'unknowns': [],
                 'stages': [{'id': 's', 'acceptance_ids': ['A']}]}
         ok = copy.deepcopy(base)
-        ok['execution_policy'] = {'role_backends': {'ac': 'claude', 'review': 'copilot'}}
-        self.assertEqual(normalize_contract(ok)['execution_policy']['role_backends'], {'ac': 'claude', 'review': 'copilot'})
-        for bad in ({'implementation': 'claude'}, {'review': 'gpt'}, ['review']):
+        ok['execution_policy'] = {'role_backends': {'ac': 'claude', 'review': ['openai-compatible', 'copilot']}}
+        self.assertEqual(normalize_contract(ok)['execution_policy']['role_backends'],
+                         {'ac': 'claude', 'review': ['openai-compatible', 'copilot']})
+        for bad in ({'implementation': 'claude'}, {'review': 'gpt'}, ['review'], {'review': []},
+                    {'review': ['codex', 'codex']}, {'review': ['codex', 'gpt']}, {'review': [['codex']]},
+                    {'review': ('codex',)}):
             broken = copy.deepcopy(base)
             broken['execution_policy'] = {'role_backends': bad}
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 normalize_contract(broken)
+        host = copy.deepcopy(base)
+        host['execution_policy'] = {'backend': 'openai-compatible'}
+        with self.assertRaises(ValueError):
+            normalize_contract(host)
 
 
 if __name__ == '__main__':

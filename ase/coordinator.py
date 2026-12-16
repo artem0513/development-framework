@@ -349,6 +349,7 @@ class CoordinatorEvents:
         root = self._root(task_id)
         unavailable = []
         owners = []
+        captured, replaced = [], set()
         for row in self.store.db.execute("SELECT key FROM runtime_records WHERE kind='task'"):
             if self._root(row[0]) == root:
                 owners.append(row[0])
@@ -372,9 +373,18 @@ class CoordinatorEvents:
                             or logical_path(receipt['artifact_root']).resolve() != logical_path(folder).resolve()):
                         raise ValueError('Verifier result belongs to another project/workspace')
                     role = 'adequacy' if identity['purpose'] == 'test_adequacy' else identity['role']
-                    self.record_receipt(owner, role, receipt)
+                    captured.append((owner, role, receipt))
+                    replaced.update(row.get('execution_id') for row in receipt.get('fallback_from', []))
                 except (OSError, ValueError, KeyError, TypeError) as error:
                     from .core import redact
                     unavailable.append({'execution_id': folder.name, 'reason': str(redact(error))[:500]})
+        for owner, role, receipt in captured:
+            if receipt['execution_id'] in replaced:
+                continue
+            try:
+                self.record_receipt(owner, role, receipt)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                from .core import redact
+                unavailable.append({'execution_id': receipt['execution_id'], 'reason': str(redact(error))[:500]})
         return {**self.snapshot(task_id), 'unavailable_captured_results': unavailable,
             'recovery_authority': 'Recovered historical captured evidence only; original current gates and source checks still apply'}

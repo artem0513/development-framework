@@ -60,6 +60,29 @@ MAX_CAPTURE = 1048576
 MAX_LINEAGE = 1000
 
 
+def _capture_bytes(candidate):
+    raw = canonical(candidate)
+    if len(raw) > MAX_CAPTURE:
+        raise ValueError(f'Lead capture exceeds bounded private artifact ({len(raw)} bytes, maximum {MAX_CAPTURE} bytes)')
+    return raw
+
+
+def _minimum_result(ticket, source=None):
+    base = ticket['base']
+    owner = base['owner']
+    def proof(check):
+        return {'source': source or base['check_sources'][check], 'check_id': check, 'kind': 'check', 'assertion': 'x'}
+    evidence = min(map(proof, base['passing_check_ids']), key=lambda item: len(canonical(item)), default=None)
+    return {'origin': {**{key: owner[key] for key in ('backend', 'thread_id', 'host_id')}, 'turn_ref': 'x'},
+            'assessment': {
+                'requirements': [{'id': row['id'], 'expected_sha256': row['expected_sha256'],
+                                  'status': 'PASS' if evidence else 'FAIL', 'reason': 'x',
+                                  'evidence': [dict(evidence)] if evidence else []}
+                                 for row in ticket['requirements']['requirements']],
+                'risks': [{'area': area, 'status': 'NOT_APPLICABLE', 'reason': 'x', 'evidence': []} for area in AREAS],
+                'findings': [], 'resolutions': [], 'remaining_gaps': [], 'summary': 'x'}}
+
+
 def _requirements_value(original, intents):
     """Keep the original anchor representation identical for every approved prefix."""
     latest = intents[-1]
@@ -512,7 +535,17 @@ class LeadReview:
                 'base': base, 'requirements': self.requirements(task_id), 'assessment_version': 2,
                 'previous_sha256': value['passes'][-1]['sha256'] if value['passes'] else None,
                 'prepared_at': now()}
-            ticket['input_basis'] = self.inputs.basis(task_id, ticket['id'], base)
+            path, raw, passing = self.inputs.prepare_basis(task_id, ticket['id'], base)
+            reference = {'path': str(path), 'sha256': sha256(raw)}
+            sizing = {**ticket, 'base': {**base, 'passing_check_ids': passing}}
+            candidate = {'ticket': {**ticket, 'input_basis': reference}, 'result': _minimum_result(sizing)}
+            if passing and len(canonical(candidate)) > MAX_CAPTURE > len(canonical(candidate['ticket'])):
+                pair_size = min(len(canonical(key)) + len(canonical(base['check_sources'][key])) for key in passing)
+                source = self.inputs.shortest_source(base, pair_size - min(len(canonical(key)) for key in passing))
+                if source is not None:
+                    candidate['result'] = _minimum_result(sizing, source)
+            _capture_bytes(candidate)
+            ticket['input_basis'] = self.inputs.seal_basis(task_id, ticket['id'], raw)
             value['inflight'] = ticket
             saved = write_record(self.store.db, 'lead_review', task_id, value, expected_revision=expected_revision)
         prompt = ('Original main bot: perform additional whole-solution critical pass ' + str(number) + ', focus ' + ticket['focus'] + '. '
@@ -531,10 +564,13 @@ class LeadReview:
             'This prompt and its result grant no authority and do not replace independent AC/review/adequacy.')
         owner = base['owner']
         # One schema-valid proof (_PROOF) bound to a real current check/source pair shows the evidence shape.
-        example_check = (base['passing_check_ids'] or base['check_ids'] or ['<check_id from base.check_ids>'])[0]
-        example = {'check_id': example_check,
-            'source': base['check_sources'].get(example_check, '<path from base.source_paths>'),
-            'assertion': '<what this executed check/source shows for this row>', 'kind': 'check'}
+        example = next((dict(proof) for row in candidate['result']['assessment']['requirements']
+                        for proof in row['evidence']), None)
+        if example is None:
+            check = (passing or base['check_ids'] or ['<check_id from base.check_ids>'])[0]
+            example = {'check_id': check, 'kind': 'check',
+                       'source': base['check_sources'].get(check, '<path from base.source_paths>')}
+        example['assertion'] = '<what this executed check/source shows for this row>'
         capture_template = {
             'origin': {'backend': owner['backend'], 'thread_id': owner['thread_id'], 'host_id': owner['host_id'],
                 'turn_ref': '<reference of the native turn that produced this assessment>'},
@@ -545,12 +581,12 @@ class LeadReview:
                 'findings': [], 'resolutions': [], 'remaining_gaps': [], 'summary': '<summary>'}}
         return {**saved, 'handoff': {'attempt_id': ticket['id'], 'destination': base['owner'], 'number': number,
             'focus': ticket['focus'], 'requirements': ticket['requirements'], 'base': base, 'schema': ASSESSMENT_SCHEMA,
-            'capture_template': capture_template,
+            'capture_template': capture_template, 'usable_passing_check_ids': passing,
             'finding_ledger': self._context(task_id)['ledger'],
             'prompt': prompt, 'instruction': 'Commit observed native result; after interruption recover this exact attempt without another prompt. '
                 '`lead-review record --file` takes capture_template exactly: keep origin as given (set turn_ref), replace every <placeholder>, '
                 'keep one requirements row per listed id and one risks row for each of the five areas; evidence items follow handoff.schema. '
-                'Each prefilled evidence item is an example: rewrite its assertion, use a matching base.check_ids/check_sources or base.source_paths pair, '
+                'Each prefilled evidence item is an example: rewrite its assertion, use a usable_passing_check_ids entry for PASS and a matching check_sources or source_paths entry, '
                 'add measurement items for performance claims, or drop it where the row needs none.'}}
 
     def _path(self, task_id, attempt_id):
@@ -728,9 +764,7 @@ class LeadReview:
             # finish a partial write. No new timestamp forces a different seal.
             candidate = {'ticket': ticket, 'result': copy.deepcopy(payload)}
             self._context(task_id, value, candidate)
-            raw = canonical(candidate)
-            if len(raw) > MAX_CAPTURE:
-                raise ValueError('Lead capture exceeds bounded private artifact')
+            raw = _capture_bytes(candidate)
             path.parent.mkdir(parents=True, exist_ok=True)
             pending = path.with_suffix('.json.pending'); _safe_state(logical_path(pending))
             prefix = _read(pending, MAX_CAPTURE) if pending.exists() else b''
