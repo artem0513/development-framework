@@ -81,6 +81,11 @@ def reconcile_review(rows, payload, receipt_sha256, source_sha256, presented, so
     def tracked(key):
         return snapshot_sha256 is not None and (not recombined or _split_history(rows.get(key, {})))
 
+    def kept(key):
+        repeats = {finding_id(claim) for claim in reported.get(key, ())} if len(reported.get(key, ())) > 1 else set()
+        return key in shared or tracked(key) or (part_id is not None and any(
+            key in history and finding_id(history[key]['finding']) in repeats for history in (rows, presented)))
+
     def owner_disposed(key):
         if key in presented:
             return presented[key]['status'] == 'OWNER_DISPOSED'
@@ -145,11 +150,12 @@ def reconcile_review(rows, payload, receipt_sha256, source_sha256, presented, so
             if part_id is not None:
                 row['part_id'] = part_id
         elif part_id is not None and finding_id(row['finding']) in {finding_id(claim) for claim in reported.get(key, ())}:
-            row['part_id'] = part_id  # A claim the part reports again is its own, as after a single report.
+            row['part_id'] = part_id
         return row
 
     def claim_objection(key, row):
-        open_baseline(row)
+        if row.get('status') != 'OPEN' or key in shared or snapshot_sha256 is not None:
+            open_baseline(row)
         note_objection(row)
         row['status'] = 'OPEN'
         current[key] = row
@@ -252,7 +258,7 @@ def reconcile_review(rows, payload, receipt_sha256, source_sha256, presented, so
             invalid_report = error
 
     for key in disputed:
-        if key not in shared and not tracked(key):
+        if not kept(key):
             continue
         claims = reported.get(key, ())
         revision = finding_id(claims[0]) if len(claims) == 1 else None
@@ -273,7 +279,7 @@ def reconcile_review(rows, payload, receipt_sha256, source_sha256, presented, so
         if duplicate and not disposed:
             revision = finding_id(rows[key]['finding'])
             repeated = {finding_id(claim) for claim in claims}
-            if key not in disputed and (key in shared or tracked(key)):
+            if key not in disputed and kept(key):
                 disputed.add(key)
                 if repeated == {revision} != {finding_id(prior['finding'])}:
                     repeat_revision(key, copy.deepcopy(rows[key]))

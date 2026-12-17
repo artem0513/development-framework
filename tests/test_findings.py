@@ -794,7 +794,7 @@ class ReviewProjectionTests(unittest.TestCase):
     def history(self, partial=False):
         return self.journal.for_review(self.source, self.stage, 'alpha' if partial else None)
 
-    def project(self, label, findings=(), *, followup=(), ledger=None, part_history=None, paired=None):
+    def project(self, label, findings=(), *, followup=(), ledger=None, part_history=None, paired=None, body='input'):
         from ase.evidence.representation import part_hash
         from ase.findings import SOURCE_CHANGES
         from ase.protocol import canonical, sha256
@@ -804,8 +804,8 @@ class ReviewProjectionTests(unittest.TestCase):
         history = part_history if partial else self.history()
         root = case.store.root / 'tasks' / 'lead' / 'sessions' / label
         root.mkdir(parents=True)
-        changes = json.dumps({'changes': [{'path': 'app.py', 'after_sha256': sha256(b'input')}]})
-        bodies = {'app.py': 'input', SOURCE_CHANGES: changes}
+        changes = json.dumps({'changes': [{'path': 'app.py', 'after_sha256': sha256(body.encode())}]})
+        bodies = {'app.py': body, SOURCE_CHANGES: changes}
         if not partial:
             bodies[justification.EVIDENCE_FILE] = ledger or label
         files = [{'path': path, 'content': body, 'sha256': sha256(body.encode())} for path, body in bodies.items()]
@@ -953,11 +953,11 @@ class ReviewProjectionTests(unittest.TestCase):
             with self.subTest(case=case):
                 key = self.start(P2)
                 part = [{**P2, 'same_finding_id': key}] * 2
-                if case == 'waived':  # The owner waives the whole-review claim while the part review runs.
+                if case == 'waived':
                     partial = self.history(True)
                     self.waive(key)
                     self.project('review-part', part, part_history=partial)
-                elif case == 'whole':  # A whole review repeats a claim that one part report made the part's own.
+                elif case == 'whole':
                     self.pair([], part[:1])
                     self.project('whole-repeat', part)
                 else:
@@ -971,6 +971,37 @@ class ReviewProjectionTests(unittest.TestCase):
                 self.assertEqual(held['last_objection_in'], held['objection_receipts']['whole' if case == 'whole' else 'part'])
                 with self.assertRaisesRegex(ValueError, 'Split review findings'):
                     self.waive(key)
+
+    def test_stage_part_duplicate_repetition_keeps_the_claim_with_the_part(self):
+        for case in ('repeated', 'disputed', 'other', 'resolved', 'whole'):
+            with self.subTest(case=case):
+                key = self.start(P2, stage='finish')
+                claim = {**(self.extra if case in ('other', 'resolved') else P2), 'same_finding_id': key}
+                fixed = {'id': key, 'outcome': 'FIXED', 'source': 'app.py', 'evidence': 'Changed source.'}
+                if case == 'resolved':
+                    self.project('stage-closed', followup=[fixed], part_history=self.history(True), body='changed')
+                if case in ('other', 'resolved', 'whole'):
+                    with self.assertRaisesRegex(ValueError, 'more than once'):
+                        if case == 'whole':
+                            self.project('stage-whole', [{**P2, 'same_finding_id': ''}] * 2)
+                        else:
+                            self.project('stage-part', [claim] * 2, part_history=self.history(True))
+                    held, = self.journal.journal('lead')
+                    status = 'RESOLVED' if case == 'resolved' else 'OPEN'
+                    self.assertEqual((held['id'], held['status'], held['part_id']), (key, status, None))
+                    self.assertNotIn('objection_receipts', held)
+                    continue
+                self.project('stage-part', [claim] * 2, part_history=self.history(True), body='changed',
+                             followup=[self.objection(key)] if case == 'disputed' else ())
+                receipt = read_record(self.case.store.db, 'verification_part', part_key('lead', 'finish', 'alpha'))['payload']
+                self.assertIn('more than once', self.journal.projection_error('lead', 'finish', receipt))
+                held, = self.journal.journal('lead')
+                self.assertEqual((held['id'], held['status'], held['part_id']), (key, 'OPEN', 'alpha'))
+                self.assertEqual(held['last_objection_in'], held['objection_receipts']['part'])
+                with self.assertRaisesRegex(ValueError, 'Split review findings'):
+                    self.waive(key)
+                self.project('stage-fixed', followup=[fixed], part_history=self.history(True), body='changed')
+                self.assertEqual(self.journal.journal('lead')[0]['status'], 'RESOLVED')
 
     def test_split_task_ordinary_waiver_outside_presented_history(self):
         key = self.start(P1, split=False)
