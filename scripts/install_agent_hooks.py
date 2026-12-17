@@ -8,7 +8,8 @@ with `--target copilot`, the local Copilot settings `.github/copilot/settings.lo
 - Claude only: Stop runs stop_guard.py, which blocks a reply that claims completion while `ase task open-items`
   lists open items; a second UserPromptSubmit entry, task_status.py, adds that live status to each prompt.
 
-The team's shared `.claude/settings.json` and user-level settings are never touched. Existing keys
+The team's shared `.claude/settings.json` and user-level settings are never touched; the installer warns
+when the shared file still runs framework hooks from an earlier install. Existing keys
 and hooks are preserved; an entry that already runs the same command is not added twice. Outside
 the framework's own repository the Claude file is listed in .git/info/exclude, like every other
 private framework file. Copilot entries use exec/args, so no shell parses the paths. Hooks are an
@@ -69,6 +70,18 @@ def _add(hooks, event, matcher, command):
         entry['matcher'] = matcher
     entries.append(entry)
     return True
+
+
+def _hook_commands(path):
+    try:
+        settings = json.loads(path.read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):
+        return []
+    hooks = settings.get('hooks') if isinstance(settings, dict) else None
+    entries = [entry for group in hooks.values() if isinstance(group, list)
+               for entry in group if isinstance(entry, dict)] if isinstance(hooks, dict) else []
+    return [str(hook.get('command', '')) for entry in entries if isinstance(entry.get('hooks'), list)
+            for hook in entry['hooks'] if isinstance(hook, dict)]
 
 
 def build_copilot_entries(repo, ci_base=None, python=sys.executable):
@@ -141,6 +154,15 @@ def install(repo, *, ci_base=None, guard=True, prompts=True, python=sys.executab
         added.append('Stop')
     if readiness and _add(hooks, 'UserPromptSubmit', None, status_command):
         added.append('UserPromptSubmit (task status)')
+    shared_commands = _hook_commands(repo / CLAUDE_SHARED_SETTINGS)
+    earlier = [script.name for script in (GUARD, CAPTURE, STOP_GUARD, TASK_STATUS)
+               if any(script.name in command for command in shared_commands)]
+    warnings = []
+    if earlier:
+        warnings.append(CLAUDE_SHARED_SETTINGS.as_posix() + ' still runs framework hooks from an earlier install ('
+                        + ', '.join(earlier) + '). They duplicate the hooks this installer keeps in '
+                        + CLAUDE_SETTINGS.as_posix() + ', and an older entry may keep a shorter timeout. The installer '
+                        'never changes the shared file: ask the owner to remove those entries from it.')
     top = git_top(repo)
     exclude = None
     if top is not None and not is_framework_source(top):
@@ -151,7 +173,8 @@ def install(repo, *, ci_base=None, guard=True, prompts=True, python=sys.executab
         check_ignored(exclude['top'], exclude['paths'])
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    return {'settings': str(path), 'added': added, 'git_exclude': str(exclude['path']) if exclude else None}
+    return {'settings': str(path), 'added': added, 'git_exclude': str(exclude['path']) if exclude else None,
+            'warnings': warnings}
 
 
 def main(argv=None):

@@ -156,6 +156,7 @@ class InstallerTests(unittest.TestCase):
         second = installer.install(self.repo, ci_base='origin/main')
         self.assertEqual((first['added'], second['added']),
                          (['PreToolUse', 'UserPromptSubmit', 'Stop', 'UserPromptSubmit (task status)'], []))
+        self.assertEqual((first['warnings'], second['warnings']), ([], []))
         self.assertTrue(Path(first['settings']).samefile(local))
         self.assertEqual(shared.read_bytes(), b'{"permissions": {"deny": ["Bash(rm:*)"]}}\n')
         data = json.loads(local.read_text(encoding='utf-8'))
@@ -172,6 +173,25 @@ class InstallerTests(unittest.TestCase):
         status = self.git_status()
         self.assertNotIn('settings.local.json', status)
         self.assertIn('.claude/settings.json', status)
+
+    def test_warns_about_framework_hooks_an_earlier_install_left_in_the_shared_settings(self):
+        shared = self.repo / '.claude' / 'settings.json'
+        shared.parent.mkdir()
+        earlier = {'permissions': {'allow': ['Bash(python tools/task_status.py)']},
+                   'hooks': {'PreToolUse': [{'matcher': 'Bash', 'hooks': [
+                       {'type': 'command', 'timeout': 200,
+                        'command': '"python" "/opt/example/templates/hooks/pretooluse_guard.py"'},
+                       {'type': 'command', 'command': 'lint'}]}]}}
+        shared.write_text(json.dumps(earlier), encoding='utf-8')
+        before = shared.read_bytes()
+        result = installer.install(self.repo)
+        self.assertEqual(len(result['warnings']), 1)
+        self.assertIn('.claude/settings.json', result['warnings'][0])
+        self.assertIn('pretooluse_guard.py', result['warnings'][0])
+        self.assertNotIn('prompt_capture.py', result['warnings'][0])
+        self.assertNotIn('task_status.py', result['warnings'][0])
+        self.assertEqual(shared.read_bytes(), before)
+        self.assertEqual(result['added'], ['PreToolUse', 'UserPromptSubmit', 'Stop', 'UserPromptSubmit (task status)'])
 
     def test_creates_local_settings_when_absent(self):
         result = installer.install(self.repo, prompts=False, readiness=False)
