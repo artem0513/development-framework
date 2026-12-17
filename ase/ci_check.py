@@ -75,11 +75,140 @@ def _added_removed(repo, base, head, path, source=None):
     return added, removed
 
 
+def comment_patterns(repo, base):
+    from .review.hunks import PROJECT_CONFIG_FILE, load_patterns, patterns_from
+    tracked = _base_file(repo, base, PROJECT_CONFIG_FILE)
+    if tracked is not None:
+        return patterns_from(tracked)
+    listed = subprocess.run(['git', '-C', str(repo), 'ls-files', '--error-unmatch', PROJECT_CONFIG_FILE],
+                            capture_output=True, timeout=60).returncode == 0
+    return patterns_from('') if listed else load_patterns(repo)
+
+
+def _blob(repo, revision, path):
+    done = subprocess.run(['git', '-C', str(repo), 'show', revision + ':' + path], capture_output=True, timeout=60)
+    if done.returncode != 0:
+        return None
+    return _text(done.stdout)
+
+
+def _text(data):
+    if b'\0' in data:
+        raise ValueError('binary content')
+    return data.decode('utf-8-sig')
+
+
+def _names(repo, *args):
+    return [path for path in _git(repo, *args).split('\0') if path]
+
+
+def comment_violations(repo, merge_base, stages, patterns, head='HEAD'):
+    from pathlib import Path
+    from .review import comments
+    stage_paths = {'commit': lambda: _names(repo, 'diff', '--name-only', '--no-renames', '-z', merge_base, head),
+                   'index': lambda: _names(repo, 'diff', '--cached', '--name-only', '--no-renames', '-z', 'HEAD'),
+                   'worktree': lambda: _names(repo, 'diff', '--name-only', '--no-renames', '-z'),
+                   'untracked': lambda: _names(repo, 'ls-files', '--others', '--exclude-standard', '-z')}
+    branch_paths = {'index': lambda: _names(repo, 'diff', '--name-only', '--no-renames', '-z', merge_base, 'HEAD'),
+                    'worktree': lambda: _names(repo, 'diff', '--cached', '--name-only', '--no-renames', '-z', merge_base),
+                    'untracked': lambda: _names(repo, 'diff', '--name-only', '--no-renames', '-z', merge_base)}
+    sides = {'commit': (merge_base, head), 'index': ('HEAD', ''), 'worktree': ('', None), 'untracked': (None, None)}
+
+    def read(revision, path):
+        if revision is not None:
+            return _blob(repo, revision, path)
+        target = Path(repo) / path
+        return _text(target.read_bytes()) if target.is_file() else None
+
+    def code(path):
+        return '.' not in path.rsplit('/', 1)[-1] or comments.language(path) is not None or comments.unparsed(path)
+
+    def branch(stage, files):
+        def load():
+            listed, context, unread = {path for path, _, _ in files}, [], set()
+            for path in branch_paths[stage]():
+                if code(path) and path not in listed:
+                    try:
+                        text = read(sides[stage][1], path)
+                    except (ValueError, OSError):
+                        unread.add(path)
+                        text = None
+                    context.append((path, text, text))
+            origins = {}
+            for path, _, _ in [*files, *context]:
+                try:
+                    origins[path] = _blob(repo, merge_base, path)
+                except (ValueError, OSError):
+                    pass
+            return context, {path: text for path, text in origins.items() if path not in unread}
+        return load
+
+    violations, limits = [], []
+    for stage in stages:
+        files = []
+        old, new = sides[stage]
+        changed = [path for path in stage_paths[stage]() if code(path)]
+        for path in changed:
+            try:
+                before = None if old is None else read(old, path)
+                after = read(new, path)
+            except (ValueError, OSError):
+                if comments.language(path) is not None or comments.unparsed(path):
+                    limits.append(path + ' (' + stage + '): comments not checked (not readable as text)')
+                continue
+            files.append((path, before, after))
+        found, missing = comments.added(files, patterns, None if stage == 'commit' else branch(stage, files))
+        violations += [{**row, 'stage': stage} for row in found]
+        limits += [row + ' (' + stage + ')' for row in missing]
+    return violations, limits
+
+
+def comment_finding(violations, limits):
+    from .review.comments import RULE, describe
+    findings = []
+    if violations:
+        findings.append({'level': 'FAIL', 'check': RULE, 'paths': sorted({row['path'] for row in violations}),
+                         'message': 'New code comments; remove each one (no override: the owner allows no new comment '
+                                    'in code, and only the project rules exempt one):',
+                         'violations': [{**row, 'where': describe(row)} for row in violations]})
+    if limits:
+        findings.append({'level': 'INFO', 'check': RULE + '_not_checked', 'paths': sorted(limits),
+                         'message': 'No-new-comments was NOT checked in these files; read them yourself.'})
+    return findings
+
+
 def run(repo, base, head='HEAD', *, max_lines=DEFAULT_MAX_LINES, max_files=DEFAULT_MAX_FILES,
         allow_protected=False, allow_large=False, allow_test_removal=False, allow_test_skip=False):
+    from .review.comments import rules_version
     _git(repo, 'rev-parse', '--verify', base + '^{commit}')
+    merge_base = _git(repo, 'merge-base', base, head).strip()
+    findings, rules = [], None
+    try:
+        patterns = comment_patterns(repo, base)
+        rules = rules_version(patterns)
+        findings += comment_finding(*comment_violations(repo, merge_base, ('commit',), patterns, head))
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        findings.append({'level': 'FAIL', 'check': 'no_new_comments', 'paths': [],
+                         'message': 'The no-new-comments check could not run: ' + str(error)[:400]})
+    files, lines, dependencies = 0, 0, []
+    try:
+        files, lines, dependencies = _checks(
+            repo, base, head, findings, max_lines=max_lines, max_files=max_files, allow_protected=allow_protected,
+            allow_large=allow_large, allow_test_removal=allow_test_removal, allow_test_skip=allow_test_skip)
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        findings.append({'level': 'FAIL', 'check': 'ci_check', 'paths': [],
+                         'message': 'The other merge checks could not run: ' + str(error)[:400]})
+    status = ('FAIL' if any(f['level'] in {'FAIL', 'REVIEW'} for f in findings) else 'PASS')
+    return {'status': status, 'base': base, 'head': head, 'files': files, 'lines': lines,
+            'findings': findings, 'dependency_lines': dependencies[:200],
+            'checked': {'base': _git(repo, 'rev-parse', base + '^{commit}').strip(), 'merge_base': merge_base,
+                        'head': _git(repo, 'rev-parse', head + '^{commit}').strip(), 'rules': rules},
+            'enforcement': 'Binding only when server-side branch protection requires this CI job.'}
+
+
+def _checks(repo, base, head, findings, *, max_lines, max_files, allow_protected, allow_large, allow_test_removal,
+            allow_test_skip):
     files = _diff_files(repo, base, head)
-    findings = []
 
     def add(level, check, message, paths=()):
         findings.append({'level': level, 'check': check, 'message': message, 'paths': sorted(paths)})
@@ -134,16 +263,16 @@ def run(repo, base, head='HEAD', *, max_lines=DEFAULT_MAX_LINES, max_files=DEFAU
         add('INFO', 'dependency_manifest_changes', 'Dependency manifests changed; verify each new package exists and is maintained.',
             {row['manifest'] for row in dependencies})
 
-    status = ('FAIL' if any(f['level'] in {'FAIL', 'REVIEW'} for f in findings) else 'PASS')
-    return {'status': status, 'base': base, 'head': head, 'files': len(files), 'lines': lines,
-            'findings': findings, 'dependency_lines': dependencies[:200],
-            'enforcement': 'Binding only when server-side branch protection requires this CI job.'}
+    return len(files), lines, dependencies
 
 
 def summary_text(result):
     out = [f"ase ci-check: {result['status']} ({result['files']} files, {result['lines']} lines vs {result['base']})"]
     for finding in result['findings']:
         out.append(f"- {finding['level']} {finding['check']}: {finding['message']}")
-        out.extend('    ' + path for path in finding['paths'][:20])
+        if finding.get('violations'):
+            out.extend('    ' + row['where'] + ' [' + row['stage'] + ']' for row in finding['violations'][:50])
+        else:
+            out.extend('    ' + path for path in finding['paths'][:20])
     return '\n'.join(out)
 

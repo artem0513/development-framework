@@ -207,7 +207,19 @@ def finish(store, task_id, base, *, allow_protected=False, allow_large=False, al
                          allow_test_skip=allow_test_skip)
     if check['status'] != 'PASS':
         reasons.extend(f"ci-check {f['level']} {f['check']}: {f['message']}" for f in check['findings']
-                       if f['level'] in {'FAIL', 'REVIEW'})
+                       if f['level'] in {'FAIL', 'REVIEW'} and not f.get('violations'))
+    from .review.comments import PREFIX, describe
+    comment_limits = [path for f in check['findings'] if f['check'] == 'no_new_comments_not_checked' for path in f['paths']]
+    try:
+        uncommitted, missing = ci_check.comment_violations(
+            repo, check['checked']['merge_base'], ('index', 'worktree', 'untracked'), ci_check.comment_patterns(repo, base))
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        uncommitted, missing = [], []
+        reasons.append(PREFIX + 'the uncommitted changes were not checked: ' + str(error)[:300])
+    reasons.extend(PREFIX + describe(row) + ' [' + row['stage'] + ']' for f in check['findings']
+                   for row in f.get('violations') or [])
+    reasons.extend(PREFIX + describe(row) + ' [' + row['stage'] + ', not committed]' for row in uncommitted)
+    comment_limits += missing
     if quick and (check['files'] > QUICK_MAX_FILES or check['lines'] > QUICK_MAX_LINES):
         # The size is what justified skipping the test-adequacy session, so no override waives it.
         reasons.append(f"Quick lane exceeded ({check['files']} files / {check['lines']} lines > {QUICK_MAX_FILES} / "
@@ -248,6 +260,7 @@ def finish(store, task_id, base, *, allow_protected=False, allow_large=False, al
     # What was not checked reaches the owner before a push, not only the gate's JSON. It is listed, never a reason to
     # hold READY: an honest list must cost nothing.
     not_verified = list((gate.get('change_justification') or {}).get('unverified') or [])
+    not_verified += list(dict.fromkeys(gate.get('not_checked', []) + comment_limits))
     report = {'task': task, 'quality_gate': gate, 'usage': task_usage(store, task_id)}
     body = render(report)
     ci_line = f"ci-check against {base} (merge-base {fork[:12]}): {check['status']}"
@@ -308,6 +321,7 @@ def finish(store, task_id, base, *, allow_protected=False, allow_large=False, al
             'override_owner': override_owner, 'needs_owner_review': review, 'owner_asserted': asserted,
             'not_verified': not_verified,
             'approval_provenance': 'owner_asserted' if unverified else 'captured_prompt' if approvals else None,
-            'ci_check': {'status': check['status'], 'findings': check['findings']}, 'dirty': dirty,
+            'ci_check': {'status': check['status'], 'findings': check['findings'], 'checked': check.get('checked')},
+            'dirty': dirty,
             'reasons': reasons, 'pr_body': body, 'write_body_file': write_body,
             'enforcement': 'Local check only; no server-side enforcement is assumed.'}

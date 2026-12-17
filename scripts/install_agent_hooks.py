@@ -17,6 +17,7 @@ accident barrier: server-side branch protection remains the enforcement boundary
 """
 import argparse
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -36,6 +37,10 @@ CLAUDE_SHARED_SETTINGS = Path('.claude') / 'settings.json'
 COPILOT_SETTINGS = Path('.github') / 'copilot' / 'settings.local.json'
 COPILOT_SHELL_MATCHER = 'bash|powershell'
 HOOK_TIMEOUT_SECONDS = 400
+COMMENTS_HELP = ('The Claude guard also runs with --comments: on Bash it denies a git commit that adds a code comment, '
+                 'and a PreToolUse(Write|Edit|MultiEdit|NotebookEdit) entry denies such a write before it happens. '
+                 'Running the installer again updates an earlier guard entry in place.')
+WRITE_MATCHER = 'Write|Edit|MultiEdit|NotebookEdit'
 
 
 def _quote(value):
@@ -46,7 +51,7 @@ def _quote(value):
 
 
 def commands(repo, ci_base=None, python=sys.executable):
-    guard = [_quote(python), _quote(GUARD), '--framework', _quote(ROOT)]
+    guard = [_quote(python), _quote(GUARD), '--framework', _quote(ROOT), '--comments']
     if ci_base:
         guard += ['--ci-base', _quote(ci_base)]
     # Interpreter + script + quoted args only: no cd/&&/env syntax for the hook shell to interpret.
@@ -58,13 +63,20 @@ def readiness_commands(repo, python=sys.executable):
     return tuple(' '.join([_quote(python), _quote(script), '--repo', _quote(repo)]) for script in (STOP_GUARD, TASK_STATUS))
 
 
-def _add(hooks, event, matcher, command):
+def _add(hooks, event, matcher, command, script=None):
     entries = hooks.setdefault(event, [])
-    present = [h for entry in entries for h in entry.get('hooks', []) if h.get('command') == command]
+    present = [h for entry in entries if (entry.get('matcher') or None) == (matcher or None) for h in entry.get('hooks', [])
+               if h.get('command') == command]
     for hook in present:
         hook['timeout'] = max(hook.get('timeout', 0), HOOK_TIMEOUT_SECONDS)
     if present:
         return False
+    for entry in entries:
+        for hook in entry.get('hooks', []):
+            if (entry.get('matcher') or None) == (matcher or None) and script and script in hook.get('command', ''):
+                hook['command'] = command
+                hook['timeout'] = max(hook.get('timeout', 0), HOOK_TIMEOUT_SECONDS)
+                return True
     entry = {'hooks': [{'type': 'command', 'command': command, 'timeout': HOOK_TIMEOUT_SECONDS}]}
     if matcher:
         entry['matcher'] = matcher
@@ -143,10 +155,19 @@ def install(repo, *, ci_base=None, guard=True, prompts=True, python=sys.executab
     if not isinstance(settings, dict) or not isinstance(settings.get('hooks', {}), dict):
         raise SystemExit('Unexpected ' + CLAUDE_SETTINGS.as_posix() + ' shape; integrate hooks manually.')
     hooks = settings.setdefault('hooks', {})
+    shared_commands = _hook_commands(repo / CLAUDE_SHARED_SETTINGS)
+    if ci_base is None:
+        guards = [hook.get('command', '') for entry in hooks.get('PreToolUse', [])
+                  for hook in entry.get('hooks', []) if _quote(GUARD) in hook.get('command', '')]
+        guards += [command for command in shared_commands if GUARD.name in command]
+        bases = [re.search(r'--ci-base "([^"]+)"', command) for command in guards]
+        ci_base = next((match.group(1) for match in bases if match), None)
     guard_command, capture_command = commands(repo, ci_base, python)
     added = []
-    if guard and _add(hooks, 'PreToolUse', 'Bash', guard_command):
+    if guard and _add(hooks, 'PreToolUse', 'Bash', guard_command, _quote(GUARD)):
         added.append('PreToolUse')
+    if guard and _add(hooks, 'PreToolUse', WRITE_MATCHER, guard_command, _quote(GUARD)):
+        added.append('PreToolUse(' + WRITE_MATCHER + ')')
     if prompts and _add(hooks, 'UserPromptSubmit', None, capture_command):
         added.append('UserPromptSubmit')
     stop_command, status_command = readiness_commands(repo, python)
@@ -154,7 +175,6 @@ def install(repo, *, ci_base=None, guard=True, prompts=True, python=sys.executab
         added.append('Stop')
     if readiness and _add(hooks, 'UserPromptSubmit', None, status_command):
         added.append('UserPromptSubmit (task status)')
-    shared_commands = _hook_commands(repo / CLAUDE_SHARED_SETTINGS)
     earlier = [script.name for script in (GUARD, CAPTURE, STOP_GUARD, TASK_STATUS)
                if any(script.name in command for command in shared_commands)]
     warnings = []
@@ -178,7 +198,8 @@ def install(repo, *, ci_base=None, guard=True, prompts=True, python=sys.executab
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     epilog=COMMENTS_HELP)
     parser.add_argument('--repo', type=Path, required=True)
     parser.add_argument('--target', choices=('claude', 'copilot'), default='claude')
     parser.add_argument('--ci-base', help='Run ase ci-check against this base before push/PR, e.g. origin/main')

@@ -703,7 +703,12 @@ class GateService:
         extra = list(open_steps)
         if has_software(task['contract']):
             from .evidence.guarded_additions import approval_blockers
+            from .review.comments import task_blockers
             extra.extend(approval_blockers(tasks, task, stage_id, baseline, source, changed_paths))
+            comment_reasons, comment_limits = task_blockers(self.store, task, baseline, source)
+            extra.extend(comment_reasons)
+            if comment_limits:
+                result['not_checked'] = comment_limits
         lead = lead_service.gate(task_id, stage_id=stage_id)
         result['lead_review'] = lead
         extra.extend('Lead review: ' + reason for reason in lead['blocked_reasons'])

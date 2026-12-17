@@ -207,6 +207,11 @@ class QuickLaneTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'quick lane cannot finish here'):
             start(self.store, task_id='late', request='r', resources=['src'], test_command='pytest', summary='s',
                   user_message_ref='chat:1', base='basebr')
+        from unittest.mock import patch
+        with patch('ase.ci_check._diff_files', side_effect=ValueError('numstat unreadable')), \
+                self.assertRaisesRegex(ValueError, 'could not be measured against basebr: .*numstat unreadable'):
+            start(self.store, task_id='unmeasured', request='r', resources=['src'], test_command='pytest', summary='s',
+                  user_message_ref='chat:1', base='basebr')
 
     def test_required_adequacy_and_lane_cannot_coexist(self):
         base = contract(task_id='t', request='r', resources=['src'], test_command='pytest', source='chat:1', backend='claude')

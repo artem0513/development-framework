@@ -155,7 +155,8 @@ class InstallerTests(unittest.TestCase):
         first = installer.install(self.repo, ci_base='origin/main')
         second = installer.install(self.repo, ci_base='origin/main')
         self.assertEqual((first['added'], second['added']),
-                         (['PreToolUse', 'UserPromptSubmit', 'Stop', 'UserPromptSubmit (task status)'], []))
+                         (['PreToolUse', 'PreToolUse(Write|Edit|MultiEdit|NotebookEdit)', 'UserPromptSubmit', 'Stop',
+                           'UserPromptSubmit (task status)'], []))
         self.assertEqual((first['warnings'], second['warnings']), ([], []))
         self.assertTrue(Path(first['settings']).samefile(local))
         self.assertEqual(shared.read_bytes(), b'{"permissions": {"deny": ["Bash(rm:*)"]}}\n')
@@ -164,9 +165,11 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(data['hooks']['Stop'][0], existing['hooks']['Stop'][0])
         self.assertEqual(len(data['hooks']['Stop']), 2)
         self.assertIn('stop_guard.py', data['hooks']['Stop'][1]['hooks'][0]['command'])
-        self.assertEqual(len(data['hooks']['PreToolUse']), 2)
+        self.assertEqual([entry['matcher'] for entry in data['hooks']['PreToolUse']],
+                         ['Edit', 'Bash', 'Write|Edit|MultiEdit|NotebookEdit'])
         self.assertEqual(data['hooks']['PreToolUse'][0], existing['hooks']['PreToolUse'][0])
         self.assertIn('--ci-base', data['hooks']['PreToolUse'][1]['hooks'][0]['command'])
+        self.assertIn('--framework', data['hooks']['PreToolUse'][2]['hooks'][0]['command'])
         capture = data['hooks']['UserPromptSubmit'][0]['hooks'][0]['command']
         self.assertIn('prompt_capture.py', capture)
         self.assertNotIn('&&', capture)
@@ -191,12 +194,41 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn('prompt_capture.py', result['warnings'][0])
         self.assertNotIn('task_status.py', result['warnings'][0])
         self.assertEqual(shared.read_bytes(), before)
-        self.assertEqual(result['added'], ['PreToolUse', 'UserPromptSubmit', 'Stop', 'UserPromptSubmit (task status)'])
+        self.assertEqual(result['added'], ['PreToolUse', 'PreToolUse(Write|Edit|MultiEdit|NotebookEdit)', 'UserPromptSubmit',
+                                           'Stop', 'UserPromptSubmit (task status)'])
+
+    def test_reinstall_keeps_the_ci_base_of_a_guard_left_in_the_shared_settings(self):
+        shared = self.repo / '.claude' / 'settings.json'
+        shared.parent.mkdir()
+        earlier = {'hooks': {'PreToolUse': [{'matcher': 'Bash', 'hooks': [
+            {'type': 'command', 'command': '"python" "/opt/example/templates/hooks/pretooluse_guard.py" '
+                                           '--framework "/opt/example" --ci-base "origin/trunk"'}]}]}}
+        shared.write_text(json.dumps(earlier), encoding='utf-8')
+        before = shared.read_bytes()
+        result = installer.install(self.repo, prompts=False, readiness=False)
+        data = json.loads((self.repo / '.claude' / 'settings.local.json').read_text(encoding='utf-8'))
+        guards = [entry['hooks'][0]['command'] for entry in data['hooks']['PreToolUse']]
+        self.assertEqual(len(guards), 2)
+        self.assertTrue(all('--ci-base "origin/trunk"' in command for command in guards), guards)
+        self.assertIn('pretooluse_guard.py', result['warnings'][0])
+        self.assertEqual(shared.read_bytes(), before)
+
+    def test_reinstall_prefers_the_local_guard_base_to_the_shared_one(self):
+        installer.install(self.repo, ci_base='origin/main', prompts=False, readiness=False)
+        shared = self.repo / '.claude' / 'settings.json'
+        shared.write_text(json.dumps({'hooks': {'PreToolUse': [{'matcher': 'Bash', 'hooks': [
+            {'type': 'command', 'command': '"python" "/opt/example/templates/hooks/pretooluse_guard.py" '
+                                           '--ci-base "origin/trunk"'}]}]}}), encoding='utf-8')
+        installer.install(self.repo, prompts=False, readiness=False)
+        data = json.loads((self.repo / '.claude' / 'settings.local.json').read_text(encoding='utf-8'))
+        guards = [entry['hooks'][0]['command'] for entry in data['hooks']['PreToolUse']]
+        self.assertEqual(len(guards), 2)
+        self.assertTrue(all('--ci-base "origin/main"' in command for command in guards), guards)
 
     def test_creates_local_settings_when_absent(self):
         result = installer.install(self.repo, prompts=False, readiness=False)
         local = self.repo / '.claude' / 'settings.local.json'
-        self.assertEqual(result['added'], ['PreToolUse'])
+        self.assertEqual(result['added'], ['PreToolUse', 'PreToolUse(Write|Edit|MultiEdit|NotebookEdit)'])
         self.assertEqual(list(json.loads(local.read_text(encoding='utf-8'))['hooks']), ['PreToolUse'])
         self.assertFalse((self.repo / '.claude' / 'settings.json').exists())
         self.assertEqual(self.git_status(), '')
@@ -234,7 +266,7 @@ class InstallerTests(unittest.TestCase):
                                '--repo', str(self.repo), '--no-prompt-capture', '--no-readiness-hooks'],
                               capture_output=True, text=True, cwd=self.repo)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(json.loads(done.stdout)['added'], ['PreToolUse'])
+        self.assertEqual(json.loads(done.stdout)['added'], ['PreToolUse', 'PreToolUse(Write|Edit|MultiEdit|NotebookEdit)'])
         self.assertEqual(self.git_status(), '')
 
     def test_creates_a_missing_info_folder(self):

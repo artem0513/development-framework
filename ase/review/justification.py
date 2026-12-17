@@ -266,14 +266,6 @@ def _search_problems(store, intent, hunk, entry):
     return problems
 
 
-def _comment_problems(store, hunk, entry):
-    """The problem of a hunk that adds code comments, commented-out code included, unless the owner approved them."""
-    if not hunk.get('comments') or _approval_problem(store, entry.get('owner_approval')) is None:
-        return []
-    return ['adds code comments (' + '; '.join(hunk['comments'][:3]) + '): remove them, since the owner allows no new '
-            "comment in code (commented-out code included), or record the owner's approval as owner_approval"]
-
-
 def evidence_problems(store, hunk, entry, current=None, before=None):
     """What the entry's evidence for this hunk lacks: the complete callers of an existing function it changes or of a
     failure line it adds or removes, with the owner's approval where a caller outside the ticket's flow sees another
@@ -567,8 +559,7 @@ def entry_problems(store, intent, entries, hunk, hunks=None):
     """Why this hunk's ledger entry does not justify it ([] when it does). hunks: the whole current diff."""
     entry = entries.get(hunk['id'])
     if entry is None:
-        return (['no ledger entry'] + _structural(hunk) + _search_problems(store, intent, hunk, {})
-                + _comment_problems(store, hunk, {}))
+        return ['no ledger entry'] + _structural(hunk) + _search_problems(store, intent, hunk, {})
     problems = []
     why = entry['why'].strip()
     if len(why) > MAX_WHY_CHARACTERS or FREE_FORM_WHY.fullmatch(why):
@@ -577,7 +568,7 @@ def entry_problems(store, intent, entries, hunk, hunks=None):
         return problems + ['refactoring is done only when the owner asks for it (record that request as a requirement); revert this hunk and name the place as a suggestion in the report']
     if FINDING.match(entry['reason'].strip()):
         return problems + [HELD]
-    problems += _search_problems(store, intent, hunk, entry) + _comment_problems(store, hunk, entry)
+    problems += _search_problems(store, intent, hunk, entry)
     requirements = {row['id']: row for row in intent['requirements']}
     reason, chain, implemented = entry['reason'].strip(), [hunk['id']], None
     while True:
@@ -702,18 +693,10 @@ def ledger_gate(store, contract, task_id, hunks, versions=None):
     return blocked
 
 
-def current_hunks(store, contract, task_id, baseline, source):
-    """(hunks, {path: (before, after)}, problems) of the task's diff against its recorded baseline."""
+def changed_texts(store, baseline, source):
     import subprocess
     from ..evidence.packets import _BaselineBlobs
-    from .hunks import diff_hunks, load_patterns, opaque_hunk, project_enums
-    if not baseline:
-        return [], {}, ['Change justification: source baseline missing; the diff cannot be computed']
-    try:
-        patterns = load_patterns(store.repo)
-    except ValueError as error:
-        return [], {}, ['Change justification: ' + str(error)]
-    blobs, files, opaque = _BaselineBlobs(store.repo, baseline), {}, []
+    blobs, files, unreadable = _BaselineBlobs(store.repo, baseline), {}, []
     changed = sorted(path for path in set(baseline['files']) | set(source['files'])
                      if baseline['files'].get(path) != source['files'].get(path))
     for path in changed:
@@ -728,10 +711,24 @@ def current_hunks(store, contract, task_id, baseline, source):
                 if '\0' in after:
                     raise ValueError('binary content')
         except (ValueError, OSError, UnicodeError, subprocess.SubprocessError):
-            # Binary, non-UTF-8, oversized or unavailable: one opaque hunk that still needs its ledger entry.
-            opaque.append(opaque_hunk(path, before_hash, after_hash, patterns))
+            unreadable.append(path)
             continue
         files[path] = (before, after)
+    return files, unreadable
+
+
+def current_hunks(store, contract, task_id, baseline, source):
+    """(hunks, {path: (before, after)}, problems) of the task's diff against its recorded baseline."""
+    from .hunks import diff_hunks, load_patterns, opaque_hunk, project_enums
+    if not baseline:
+        return [], {}, ['Change justification: source baseline missing; the diff cannot be computed']
+    try:
+        patterns = load_patterns(store.repo)
+    except ValueError as error:
+        return [], {}, ['Change justification: ' + str(error)]
+    files, unreadable = changed_texts(store, baseline, source)
+    # Binary, non-UTF-8, oversized or unavailable: one opaque hunk that still needs its ledger entry.
+    opaque = [opaque_hunk(path, baseline['files'].get(path), source['files'].get(path), patterns) for path in unreadable]
     hunks = diff_hunks([(path, before, after) for path, (before, after) in files.items()], patterns,
                        project_enums(store.repo, patterns, list(source['files'])))
     # A mode-only or line-ending-only change alters the file hash but no line: it is a hunk too.
@@ -801,6 +798,7 @@ def justification_gate(store, contract, task_id, current, baseline, source):
             rejected += sessions.blind_gate(contract, entries, hunks, receipt, store)
         elif purpose == sessions.COMPLEXITY:
             found, report['owner_decided'] = sessions.complexity_gate(receipt, new_things, entries, store)
+            report['rejected_simplifications'] = sessions.rejected_simplifications(receipt)
             rejected += found
         else:
             author_blocked, report['author_questions'] = sessions.author_gate(store, contract, task_id, receipt, entries,

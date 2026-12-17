@@ -161,7 +161,8 @@ class ReadinessInstallTests(unittest.TestCase):
     def test_stop_and_status_hooks_install_once_and_can_be_skipped(self):
         first = installer.install(self.repo)
         second = installer.install(self.repo)
-        self.assertEqual(first['added'], ['PreToolUse', 'UserPromptSubmit', 'Stop', 'UserPromptSubmit (task status)'])
+        self.assertEqual(first['added'], ['PreToolUse', 'PreToolUse(Write|Edit|MultiEdit|NotebookEdit)', 'UserPromptSubmit', 'Stop',
+                                          'UserPromptSubmit (task status)'])
         self.assertEqual(second['added'], [])
         settings = json.loads(next((self.repo / '.claude').glob('settings*.json')).read_text(encoding='utf-8'))
         stop = settings['hooks']['Stop'][0]['hooks'][0]['command']
@@ -172,18 +173,19 @@ class ReadinessInstallTests(unittest.TestCase):
         other = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, other, ignore_errors=True)
         subprocess.run(['git', 'init', '-q', str(other)], check=True)
-        self.assertEqual(installer.install(other, readiness=False)['added'], ['PreToolUse', 'UserPromptSubmit'])
+        self.assertEqual(installer.install(other, readiness=False)['added'], ['PreToolUse', 'PreToolUse(Write|Edit|MultiEdit|NotebookEdit)', 'UserPromptSubmit'])
 
     def test_reinstalling_raises_an_older_hook_timeout(self):
         installer.install(self.repo)
         path = next((self.repo / '.claude').glob('settings*.json'))
         settings = json.loads(path.read_text(encoding='utf-8'))
-        settings['hooks']['PreToolUse'][0]['hooks'][0]['timeout'] = 200
+        for entry in settings['hooks']['PreToolUse']:
+            entry['hooks'][0]['timeout'] = 200
         path.write_text(json.dumps(settings), encoding='utf-8')
         self.assertEqual(installer.install(self.repo)['added'], [])
         settings = json.loads(path.read_text(encoding='utf-8'))
-        self.assertEqual(settings['hooks']['PreToolUse'][0]['hooks'][0]['timeout'], installer.HOOK_TIMEOUT_SECONDS)
-        self.assertEqual(len(settings['hooks']['PreToolUse']), 1)
+        self.assertEqual([entry['hooks'][0]['timeout'] for entry in settings['hooks']['PreToolUse']],
+                         [installer.HOOK_TIMEOUT_SECONDS] * 2)
         copilot = installer.install(self.repo, target='copilot')
         self.assertNotIn('Stop', copilot['added'])
 

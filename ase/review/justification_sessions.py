@@ -77,7 +77,15 @@ INSTRUCTIONS = {
                  'existing settings record, a condition derived from the existing mapping), answer "' + NONE_FOUND + '" '
                  'and say so in reason. List in existing_alternatives any '
                  'hunk that an existing way in the codebase (a sibling endpoint, guard, helper or pattern) does more '
-                 'simply, citing it as path:line. Separately list workarounds: a '
+                 'simply, citing it as path:line. Read the diff as a whole for duplicated rules, repeated traversals or '
+                 'lookups by id, several sources of one state, temporary collections, needless branches, unused '
+                 'parameters and wrappers without a responsibility of their own: such a row names the change in existing '
+                 'and, in reason, the test or trace (path:line) showing that access checks, validation, exact responses, '
+                 'the order of actions and errors, the number of queries, limits, partial failures, transactions and side '
+                 'effects stay. A simpler variant that loses one of them is no alternative: list it in '
+                 'rejected_simplifications with the concrete regression. Every list may stay empty. Separately list '
+                 'workarounds (timers, retries, unagreed fallbacks, swallowed errors, weaker types and disabled checks '
+                 'or tests that hide a fault count): a '
                  'consumer compensating instead of a fix at the source, a flag that compensates for the change\'s own '
                  'side effect, or a symptom patched instead of its cause. Separately list pattern_gaps, asking for each '
                  'hunk: ' + ELSEWHERE + ' ' + IN_PLACE + ' A gap is a value hardcoded or repeated per consumer where the codebase keeps '
@@ -130,6 +138,8 @@ def schema(base, purpose, hunk_ids, requirement_ids, new_things=()):
                                  {'maxItems': len(hunk_ids)})
         fields['pattern_gaps'] = ({'hunk_id': hunk, 'kind': {'type': 'string', 'enum': list(PATTERN_GAPS)},
                                    'pattern': bounded, 'reason': bounded}, {'maxItems': len(hunk_ids)})
+        fields['rejected_simplifications'] = ({'hunk_id': hunk, 'simpler': bounded, 'regression': bounded},
+                                              {'maxItems': len(hunk_ids)})
     for name, (row, limits) in fields.items():
         value['properties'][name] = {'type': 'array', **limits, 'items': {
             'type': 'object', 'properties': row, 'required': list(row), 'additionalProperties': False}}
@@ -224,6 +234,11 @@ def complexity_gate(receipt, new_things, entries=None, store=None):
                 and _approval_problem(store, entry['owner_approval']) is None}
     return ([text for hunk_id, text in rows if hunk_id not in approved],
             [text for hunk_id, text in rows if hunk_id in approved])
+
+
+def rejected_simplifications(receipt):
+    return [str(row.get('hunk_id')) + ': ' + str(row.get('simpler', ''))[:200] + ' would ' + str(row.get('regression', ''))[:200]
+            for row in _payload(receipt).get('rejected_simplifications') or [] if isinstance(row, dict)]
 
 
 def _grounded(store, grounds, requirement_ids, ledger):

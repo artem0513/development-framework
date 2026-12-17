@@ -45,7 +45,11 @@ SHARED_RULES = ('Obey the workspace\'s framework instruction file (AGENTS.md, AG
                 'passes check every one, not only duplicates. A plain internal status or kind value that sibling checks '
                 'already compare inline, with no constant or helper for it, stays inline (never a conversion or an '
                 'external-system code or number). When asked whether something exists, search '
-                'first and answer with the fact. ')
+                'first and answer with the fact. Add no code comment: the runtime finds each one by the language\'s '
+                'syntax and only the project\'s rules exempt one. Before code and before handing over, compare the '
+                'whole PR diff with the simplest correct variant; a simplification keeps access checks, validation, '
+                'responses, order, limits, partial failures and side effects, and no fault hides behind a retry, timer, '
+                'swallowed error, weaker type or disabled test. ')
 READ_ONLY_ROLES = ('ase-ac-verifier', 'ase-code-reviewer')
 READ_ONLY_RULE = 'Stay read-only: do not edit, create or delete files; use the shell only for inspection, tests and ase commands. '
 # Codex custom agents cannot narrow sandbox_mode (the parent session's policy applies), so only the rule above.

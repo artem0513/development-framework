@@ -291,7 +291,7 @@ class PrivateInstallTests(unittest.TestCase):
         from ase.finish import _mentions, FRAMEWORK_TERMS
         self.assertEqual(_mentions('# autonomous sensing pipeline; autonomous-service; import ase', FRAMEWORK_TERMS), [])
         self.install(['claude'])
-        self.feature('app.py', 'import ase  # autonomous sensing\n', 'Add autonomous sensing step')
+        self.feature('app.py', 'import ase\nSTEP = "autonomous sensing"\n', 'Add autonomous sensing step')
         self.assertEqual(self.finish_here()['status'], 'READY')
 
     def test_agent_written_body_outside_the_repository_is_used_and_scanned(self):

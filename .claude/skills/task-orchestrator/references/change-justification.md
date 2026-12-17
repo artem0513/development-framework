@@ -213,10 +213,11 @@ outside the repository or in an ignored folder (it is not part of the diff):
    assembly) without an implements chain is named as such; a new value, member condition, defensive
    clause, task-named shared helper member or block of another language in a string without a
    search record, and one new value or member condition repeated in several consumers, are blocked.
-   So is a code comment a hunk adds, commented-out code included (`comments`, by the comment syntax
-   of the file's language; generated code, tool directives such as build constraints and lint or
-   type pragmas, a test's Arrange/Act/Assert markers and a comment that only moved are left out),
-   unless the entry carries `owner_approval`. So is a hunk that changes an existing function or a
+   A code comment the change adds, commented-out code included, is blocked by the gate's own
+   no-new-comments check, for every software task and whatever the ledger says: comments are found
+   by each language's syntax; generated code, tool directives such as build constraints and lint or
+   type pragmas, a test's Arrange/Act/Assert markers and a comment that was kept, moved or edited in
+   place are left out, and no `owner_approval` lifts it. So is a hunk that changes an existing function or a
    failure line without its `callers`, a callers list or trace that leaves out a place its own search
    finds, a `changed` place without `owner_approval`, and a citation (`path:line` in a trace, a
    search record, a held finding or an author answer) that names no existing line: the gate reruns
@@ -227,7 +228,7 @@ outside the repository or in an ignored folder (it is not part of the diff):
    `signatures`, `definitions`, `error_types`, `messages`, `statuses`, `registrations`,
    `global_handlers`, `new_values`, `member_conditions` (group 1 holds the members),
    `enum_definitions` (group 1 holds the enum type's name), `defensive`, `failure_contract`,
-   `slash_comments`, `hash_comments`, `markup_comments`, `sql_comments`, `test_markers`,
+   `slash_comments`, `hash_comments`, `markup_comments`, `sql_comments`, `template_comments`, `test_markers`,
    `comment_directives`, `embedded_code`, `project_shapes` (an empty list turns a check off; for
    `test_markers` and `comment_directives` it removes the exemption);
    `shared_files`, `helper_files` and `ablation_links` (globs and folders);

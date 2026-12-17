@@ -107,7 +107,9 @@ def prepare_local_edits(controller, task, stage, progress, receipt, authority, p
             raise ValueError('Candidate inputs changed before local edit admission')
         plan = plan_edits(store.repo, stage['scope'], edits, key, resolve_target)
         from .evidence.guarded_additions import candidate_blockers
+        from .review.comments import PREFIX, edit_blockers
         blockers, targets = candidate_blockers(controller.tasks, task, stage['id'], plan, edits)
+        blockers = blockers + edit_blockers(store.repo, plan, edits)
         if blockers:
             from .tasks import proposal_sequence
             sequence = proposal_sequence(store.db, task['task_id'])
@@ -117,6 +119,8 @@ def prepare_local_edits(controller, task, stage, progress, receipt, authority, p
                       f'and get the named additions approved in the stage proposal. Otherwise use {resume} for a '
                       'candidate within the current approval.' if targets else
                       f'{detail}. Restore comparable source or correct the candidate, then {resume}.')
+            if any(reason.startswith(PREFIX) for reason in blockers):
+                action += ' A new code comment is never approved: remove it from the candidate.'
             verdict = {'status': 'BLOCKED', 'blocked_reasons': blockers, 'next_action': action,
                        'awaiting_approval': bool(targets), 'needs_owner_input': bool(targets)}
             if targets:

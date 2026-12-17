@@ -126,3 +126,17 @@ Sketch the minimal solution first. Either of these triggers close scrutiny of th
 
 The finding itself names the specific unrequired hunks, unless a category (a) requirement
 explains the difference.
+
+## Simplification that keeps the contract, and one that does not
+
+- **Bulk upload.** Selected files keep their selection order and a failure of one file does not
+  stop the others; the successful ones go into one notification. Moving the per-file state from
+  parallel lists into one row per file is a useful simplification only when the order A1, B1, A2
+  stays A1, B1, A2 and a failure of B1 still yields one notification naming A1 and A2. Grouping by
+  type (A1, A2, B1) or failing fast at B1 is shorter and wrong.
+- **Attachment checks.** Two handlers look up an attachment limited to the project and the selected
+  item. Extracting that lookup into one method is useful; merging their access checks is not when
+  one guards the project and the other the item, or when the agreed responses differ (403 for one,
+  404 for the other). Keep both checks and both responses.
+- **Already optimal.** When the code already does the least the contract needs, the pass changes
+  nothing and the reviewer reports no simplification; nobody reruns a review to find one.

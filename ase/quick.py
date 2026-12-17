@@ -91,6 +91,9 @@ def start(store, *, task_id, request, resources, test_command, summary, user_mes
         from .repositories import repository_path, task_repository
         repo = repository_path(store.repo, task_repository(store.repo, {'scope': {'resources': list(resources or [])}})['path'])
         size = ci_check.run(repo, base)
+        failed = [f['message'] for f in size['findings'] if f['check'] == 'ci_check']
+        if failed:
+            raise ValueError('The branch could not be measured against ' + base + ': ' + failed[0])
         if size['files'] > QUICK_MAX_FILES or size['lines'] > QUICK_MAX_LINES:
             raise ValueError(f"The branch already differs from {base} by {size['files']} files / {size['lines']} lines; "
                              'the quick lane cannot finish here, use the full path')

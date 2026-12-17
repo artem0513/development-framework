@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from ase.review import ablation, justification, justification_sessions as sessions, tracing
+from ase.review import ablation, comments, justification, justification_sessions as sessions, tracing
 from ase.review.complexity import DEFAULT_PATTERNS as COMPLEXITY_PATTERNS, count
 from ase.review.hunks import CATEGORIES, DEFAULT_PATTERNS, diff_hunks, enum_types, load_patterns, project_enums, revert
 
@@ -1291,7 +1291,7 @@ class EvidenceRecordTests(unittest.TestCase):
 class ConventionCheckTests(unittest.TestCase):
     """Comments, code in another language held in a string, and a change to a project's shape, read from the diff."""
 
-    def test_an_added_code_comment_is_a_problem_unless_the_owner_approved_it(self):
+    def test_an_added_code_comment_is_found_and_no_ledger_approval_lifts_it(self):
         for path, before, after, flagged in (
                 ('src/Orders/OrderService.cs', 'int Total() {\n    return Sum();\n}\n',
                  'int Total() {\n    // Sums the open orders only.\n    return Sum();\n}\n', ['// Sums the open orders only.']),
@@ -1314,9 +1314,11 @@ class ConventionCheckTests(unittest.TestCase):
                 ('src/Orders/Client.cs', 'var a = 1;\n', 'var a = 1;\n#region Paging\n#endregion\n', []),
                 ('scripts/run.py', None, '#!/usr/bin/env python3\nprint(1)\n', []),
                 ('src/count.ts', 'let n = 1;\n', 'let n = 1;\nn--;\n', []),
-                # An existing comment edited with the code it describes is not new, nor one only re-indented.
                 ('src/orders.py', 'def total(orders):\n    # sum of all orders\n    return sum(orders)\n',
-                 'def total(orders):\n    # sum of the open orders\n    return sum(o for o in orders if o.open)\n', []),
+                 'def total(orders):\n    # sum of the open orders\n    return sum(o for o in orders if o.open)\n',
+                 ['# sum of the open orders']),
+                ('src/orders.py', 'def total(orders):\n    # sum of all open orders\n    return sum(orders)\n',
+                 'def total(orders):\n    # sum of open orders\n    return sum(o for o in orders if o.open)\n', []),
                 ('src/orders.py', 'def a():\n    # keep\n    return 1\n', 'def a():\n    if x:\n        # keep\n        return 1\n', []),
                 # Arrange/Act/Assert markers in tests, generated code, documentation and configuration.
                 ('tests/OrderTests.cs', 'void T() {\n}\n', 'void T() {\n    // Arrange\n    var o = new Order();\n'
@@ -1357,31 +1359,28 @@ class ConventionCheckTests(unittest.TestCase):
                 ('internal/migrate/runner.go', 'package migrate\n', 'package migrate\n// runs pending steps\nfunc run() {}\n',
                  ['// runs pending steps'])):
             with self.subTest(path=path, after=after):
+                found, _ = comments.added([(path, before, after)], PATTERNS)
+                self.assertEqual([row['text'] for row in found], flagged)
                 hunk, = hunks_of(before, after, path, PATTERNS)
-                self.assertEqual(hunk['comments'], flagged)
-                found = problems(hunk, IMPLEMENTS)
-                self.assertEqual(any('adds code comments' in item for item in found), bool(flagged), found)
-                if flagged:
-                    self.assertEqual(problems(hunk, {**IMPLEMENTS, 'owner_approval': APPROVAL}), [])
-                    self.assertTrue(any('adds code comments' in item for item in problems(hunk)), 'no ledger entry')
+                approved = problems(hunk, {**IMPLEMENTS, 'owner_approval': APPROVAL})
+                self.assertFalse(any('comment' in item for item in approved), approved)
 
     def test_a_comment_that_only_moved_is_no_new_comment(self):
         method = 'def a():\n    # explains a\n    return 1\n'
         filler = ''.join(f'x{number} = {number}\n' for number in range(20))
-        # Moved below twenty unchanged lines of the same file: two hunks, one removing and one adding the comment.
-        hunks = hunks_of(method + filler, filler + method, 'src/orders.py', PATTERNS)
-        self.assertEqual([line for hunk in hunks for line in hunk['comments']], [])
+
+        def texts(files):
+            return [row['text'] for row in comments.added(files, PATTERNS)[0]]
+        # Moved below twenty unchanged lines of the same file.
+        self.assertEqual(texts([('src/orders.py', method + filler, filler + method)]), [])
         # Moved with its type to another file.
-        hunks = diff_hunks([('src/a.py', method + 'b = 2\n', 'b = 2\n'), ('src/moved.py', None, method)], PATTERNS)
-        self.assertEqual([line for hunk in hunks for line in hunk['comments']], [])
+        self.assertEqual(texts([('src/a.py', method + 'b = 2\n', 'b = 2\n'), ('src/moved.py', None, method)]), [])
         # A line removed from documentation is no comment that moved.
-        hunks = diff_hunks([('README.md', '# Usage\nRun it.\n', 'Run it.\n'),
-                            ('scripts/run.py', 'x = 1\n', 'x = 1\n# Usage\ny = 2\n')], PATTERNS)
-        self.assertEqual([line for hunk in hunks for line in hunk['comments']], ['# Usage'])
+        self.assertEqual(texts([('README.md', '# Usage\nRun it.\n', 'Run it.\n'),
+                                ('scripts/run.py', 'x = 1\n', 'x = 1\n# Usage\ny = 2\n')]), ['# Usage'])
         # A new comment beside a moved one is still new.
-        hunks = diff_hunks([('src/a.py', method + 'b = 2\n', 'b = 2\n'),
-                            ('src/moved.py', None, method + '# a new note\n')], PATTERNS)
-        self.assertEqual([line for hunk in hunks for line in hunk['comments']], ['# a new note'])
+        self.assertEqual(texts([('src/a.py', method + 'b = 2\n', 'b = 2\n'),
+                                ('src/moved.py', None, method + '# a new note\n')]), ['# a new note'])
 
     def test_a_project_can_turn_a_convention_check_off(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -1389,8 +1388,10 @@ class ConventionCheckTests(unittest.TestCase):
             config.parent.mkdir()
             config.write_text('[change_justification]\nhash_comments = []\nembedded_code = []\n', encoding='utf-8')
             patterns = load_patterns(folder)
-            hunk, = hunks_of('x = 1\n', 'x = 1\n# why x\nSQL = """\nSELECT a\nFROM b\n"""\n', patterns=patterns)
-            self.assertEqual((hunk['comments'], hunk['embedded_code']), ([], []))
+            after = 'x = 1\n# why x\nSQL = """\nSELECT a\nFROM b\n"""\n'
+            hunk, = hunks_of('x = 1\n', after, patterns=patterns)
+            self.assertEqual((comments.added([('src/feature.py', 'x = 1\n', after)], patterns), hunk['embedded_code']),
+                             (([], []), []))
 
     def test_code_in_another_language_held_in_a_string_needs_a_search_record(self):
         query = ('public Task<int> Count() => _db.QueryAsync<int>(@"\n    SELECT COUNT(*)\n    FROM Orders\n'
@@ -1590,7 +1591,8 @@ PROVIDER = test_review_packet.PROVIDER.replace(
     "   'reason': 'Scripted protocol fixture, not a semantic check.'} for name in request['handoff']['evidence_lists']]\n"
     " if purpose == 'complexity_review':\n"
     "  payload.update(existing_mechanisms=[{'item': n + 1, 'existing': 'none found', 'reason': 'searched'}\n"
-    "   for n in range(len(request['handoff']['new_things']))], existing_alternatives=[], workarounds=[], pattern_gaps=[])\n")
+    "   for n in range(len(request['handoff']['new_things']))], existing_alternatives=[], workarounds=[], pattern_gaps=[],\n"
+    "   rejected_simplifications=[])\n")
 # Review format v2 replies; the ticket-author view also lists what it could not verify.
 NOTING_PROVIDER = PROVIDER + (
     " payload.update(inspected=['src/svc'], limits=[], unverified_material=(\n"
