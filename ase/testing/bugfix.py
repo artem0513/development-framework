@@ -4,7 +4,7 @@ import hashlib
 from pathlib import PurePosixPath, PureWindowsPath
 import subprocess
 
-from ..profiles import COMMAND_KINDS, stage_evidence_specs, stage_profile
+from ..profiles import COMMAND_KINDS, is_recorded, stage_evidence_specs, stage_profile
 from ..native_paths import logical_path, state_io
 from ..state import hash_value, identifier, read_record, text
 
@@ -80,7 +80,7 @@ def validate_contract(contract,checks=None):
         if not required(contract,stage['id']):
             continue
         commands=[spec for spec in stage_evidence_specs(contract,contract['evidence'] if checks is None else checks,stage['id'])
-                  if spec.get('kind') in COMMAND_KINDS]
+                  if spec.get('kind') in COMMAND_KINDS and not is_recorded(spec)]
         quiet=[spec for spec in commands if quiet_unittest(spec['argv'])]
         # A quiet suite is fine beside a verbose unittest/pytest check; lint or build commands prove no test case.
         if quiet and not any(not quiet_unittest(spec['argv']) and _per_case_runner(spec['argv']) for spec in commands):

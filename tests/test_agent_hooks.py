@@ -11,6 +11,8 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from scripts import install_agent_hooks as installer
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -22,12 +24,11 @@ def _load(name, path):
 
 
 guard = _load('pretooluse_guard', ROOT / 'templates/hooks/pretooluse_guard.py')
-installer = _load('install_agent_hooks', ROOT / 'scripts/install_agent_hooks.py')
 
 
 class GuardTests(unittest.TestCase):
     def decide(self, command, branch='feature/x', ci_base=None):
-        with patch.object(guard, '_current_branch', return_value=branch):
+        with patch.object(guard, '_current_branch', return_value=branch), patch.object(guard, '_readiness', return_value=None):
             return guard.check(command, '.', ci_base)
 
     def test_denies_default_branch_force_and_bypass(self):
@@ -85,7 +86,7 @@ class GuardTests(unittest.TestCase):
 
     def test_powershell_commands_use_powershell_escaping(self):
         def decide(command, branch='feature/x'):
-            with patch.object(guard, '_current_branch', return_value=branch):
+            with patch.object(guard, '_current_branch', return_value=branch), patch.object(guard, '_readiness', return_value=None):
                 return guard.check(command, '.', powershell=True)
         for command in ('git push `\n  origin main', 'git push `\n  --force origin feature/x',
                         'git push `\r\n  origin main', 'Write-Output "$(git push origin "main")"',
@@ -138,22 +139,100 @@ class InstallerTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.repo, ignore_errors=True)
         subprocess.run(['git', 'init', '-q', str(self.repo)], check=True)
 
-    def test_installs_into_project_settings_preserving_existing_hooks_once(self):
-        settings = self.repo / '.claude' / 'settings.json'
-        settings.parent.mkdir()
-        existing = {'permissions': {'allow': ['Bash(ls)']},
-                    'hooks': {'PreToolUse': [{'matcher': 'Edit', 'hooks': [{'type': 'command', 'command': 'lint'}]}]}}
-        settings.write_text(json.dumps(existing), encoding='utf-8')
+    def git_status(self):
+        return subprocess.run(['git', '-C', str(self.repo), 'status', '--porcelain', '--untracked-files=all'],
+                              capture_output=True, text=True, check=True).stdout
+
+    def test_merges_into_local_settings_keeping_user_keys_and_shared_file(self):
+        shared = self.repo / '.claude' / 'settings.json'
+        local = self.repo / '.claude' / 'settings.local.json'
+        shared.parent.mkdir()
+        shared.write_bytes(b'{"permissions": {"deny": ["Bash(rm:*)"]}}\n')
+        existing = {'permissions': {'allow': ['Bash(ls)']}, 'env': {'EXAMPLE_FLAG': '1'},
+                    'hooks': {'PreToolUse': [{'matcher': 'Edit', 'hooks': [{'type': 'command', 'command': 'lint'}]}],
+                              'Stop': [{'hooks': [{'type': 'command', 'command': 'notify'}]}]}}
+        local.write_text(json.dumps(existing), encoding='utf-8')
         first = installer.install(self.repo, ci_base='origin/main')
         second = installer.install(self.repo, ci_base='origin/main')
-        self.assertEqual((first['added'], second['added']), (['PreToolUse', 'UserPromptSubmit'], []))
-        data = json.loads(settings.read_text(encoding='utf-8'))
-        self.assertEqual(data['permissions'], existing['permissions'])
+        self.assertEqual((first['added'], second['added']),
+                         (['PreToolUse', 'UserPromptSubmit', 'Stop', 'UserPromptSubmit (task status)'], []))
+        self.assertTrue(Path(first['settings']).samefile(local))
+        self.assertEqual(shared.read_bytes(), b'{"permissions": {"deny": ["Bash(rm:*)"]}}\n')
+        data = json.loads(local.read_text(encoding='utf-8'))
+        self.assertEqual((data['permissions'], data['env']), (existing['permissions'], existing['env']))
+        self.assertEqual(data['hooks']['Stop'][0], existing['hooks']['Stop'][0])
+        self.assertEqual(len(data['hooks']['Stop']), 2)
+        self.assertIn('stop_guard.py', data['hooks']['Stop'][1]['hooks'][0]['command'])
         self.assertEqual(len(data['hooks']['PreToolUse']), 2)
+        self.assertEqual(data['hooks']['PreToolUse'][0], existing['hooks']['PreToolUse'][0])
         self.assertIn('--ci-base', data['hooks']['PreToolUse'][1]['hooks'][0]['command'])
         capture = data['hooks']['UserPromptSubmit'][0]['hooks'][0]['command']
         self.assertIn('prompt_capture.py', capture)
         self.assertNotIn('&&', capture)
+        status = self.git_status()
+        self.assertNotIn('settings.local.json', status)
+        self.assertIn('.claude/settings.json', status)
+
+    def test_creates_local_settings_when_absent(self):
+        result = installer.install(self.repo, prompts=False, readiness=False)
+        local = self.repo / '.claude' / 'settings.local.json'
+        self.assertEqual(result['added'], ['PreToolUse'])
+        self.assertEqual(list(json.loads(local.read_text(encoding='utf-8'))['hooks']), ['PreToolUse'])
+        self.assertFalse((self.repo / '.claude' / 'settings.json').exists())
+        self.assertEqual(self.git_status(), '')
+
+    def test_refuses_a_tracked_local_settings_file_without_writing(self):
+        local = self.repo / '.claude' / 'settings.local.json'
+        local.parent.mkdir()
+        local.write_bytes(b'{}')
+        subprocess.run(['git', '-C', str(self.repo), 'add', '.claude/settings.local.json'], check=True)
+        with self.assertRaisesRegex(ValueError, 'already tracked'):
+            installer.install(self.repo)
+        self.assertEqual(local.read_bytes(), b'{}')
+
+    def test_keeps_an_earlier_private_block(self):
+        from ase.project_local import PRIVATE_BEGIN, PRIVATE_END
+        exclude = self.repo / '.git' / 'info' / 'exclude'
+        exclude.parent.mkdir(exist_ok=True)
+        exclude.write_text('\n'.join([PRIVATE_BEGIN, '/.devframework/', PRIVATE_END]) + '\n', encoding='utf-8')
+        (self.repo / '.devframework').mkdir()
+        (self.repo / '.devframework' / 'config.toml').write_text('', encoding='utf-8')
+        installer.install(self.repo)
+        text = exclude.read_text(encoding='utf-8')
+        self.assertEqual(text.count(PRIVATE_BEGIN), 1)
+        self.assertIn('/.devframework/\n/.claude/settings.local.json\n' + PRIVATE_END, text)
+        self.assertEqual(self.git_status(), '')
+
+    def test_a_negating_ignore_rule_stops_before_the_settings_are_written(self):
+        (self.repo / '.gitignore').write_text('!/.claude/settings.local.json\n', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'would show framework files'):
+            installer.install(self.repo)
+        self.assertFalse((self.repo / '.claude' / 'settings.local.json').exists())
+
+    def test_runs_as_a_script(self):
+        done = subprocess.run([sys.executable, '-B', str(ROOT / 'scripts' / 'install_agent_hooks.py'),
+                               '--repo', str(self.repo), '--no-prompt-capture', '--no-readiness-hooks'],
+                              capture_output=True, text=True, cwd=self.repo)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)['added'], ['PreToolUse'])
+        self.assertEqual(self.git_status(), '')
+
+    def test_creates_a_missing_info_folder(self):
+        repo = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, repo, ignore_errors=True)
+        subprocess.run(['git', 'init', '-q', '--template=', str(repo)], check=True)
+        self.assertFalse((repo / '.git' / 'info').exists())
+        installer.install(repo, prompts=False)
+        self.assertIn('/.claude/settings.local.json', (repo / '.git' / 'info' / 'exclude').read_text(encoding='utf-8'))
+
+    def test_framework_source_gets_no_exclude_entry(self):
+        exclude = self.repo / '.git' / 'info' / 'exclude'
+        before = exclude.read_bytes() if exclude.exists() else None
+        with patch.object(installer, 'is_framework_source', return_value=True):
+            result = installer.install(self.repo)
+        self.assertIsNone(result['git_exclude'])
+        self.assertEqual(exclude.read_bytes() if exclude.exists() else None, before)
+        self.assertTrue((self.repo / '.claude' / 'settings.local.json').is_file())
 
     def test_copilot_target_writes_shell_free_local_settings_once(self):
         settings = self.repo / '.github' / 'copilot' / 'settings.local.json'
@@ -175,7 +254,13 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(capture_entry['args'], [str(installer.CAPTURE), '--repo', str(self.repo.resolve())])
         self.assertFalse({'command', 'bash', 'powershell'} & (set(guard_entry) | set(capture_entry)))
         installer.install(self.repo)
-        self.assertIn('.claude/settings.json', installer.install(self.repo, target='copilot')['warnings'][0])
+        warning = installer.install(self.repo, target='copilot')['warnings'][0]
+        self.assertIn('.claude/settings.local.json', warning)
+        self.assertNotIn('.claude/settings.json', warning)
+        earlier = (self.repo / '.claude' / 'settings.local.json').read_text(encoding='utf-8')
+        (self.repo / '.claude' / 'settings.json').write_text(earlier, encoding='utf-8')
+        self.assertIn('.claude/settings.local.json and .claude/settings.json',
+                      installer.install(self.repo, target='copilot')['warnings'][0])
         (self.repo / '.gitignore').unlink()
         self.assertIn('not ignored', installer.install(self.repo, target='copilot')['warnings'][-1])
 

@@ -1,7 +1,8 @@
 """PreToolUse guard for shell commands (Claude Code `Bash`, Copilot `bash`/`powershell`): a local accident barrier, not a security boundary.
 
 Denies pushes to the default branch, force pushes, --no-verify, `gh pr merge` and disabling
-branch protection. With --ci-base REF it also runs `ase ci-check` before `git push` and
+branch protection, and takes no PR out of Draft (`gh pr ready`, a non-draft `gh pr create`, `az repos pr`)
+while `ase task open-items` lists open items. With --ci-base REF it also runs `ase ci-check` before `git push` and
 `gh pr create`: FAIL findings deny, owner-review findings are reported. An agent with shell access
 can still bypass any local hook; server-side branch protection is the real enforcement.
 """
@@ -18,6 +19,9 @@ POWERSHELL_EXECUTABLES = {'pwsh', 'powershell'}
 POWERSHELL_ESCAPE = '`'
 COPILOT_POWERSHELL_TOOL = 'powershell'
 COPILOT_SHELL_TOOLS = {'bash', COPILOT_POWERSHELL_TOOL}
+DRAFT_FALSE_VALUES = {'false', 'no', 'off', '0'}
+READINESS_TIMEOUT_SECONDS = 180
+READINESS_SUMMARY_LINES = 40
 
 
 def _emit(decision):
@@ -110,6 +114,70 @@ def _git_words(words):
     return ['git', *words[i:]]
 
 
+def _gh_draft(rest):
+    for word in rest:
+        name, separator, value = word.partition('=')
+        if name in {'-d', '--draft'}:
+            return value.lower() not in DRAFT_FALSE_VALUES if separator else True
+    return False
+
+
+def _az_draft(rest):
+    for index, word in enumerate(rest):
+        name, separator, value = word.partition('=')
+        if name == '--draft':
+            if not separator:
+                following = rest[index + 1] if index + 1 < len(rest) else ''
+                value = following if following and not following.startswith('-') else 'true'
+            return value.lower() not in DRAFT_FALSE_VALUES
+    return None
+
+
+def _leaves_draft(tool, verb, rest):
+    if tool == 'gh' and verb == 'pr' and rest[:1] == ['ready']:
+        return '--undo' not in rest
+    if tool == 'gh' and verb == 'pr' and rest[:1] == ['create']:
+        return not _gh_draft(rest)
+    if tool == 'gh' and verb == 'api':
+        return any('markPullRequestReadyForReview' in word for word in rest)
+    if tool == 'az' and verb == 'repos' and rest[:1] == ['pr'] and rest[1:2] in (['create'], ['update']):
+        draft = _az_draft(rest[2:])
+        return draft is not True if rest[1] == 'create' else draft is False
+    return False
+
+
+def _project_root(cwd):
+    root = os.environ.get('CLAUDE_PROJECT_DIR')
+    if root:
+        return root
+    done = subprocess.run(['git', 'rev-parse', '--show-toplevel'], cwd=cwd, capture_output=True, text=True)
+    return done.stdout.strip() if done.returncode == 0 and done.stdout.strip() else cwd
+
+
+def _readiness(cwd, framework):
+    env = {**os.environ, 'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8'}
+    if framework:
+        env['PYTHONPATH'] = framework + os.pathsep + env.get('PYTHONPATH', '')
+    try:
+        done = subprocess.run([sys.executable, '-m', 'ase', '--repo', _project_root(cwd), 'task', 'open-items'],
+                              cwd=cwd, capture_output=True, env=env, timeout=READINESS_TIMEOUT_SECONDS)
+    except (OSError, subprocess.SubprocessError) as error:
+        return 'deny', ('ase task open-items did not finish (' + type(error).__name__ + '); a PR leaves Draft only '
+                        'when the managed task is done.')
+    try:
+        result = json.loads(done.stdout.decode('utf-8'))
+    except ValueError:
+        result = {}
+    status = result.get('status') if isinstance(result, dict) else None
+    if status == 'READY':
+        return None
+    if status != 'NOT_READY':
+        return 'deny', ('ase task open-items could not check the managed task, so the PR stays in Draft: '
+                        + (done.stdout + done.stderr).decode('utf-8', 'replace')[-1500:])
+    return 'deny', ('The PR stays in Draft until the managed task is done (`ase task open-items`):\n'
+                    + '\n'.join(result.get('summary', [])[:READINESS_SUMMARY_LINES]))
+
+
 def check(command, cwd, ci_base=None, framework=None, depth=0, powershell=False):
     """Return ('deny'|'warn', message) or None."""
     for words in _segments(command, powershell):
@@ -144,6 +212,10 @@ def check(command, cwd, ci_base=None, framework=None, depth=0, powershell=False)
                 return 'deny', 'Pushing to the default branch needs explicit owner approval.'
             if ci_base:
                 return _ci(cwd, ci_base, framework)
+        if _leaves_draft(tool, verb, rest):
+            readiness = _readiness(cwd, framework)
+            if readiness:
+                return readiness
         if tool == 'gh' and verb == 'pr' and rest[:1] == ['merge']:
             return 'deny', 'Merging a PR needs explicit owner approval.'
         if tool == 'gh' and verb == 'pr' and rest[:1] == ['create'] and ci_base:

@@ -2,7 +2,7 @@
 import hashlib
 import uuid
 from ..gates import source_snapshot, stage_checks
-from ..profiles import validate_evidence_spec
+from ..profiles import is_recorded, validate_evidence_spec
 from ..projects import _safe_state
 from ..native_paths import state_io
 from ..state import transaction, hash_value, read_record
@@ -137,7 +137,7 @@ class CheckService:
                 elif stage_id is not None:
                     raise ValueError("Check access or scope exceeds the explicitly selected approved stage")
         for raw in plan["checks"]:
-            if raw["id"] not in check_stages:
+            if raw["id"] not in check_stages or is_recorded(raw):
                 continue
             actual_stage = check_stages[raw["id"]]
             context.tasks.require_approval(task_id, actual_stage, allow_terminal=task["state"] == "COMPLETED")

@@ -1,12 +1,13 @@
 """Versioned task intent, explicit approval, and bounded execution plans."""
 import copy
 import json
+import re
 import uuid
 
 from .state import append_event, encode, hash_value, identifier, read_record, text, transaction, write_record
 from .adapters import API_BACKENDS
 from .store import now
-from .profiles import stage_profile, validate_access, validate_evidence_spec, validate_mixed_mapping, stage_evidence_specs, has_software, validate_scope_effects
+from .profiles import RECORDED_KINDS, stage_profile, validate_access, validate_evidence_spec, validate_mixed_mapping, stage_evidence_specs, has_software, validate_scope_effects
 from .projects import _safe_state
 
 
@@ -15,6 +16,9 @@ STATES = {"DRAFT", "RESEARCHING", "AWAITING_APPROVAL", "READY", "EXECUTING", "VA
 # States a task never leaves (transition rejects reopening them).
 TERMINAL_STATES = frozenset({"COMPLETED", "CANCELLED"})
 PROFILES = {"software", "infrastructure", "document", "research", "mixed"}
+E2E_WORDING = re.compile(r"\be2e\b|\bend[- ]to[- ]end\b|сквозн", re.IGNORECASE)
+PROPOSAL_STEP_LIMIT = 50
+TRACKED_STEPS_FIELD = "plan_steps_tracked"
 # Optional design-review fields: scope fence, preserved behaviour, rejected options, way back.
 DESIGN_FIELDS = ("non_goals", "unchanged_behavior", "alternatives", "rollback")
 
@@ -93,6 +97,10 @@ def record_baseline(store, task_id, contract, *, kind="baseline"):
 
 
 def _validate_design_fields(proposal):
+    steps = proposal.get("steps", [])
+    if (not isinstance(steps, list) or len(steps) > PROPOSAL_STEP_LIMIT
+            or not all(isinstance(step, str) and step.strip() for step in steps)):
+        raise ValueError("Proposal steps must be a list of non-empty strings; each becomes a tracked plan step")
     for name in ("non_goals", "unchanged_behavior"):
         value = proposal.get(name, [])
         if not isinstance(value, list) or len(value) > 50 or not all(isinstance(v, str) and v.strip() for v in value):
@@ -426,6 +434,12 @@ def validate_contract_v2(value):
         refs = ac.get("evidence_ids", ac.get("commands", []))
         if not isinstance(refs, list) or not set(refs).issubset(check_ids) or (ac.get("mandatory", True) and not refs):
             raise ValueError("Mandatory AC requires known evidence IDs")
+        if E2E_WORDING.search(ac["expected"]) and not any(spec.get("kind") in RECORDED_KINDS
+                                                         for spec in checks if spec["id"] in refs):
+            raise ValueError("Acceptance criterion " + str(ac.get("id")) + " asks for an end-to-end result; link an e2e "
+                             "evidence that lists its clauses, not unit or component checks"
+                             + ("; the quick lane cannot carry one, so use the full path (`ase task create`)"
+                                if c.get("lane") == "quick" else ""))
         ac["evidence_ids"] = refs
     stages = c.get("stages")
     stage_ids = _unique(stages, "stages")
@@ -966,7 +980,7 @@ class TaskService:
                 approval = {"proposal_hash": proposal_hash, "contract_hash": task["contract_hash"],
                             "approved_stage_ids": sorted(active_stages | stage_ids),
                             "user_message_ref": user_message_ref, "approved_at_utc": now(),
-                            "provenance": "captured_prompt" if verified else "owner_asserted"}
+                            "provenance": "captured_prompt" if verified else "owner_asserted", TRACKED_STEPS_FIELD: True}
                 if active_stages - stage_ids:
                     approval["earlier_stage_grants"] = {stage_id: carried.get(stage_id, revision)
                                                         for stage_id in active_stages - stage_ids}

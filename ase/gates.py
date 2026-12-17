@@ -33,7 +33,8 @@ def evaluate_gate(contract, current, receipts, judgments):
         if check.get("source_changed_during_checks"):
             rejected.append("Source changed during checks")
     specs = current.get("checks", contract.get("evidence", []))
-    profile = evaluate_contract_profiles(contract, specs, check.get("results", []), stage_id=current.get("stage_id"))
+    profile = evaluate_contract_profiles(contract, specs, check.get("results", []), stage_id=current.get("stage_id"),
+                                         recorded=current.get("recorded_evidence"))
     rejected.extend(profile["rejected_reasons"])
     blocked.extend(profile["blocked_reasons"])
     expected_bindings = {"fingerprint": current.get("fingerprint"), "contract_sha256": current.get("contract_hash"),
@@ -204,7 +205,12 @@ def verification_context_hash(store, contract, task_id, stage_id=None, *, _inclu
                 and ledger._same_scope(operation, intent)]
             actions.append({"stage_id": stage["id"], "action_id": action["id"],
                 "proof_sha256": hash_value(sorted(matches, key=lambda item: item["action_id"]))})
-    return hash_value({"version": 1, "stage_id": stage_id, "actions": actions})
+    from .obligations import context_binding
+    recorded = context_binding(store, task_id)
+    context = {"version": 1, "stage_id": stage_id, "actions": actions}
+    if recorded is not None:
+        context["recorded_evidence_sha256"] = recorded
+    return hash_value(context)
 
 
 def verification_context_hashes(store, contract, task_id, stage_id=None):
@@ -689,10 +695,12 @@ class GateService:
         from .findings import Findings
         findings = Findings(self.store)
         current["finding_dispositions"] = findings.current(task_id)
+        from .obligations import gate_view
+        current["recorded_evidence"], open_steps = gate_view(self.store, task, current["checks"], stage_id)
         result = evaluate_gate(task["contract"], current, receipts, [])
         result['test_adequacy_sha256']=current['test_adequacy_sha256']
         result['lead_review_sha256'] = current['lead_review_sha256']
-        extra = []
+        extra = list(open_steps)
         if has_software(task['contract']):
             from .evidence.guarded_additions import approval_blockers
             extra.extend(approval_blockers(tasks, task, stage_id, baseline, source, changed_paths))

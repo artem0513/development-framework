@@ -568,6 +568,10 @@ class PacketService:
                            ("actual_checks", check_metadata)):
             content = encode(data)
             files.append({"path": "_ase_context/" + name + ".json", "content": content, "sha256": hashlib.sha256(content.encode()).hexdigest()})
+        from ..obligations import packet_files
+        recorded_files, recorded_missing = packet_files(context.store, task_id)
+        files.extend(recorded_files)
+        missing.extend(recorded_missing)
         for result in (check or {}).get("results", []):
             if result.get("log"):
                 try:

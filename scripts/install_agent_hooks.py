@@ -1,15 +1,18 @@
-"""Install opt-in agent hooks into ONE project: Claude Code `.claude/settings.json` or, with
-`--target copilot`, the local Copilot settings `.github/copilot/settings.local.json`.
+"""Install opt-in agent hooks into ONE project: Claude Code's personal `.claude/settings.local.json` or,
+with `--target copilot`, the local Copilot settings `.github/copilot/settings.local.json`.
 
 - PreToolUse (Claude `Bash`, Copilot `bash|powershell`): pretooluse_guard.py denies default-branch/force pushes,
   --no-verify and PR merges; with --ci-base it runs `ase ci-check` before push/PR creation.
 - UserPromptSubmit / userPromptSubmitted: prompt_capture.py (`ase prompt capture`) records each owner prompt so
   approvals can cite `prompt:<id>`.
+- Claude only: Stop runs stop_guard.py, which blocks a reply that claims completion while `ase task open-items`
+  lists open items; a second UserPromptSubmit entry, task_status.py, adds that live status to each prompt.
 
-User-level settings are never touched. Existing project hooks are preserved; an entry that
-already runs the same command is not added twice. Copilot entries use exec/args, so no shell
-parses the paths. Hooks are an accident barrier: server-side branch protection remains the
-enforcement boundary.
+The team's shared `.claude/settings.json` and user-level settings are never touched. Existing keys
+and hooks are preserved; an entry that already runs the same command is not added twice. Outside
+the framework's own repository the Claude file is listed in .git/info/exclude, like every other
+private framework file. Copilot entries use exec/args, so no shell parses the paths. Hooks are an
+accident barrier: server-side branch protection remains the enforcement boundary.
 """
 import argparse
 import json
@@ -17,13 +20,21 @@ import subprocess
 import sys
 from pathlib import Path
 
+try:
+    from .install import git_top, private_exclude, check_ignored, is_framework_source
+except ImportError:
+    from install import git_top, private_exclude, check_ignored, is_framework_source
+
 ROOT = Path(__file__).resolve().parents[1]
 GUARD = ROOT / 'templates' / 'hooks' / 'pretooluse_guard.py'
 CAPTURE = ROOT / 'templates' / 'hooks' / 'prompt_capture.py'
-CLAUDE_SETTINGS = Path('.claude') / 'settings.json'
+STOP_GUARD = ROOT / 'templates' / 'hooks' / 'stop_guard.py'
+TASK_STATUS = ROOT / 'templates' / 'hooks' / 'task_status.py'
+CLAUDE_SETTINGS = Path('.claude') / 'settings.local.json'
+CLAUDE_SHARED_SETTINGS = Path('.claude') / 'settings.json'
 COPILOT_SETTINGS = Path('.github') / 'copilot' / 'settings.local.json'
 COPILOT_SHELL_MATCHER = 'bash|powershell'
-HOOK_TIMEOUT_SECONDS = 200
+HOOK_TIMEOUT_SECONDS = 400
 
 
 def _quote(value):
@@ -42,9 +53,16 @@ def commands(repo, ci_base=None, python=sys.executable):
     return ' '.join(guard), ' '.join(capture)
 
 
+def readiness_commands(repo, python=sys.executable):
+    return tuple(' '.join([_quote(python), _quote(script), '--repo', _quote(repo)]) for script in (STOP_GUARD, TASK_STATUS))
+
+
 def _add(hooks, event, matcher, command):
     entries = hooks.setdefault(event, [])
-    if any(h.get('command') == command for entry in entries for h in entry.get('hooks', [])):
+    present = [h for entry in entries for h in entry.get('hooks', []) if h.get('command') == command]
+    for hook in present:
+        hook['timeout'] = max(hook.get('timeout', 0), HOOK_TIMEOUT_SECONDS)
+    if present:
         return False
     entry = {'hooks': [{'type': 'command', 'command': command, 'timeout': HOOK_TIMEOUT_SECONDS}]}
     if matcher:
@@ -63,7 +81,10 @@ def build_copilot_entries(repo, ci_base=None, python=sys.executable):
 
 def _add_copilot(hooks, event, entry):
     entries = hooks.setdefault(event, [])
-    if any(e.get('exec') == entry['exec'] and e.get('args') == entry['args'] for e in entries if isinstance(e, dict)):
+    present = [e for e in entries if isinstance(e, dict) and e.get('exec') == entry['exec'] and e.get('args') == entry['args']]
+    for hook in present:
+        hook['timeoutSec'] = max(hook.get('timeoutSec', 0), HOOK_TIMEOUT_SECONDS)
+    if present:
         return False
     entries.append(entry)
     return True
@@ -83,10 +104,11 @@ def _install_copilot(repo, *, ci_base, guard, prompts, python):
         added.append('userPromptSubmitted')
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    claude = repo / CLAUDE_SETTINGS
+    claude = [name.as_posix() for name in (CLAUDE_SETTINGS, CLAUDE_SHARED_SETTINGS) if (repo / name).exists()
+              and any(script.name in (repo / name).read_text(encoding='utf-8-sig') for script in (GUARD, CAPTURE))]
     warnings = []
-    if claude.exists() and any(script.name in claude.read_text(encoding='utf-8-sig') for script in (GUARD, CAPTURE)):
-        warnings.append('Copilot also runs the hook entries in ' + CLAUDE_SETTINGS.as_posix() + ': each push check '
+    if claude:
+        warnings.append('Copilot also runs the hook entries in ' + ' and '.join(claude) + ': each push check '
                         'and prompt capture runs twice, and on Windows the Claude command may not parse in '
                         'PowerShell, where a failing preToolUse hook denies the tool call. Keep one agent\'s hooks '
                         'per clone.')
@@ -98,7 +120,7 @@ def _install_copilot(repo, *, ci_base, guard, prompts, python):
     return {'settings': str(path), 'added': added, 'warnings': warnings}
 
 
-def install(repo, *, ci_base=None, guard=True, prompts=True, python=sys.executable, target='claude'):
+def install(repo, *, ci_base=None, guard=True, prompts=True, python=sys.executable, target='claude', readiness=True):
     repo = Path(repo).resolve(strict=True)
     subprocess.run(['git', '-C', str(repo), 'rev-parse', '--show-toplevel'], check=True, capture_output=True)
     if target == 'copilot':
@@ -114,9 +136,22 @@ def install(repo, *, ci_base=None, guard=True, prompts=True, python=sys.executab
         added.append('PreToolUse')
     if prompts and _add(hooks, 'UserPromptSubmit', None, capture_command):
         added.append('UserPromptSubmit')
+    stop_command, status_command = readiness_commands(repo, python)
+    if readiness and _add(hooks, 'Stop', None, stop_command):
+        added.append('Stop')
+    if readiness and _add(hooks, 'UserPromptSubmit', None, status_command):
+        added.append('UserPromptSubmit (task status)')
+    top = git_top(repo)
+    exclude = None
+    if top is not None and not is_framework_source(top):
+        exclude = private_exclude(repo, [path])
+        if not exclude['path'].exists() or exclude['path'].read_bytes() != exclude['data']:
+            exclude['path'].parent.mkdir(parents=True, exist_ok=True)
+            exclude['path'].write_bytes(exclude['data'])
+        check_ignored(exclude['top'], exclude['paths'])
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    return {'settings': str(path), 'added': added}
+    return {'settings': str(path), 'added': added, 'git_exclude': str(exclude['path']) if exclude else None}
 
 
 def main(argv=None):
@@ -126,9 +161,12 @@ def main(argv=None):
     parser.add_argument('--ci-base', help='Run ase ci-check against this base before push/PR, e.g. origin/main')
     parser.add_argument('--no-guard', action='store_true')
     parser.add_argument('--no-prompt-capture', action='store_true')
+    parser.add_argument('--no-readiness-hooks', action='store_true',
+                        help='Skip the Claude Stop guard and the live task status on each prompt')
     args = parser.parse_args(argv)
     print(json.dumps(install(args.repo, ci_base=args.ci_base, guard=not args.no_guard,
-                             prompts=not args.no_prompt_capture, target=args.target), indent=2))
+                             prompts=not args.no_prompt_capture, target=args.target,
+                             readiness=not args.no_readiness_hooks), indent=2))
 
 
 if __name__ == '__main__':

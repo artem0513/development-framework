@@ -395,6 +395,39 @@ def parser():
     dispose.add_argument("--owner-quote", help="Owner's exact words when prompt capture is unavailable (reported as not verified)")
     dispose.add_argument("--evidence", action="append", default=[],
                          help="Required for disprove, repeatable: the code that contradicts the finding, as path:line and what it shows")
+    evidence = task.add_parser("evidence", help="Evidence that runs where its repository is: record each result, a remote "
+                               "repository's pushed head and the owner's acceptance of a BLOCKED result")
+    evidence_commands = evidence.add_subparsers(dest="evidence_action", required=True)
+    recording = evidence_commands.add_parser("record", help="Record one result of recorded or e2e evidence (per e2e clause)")
+    recording.add_argument("task_id")
+    recording.add_argument("--id", required=True, dest="evidence_id")
+    recording.add_argument("--clause", dest="clause_id", help="E2E clause id; required for e2e evidence")
+    recording.add_argument("--result", required=True, choices=("PASS", "FAIL", "BLOCKED"),
+                           help="BLOCKED when the environment stopped the scenario before its expected result")
+    recording.add_argument("--sha", required=True, help="Full commit id the run used, as `git rev-parse HEAD` prints it")
+    recording.add_argument("--log", required=True, help="Log excerpt file that shows the observed result")
+    recording.add_argument("--observed", required=True,
+                           help="The observable result actually seen: HTTP status, outbound message, stored error or UI state")
+    pushed = evidence_commands.add_parser("head", help="Record the pushed head of a repository that is not on this machine")
+    pushed.add_argument("task_id")
+    pushed.add_argument("--repository", required=True)
+    pushed.add_argument("--sha", required=True)
+    accepting = evidence_commands.add_parser("dispose", help="Record the owner's acceptance of the current BLOCKED result")
+    accepting.add_argument("task_id")
+    accepting.add_argument("--id", required=True, dest="evidence_id")
+    accepting.add_argument("--clause", dest="clause_id")
+    accepting.add_argument("--user-message-ref", required=True, help="The owner's captured prompt:<id> after the BLOCKED record")
+    accepting.add_argument("--reason", required=True)
+    plan_step = task.add_parser("step", help="Mark an approved plan step done, awaiting-owner, dropped-by-owner or open")
+    plan_step.add_argument("task_id")
+    plan_step.add_argument("--step", required=True, dest="step_id", help="S1..Sn in the order of the approved proposal steps")
+    plan_step.add_argument("--status", required=True, choices=("open", "done", "awaiting-owner", "dropped-by-owner"))
+    plan_step.add_argument("--note", help="What was done and where, or what the owner must decide; required unless open")
+    plan_step.add_argument("--user-message-ref", help="dropped-by-owner only: the owner's captured prompt:<id>")
+    items = task.add_parser("open-items", help="What keeps managed tasks from being done: recorded evidence and e2e clauses, "
+                            "BLOCKED results, plan steps and, when the repositories are here, the gate")
+    items.add_argument("task_id", nargs="?", help="Default: every approved task that is not finished")
+    items.add_argument("--no-gate", action="store_true", help="Skip the full gate run: last check run and stored gate status only")
     hunks = task.add_parser("hunks", help="List current diff hunks with stable ids, detected categories and ledger status")
     hunks.add_argument("task_id")
     ledger = task.add_parser("ledger", help="Record the change ledger: one reason per hunk (implements:Rk or required_by:<hunk>) "
@@ -478,6 +511,9 @@ def _task_command(store, action, args):
         return start(store, task_id=args.quick_id, request=args.request, resources=args.resources,
                      test_command=args.test_command, summary=args.summary, user_message_ref=args.user_message_ref,
                      backend=args.backend, base=args.base, intent=load(args.intent))
+    if action == "open-items":
+        from .obligations import report
+        return report(store, args.task_id, run_gate=not args.no_gate)
     if action == "create":
         contract=_new_contract(args.file)
         if args.bugfix:
@@ -489,6 +525,18 @@ def _task_command(store, action, args):
     if getattr(args, "user_message_ref", None):
         from .prompts import resolve
         resolve(store, args.user_message_ref)  # a prompt:<id> reference must name a captured prompt
+    if action in {"evidence", "step"}:
+        from . import obligations
+        if action == "step":
+            return obligations.step(store, args.task_id, args.step_id, args.status, note=args.note,
+                                    user_message_ref=args.user_message_ref)
+        if args.evidence_action == "record":
+            return obligations.record(store, args.task_id, args.evidence_id, clause_id=args.clause_id, result=args.result,
+                                      sha=args.sha, log=args.log, observed=args.observed)
+        if args.evidence_action == "head":
+            return obligations.head(store, args.task_id, args.repository, args.sha)
+        return obligations.dispose(store, args.task_id, args.evidence_id, clause_id=args.clause_id,
+                                   user_message_ref=args.user_message_ref, reason=args.reason)
     if action == "status":
         from .usage import task_usage
         return {**task, "readiness": tasks.readiness(args.task_id, include_progress=True), "usage": task_usage(store, args.task_id)}
