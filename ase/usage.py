@@ -5,8 +5,8 @@ Usage is informational: it helps the owner see review cost per lane. It never ga
 import json
 
 # Records that hold the latest receipt of each independent or implementation session.
-RECEIPT_KINDS = ('verification', 'verification_part', 'implementation', 'stage_implementation', 'baseline_implementation',
-                 'blocked_implementation')
+RECEIPT_KINDS = ('verification', 'verification_part', 'verification_blind', 'verification_justification',
+                 'implementation', 'stage_implementation', 'baseline_implementation', 'blocked_implementation')
 FIELDS = ('input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_creation_tokens')
 
 

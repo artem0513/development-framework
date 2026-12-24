@@ -63,6 +63,16 @@ class DelegationIntegrationTests(unittest.TestCase):
         self.registry.recover('delegated', 'second')
         self.assertEqual(self.registry.get('delegated', 'second')['payload']['state'], 'UNKNOWN')
 
+    def test_dropping_a_task_names_the_helpers_that_still_run(self):
+        from ase import prompts
+        self.fixture.start()
+        from ase.obligations import describe, open_items
+        lines = [describe(item) for item in open_items(self.store, 'delegated', run_gate=False)['items'] if item['kind'] == 'helper']
+        self.assertEqual(lines, ['helper research: DISPATCHING'])
+        ref = prompts.capture(self.store, {'prompt': 'Drop it', 'session_id': 'owner'})['id']
+        dropped = WorkflowController(self.store).cancel('delegated', reason='Not needed', user_message_ref=ref)
+        self.assertEqual(dropped['helpers_to_stop'], ['Delegated work is unsettled: research (DISPATCHING)'])
+
     def test_restore_exposes_unknown_attempt_and_gate_reports_unsettled_work(self):
         self.fixture.start()
         self.registry.recover('delegated', 'research')

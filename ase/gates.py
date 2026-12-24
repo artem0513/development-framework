@@ -624,7 +624,8 @@ class GateService:
     def _authority_blockers(self, task, stage_id):
         from .delegations import DelegationRegistry
         tasks, task_id = TaskService(self.store), task["task_id"]
-        blocked = list(DelegationRegistry(self.store).closure_blockers(task_id, stage_id=stage_id))
+        blocked = ["Task is cancelled"] if task["state"] == "CANCELLED" else []
+        blocked.extend(DelegationRegistry(self.store).closure_blockers(task_id, stage_id=stage_id))
         readiness = tasks.readiness(task_id, stage_id=stage_id)
         blocked.extend("Unresolved required source gap: " + gap["id"] for gap in readiness["required_source_gaps"])
         blocked.extend(self._required_children(task_id, task["contract"], stage_id))
@@ -904,10 +905,9 @@ class GateService:
                 done = read_record(self.store.db, "stage", task_id + ":" + s["id"])["payload"]
                 if not done or done.get("state") != "COMPLETED" or done.get("contract_hash") != task["contract_hash"] or done.get("proposal_hash") != task["proposal_hash"]:
                     extra.append("Stage incomplete: " + s["id"])
-            for row in self.store.db.execute("SELECT key,payload FROM runtime_records WHERE kind='task'"):
-                child = json.loads(row["payload"])
-                if child and child["contract"].get("parent_task_id") == task_id and child["state"] != "COMPLETED":
-                    extra.append("Child obligation incomplete: " + row["key"])
+            from .obligations import child_items
+            extra.extend("Child obligation incomplete: " + item["id"] + " (" + item["problem"] + ")"
+                         for item in child_items(self.store, task))
         extra.extend(self._operation_blockers(task, stage_id, access_blockers))
         if verification_context_hashes(self.store, task["contract"], task_id, stage_id) != current["verification_context_sha256s"]:
             extra.append("Action verification context changed during gate")

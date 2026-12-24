@@ -60,6 +60,7 @@
       "id": "destination",
       "statement": "The external publication destination and authority are not confirmed.",
       "status": "UNRESOLVED",
+      "checked": "Name where you looked and what it says, or why only the owner can decide.",
       "blocking_stage_ids": [
         "publish"
       ]

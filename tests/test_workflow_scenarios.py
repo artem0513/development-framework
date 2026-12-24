@@ -96,7 +96,7 @@ class WorkflowScenarioTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'source gaps'):
             self.tasks.require_approval('meeting-task', 'draft')
         mapped = copy.deepcopy(original)
-        mapped['unknowns'] = [{'id': 'destination', 'statement': 'Publication destination remains unknown', 'status': 'UNRESOLVED', 'blocking_stage_ids': ['publish']}]
+        mapped['unknowns'] = [{'id': 'destination', 'statement': 'Publication destination remains unknown', 'status': 'UNRESOLVED', 'blocking_stage_ids': ['publish'], 'checked': 'The meeting notes name none'}]
         mapped['stages'][1]['unknown_ids'] = ['destination']
         task = self.tasks.revise('meeting-task', mapped, expected_revision=self.tasks.snapshot('meeting-task')['revision'])
         task = self.tasks.propose('meeting-task', {'summary': 'Only the independent draft is ready', 'stage_ids': ['draft', 'publish']}, expected_revision=task['revision'])

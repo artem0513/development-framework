@@ -5,14 +5,14 @@ from . import workspace_state
 from .core import redact
 from .framework import short
 from .inspection import safe_git
-from .obligations import (HEADS_KIND, _evaluate_recorded, describe, elsewhere, is_local, only_elsewhere, open_items, open_results,
+from .obligations import (HEADS_KIND, _evaluate_recorded, describe, dropped_subtasks, elsewhere, is_local, only_elsewhere, open_items, open_results,
                           _step_items, plan_steps)
 from .profiles import VERDICT_ROLES, is_recorded
 from .repositories import _resources, declared_repositories
 from .review.hunks import CATEGORIES
 from .state import append_event, hash_value, read_record, transaction, write_record
 from .store import now
-from .tasks import TaskService, finish_command
+from .tasks import TaskService, approval_words, finish_command
 from .workspace_state import WORKSPACE_REPOSITORY, git_top, in_git
 
 RECORDED = "RECORDED"
@@ -217,7 +217,7 @@ def recorded_gate(service, task, plan):
         return None
     listed = open_items(store, task["task_id"], run_gate=False)
     accepted = list(listed["accepted_blocked"])
-    found = [(item.get("status"), describe(item)) for item in listed["items"]] + list(_open_criteria(store, task, plan))
+    found = [(item.get("status"), describe(item)) for item in listed["items"] if item["kind"] != "helper"] + list(_open_criteria(store, task, plan))
     accepted += workspace_state.accepted(store, task["task_id"])
     here = workspace_state.compare(store, task)
     if "sha256" in here:
@@ -264,7 +264,8 @@ def finish(store, task_id, names, body_file=None):
             "heads": {name: heads[name]["sha"] for name in names if name in heads},
             "accepted_blocked": gate["accepted_blocked"],
             "reasons": reasons, "pr_body": body, "write_body_file": supplied is None,
-            "note": gate["note"], "enforcement": MERGE_CHECK_NOTE}
+            "for_the_owner": dropped_subtasks(store, task_id),
+            "owner_replies": approval_words(store, task), "note": gate["note"], "enforcement": MERGE_CHECK_NOTE}
 
 
 def _numbered(rows):

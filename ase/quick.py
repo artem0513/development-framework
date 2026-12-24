@@ -147,6 +147,7 @@ def start(store, *, task_id, request, resources, test_command, summary, user_mes
                     + (f' and {len(earlier) - 10} more' if len(earlier) > 10 else ''))
     return {**({'trace_warning': task['trace_warning']} if task.get('trace_warning') else {}),
             **({'tell_owner_in_plan': tell} if tell else {}),
+            **({'already_recorded': task['already_recorded']} if task.get('already_recorded') else {}),
             'task_id': task_id, 'state': task['state'], 'lane': 'quick', 'proposal_hash': task['proposal_hash'],
             'next': ['show the owner the short implementation plan and wait for their reply',
                      f'ase task approve {task_id} --proposal-hash {task["proposal_hash"]} --stage implement '

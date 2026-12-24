@@ -115,6 +115,23 @@ class NestedRepositoryTests(unittest.TestCase):
         self.assertEqual(task_repository(self.root, contract("t", ["src/orders/app.py"])), {"path": "src/orders", "base": None})
         self.assertEqual(task_repository(self.root, contract("t", ["README.md"])), {"path": None, "base": None})
 
+    def test_restore_names_the_repository_of_the_task_and_its_uncommitted_files(self):
+        from ase.continuity import Continuity
+        self.tasks.create(contract("orders", ["src/orders/app.py"]))
+        self.tasks.create(contract("workspace", ["README.md"]))
+        for number in range(25):
+            (self.orders / ("note%02d.txt" % number)).write_text("x", encoding="utf-8")
+        nested, root = (Continuity(self.store).brief(name) for name in ("orders", "workspace"))
+        self.assertEqual((Path(nested["repository"]).name, nested["branch"]), ("orders", "feature/rounding"))
+        self.assertEqual(len(nested["uncommitted"]), 21)
+        self.assertRegex(nested["uncommitted"][-1], "and [0-9]+ more: `git status`")
+        self.assertEqual(nested["changed_since_checkpoint"], ["unknown: checkpoints do not cover this nested repository"])
+        self.assertEqual((root["repository"], root["uncommitted"]), (str(self.root), []))
+        (self.orders / ".git").rename(self.orders / "moved.git")
+        unread = Continuity(self.store).brief("orders")
+        self.assertIsNone(unread["repository"])
+        self.assertRegex(unread["uncommitted"][0], "unknown: Declared nested repository is not a Git clone")
+
     def test_a_foreign_meta_file_declares_nothing(self):
         (self.root / ".meta").write_text("not json: another tool's settings\n", encoding="utf-8")
         self.assertEqual(declared_repositories(self.root), [])

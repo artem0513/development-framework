@@ -4,6 +4,8 @@ import re
 
 SCRIPTS = {"pretooluse_guard.py": "command guard", "prompt_capture.py": "prompt capture",
            "stop_guard.py": "completion guard", "task_status.py": "task status", "second_look.py": "second look"}
+ENTRIES = {"claude": {"pretooluse_guard.py": 2, "prompt_capture.py": 1, "stop_guard.py": 1, "task_status.py": 2, "second_look.py": 4},
+           "copilot": {"pretooluse_guard.py": 1, "prompt_capture.py": 1}}
 LOCAL = {"claude": ".claude/settings.local.json", "copilot": ".github/copilot/settings.local.json"}
 SHARED = {"claude": ".claude/settings.json"}
 TOKEN = re.compile(r'"([^"]*)"|(\S+)')
@@ -75,9 +77,15 @@ def missing_programs(folder, files=LOCAL):
 
 def report(folder, prompts=None):
     found = installed(folder)
-    lines = [agent + ": " + ", ".join(label for name, label in SCRIPTS.items()
-                                      if any(framework_script(script) == name for _, script in rows))
-             for agent, rows in found.items()]
+    lines = []
+    for agent in found:
+        files = [[framework_script(script) for _, script in _programs(Path(folder) / file)]
+                 for file in (LOCAL[agent], SHARED.get(agent)) if file]
+        present = {name: max(names.count(name) for names in files) for name in SCRIPTS}
+        absent = [SCRIPTS[name] + (" in " + str(count - present[name]) + " of " + str(count) + " places" if present[name] else "")
+                  for name, count in ENTRIES[agent].items() if present[name] < count]
+        lines.append(agent + ": " + ", ".join(label for name, label in SCRIPTS.items() if present[name])
+                     + ("; not installed: " + ", ".join(absent) if absent else ""))
     if not found:
         nested = [child.name for child in nested_only(folder)]
         lines = ["none in this folder" + (", only in " + ", ".join(nested) + ": they do not run in a session opened here"

@@ -415,13 +415,14 @@ class DelegationRegistry:
             owner = parent
         raise ValueError('Delegation task ancestry cycle')
 
+    def relevant(self, task_id, stage_id=None):
+        return [value for value in (item['payload'] for item in self._entries(task_id))
+                if (value['task_id'] == task_id and (stage_id is None or value['stage_id'] == stage_id))
+                or self._belongs(value['task_id'], task_id, stage_id)]
+
     def closure_blockers(self, task_id, stage_id=None):
         blockers = []
-        for item in self._entries(task_id):
-            value = item['payload']
-            relevant = (value['task_id'] == task_id and (stage_id is None or value['stage_id'] == stage_id)) or self._belongs(value['task_id'], task_id, stage_id)
-            if not relevant:
-                continue
+        for value in self.relevant(task_id, stage_id):
             if value['state'] not in {'ACCEPTED', 'CANCELLED'}:
                 blockers.append('Delegated work is unsettled: ' + value['id'] + ' (' + value['state'] + ')')
             elif value.get('result'):

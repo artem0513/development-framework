@@ -680,6 +680,24 @@ class InstallerTests(unittest.TestCase):
     def test_the_self_check_reads_copilot_entries(self):
         installer.install(self.repo, target='copilot')
         self.assertEqual(hook_status.report(self.repo)[0], 'copilot: command guard, prompt capture')
+
+    def test_the_self_check_names_the_hooks_an_older_install_lacks(self):
+        installer.install(self.repo, readiness=False, second_look=False)
+        self.assertEqual(hook_status.report(self.repo)[0], 'claude: command guard, prompt capture; not installed: '
+                                                           'completion guard, task status, second look')
+        installer.install(self.repo)
+        self.assertNotIn('not installed', hook_status.report(self.repo)[0])
+        path = self.repo / '.claude' / 'settings.local.json'
+        settings = json.loads(path.read_text(encoding='utf-8'))
+        del settings['hooks']['SessionStart']
+        path.write_text(json.dumps(settings), encoding='utf-8')
+        self.assertTrue(hook_status.report(self.repo)[0].endswith(
+            '; not installed: task status in 1 of 2 places, second look in 1 of 4 places'), hook_status.report(self.repo)[0])
+        shutil.copyfile(path, path.with_name('settings.json'))
+        self.assertIn('task status in 1 of 2 places', hook_status.report(self.repo)[0])
+
+    def test_the_self_check_finds_no_missing_program_for_copilot(self):
+        installer.install(self.repo, target='copilot')
         self.assertEqual(hook_status.missing_programs(self.repo), [])
 
     def test_copilot_target_writes_shell_free_local_settings_once(self):

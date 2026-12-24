@@ -187,6 +187,18 @@ class Knowledge:
             raise ValueError("Hardlinked files are not knowledge sources")
         return path
 
+    def _local_paths(self, refs):
+        paths = set()
+        for ref in refs:
+            if ref.startswith("local:"):
+                try:
+                    paths.add(self._local_path(ref, allow_shared_reference=True))
+                except (OSError, ValueError):
+                    # Legacy out-of-scope links remain historical
+                    # references; they cannot expand a read scope.
+                    continue
+        return paths
+
     def _source_key(self, source_id):
         return self.store.workspace_id + ":" + source_id
 
@@ -367,16 +379,7 @@ class Knowledge:
                                     source_metadata[source_id] = self._source(source_id)
                                 if source_metadata[source_id]:
                                     refs.append(source_metadata[source_id]["locator"])
-                    declared_paths = set()
-                    for ref in refs:
-                        if ref.startswith("local:"):
-                            try:
-                                declared_paths.add(self._local_path(ref, allow_shared_reference=True))
-                            except (OSError, ValueError):
-                                # Legacy out-of-scope links remain historical
-                                # references; they cannot expand a read scope.
-                                continue
-                    if not selected_paths.intersection(declared_paths):
+                    if not selected_paths.intersection(self._local_paths(refs)):
                         continue
                 if "resource_ids" in scope:
                     declared = (metadata[claim_id] or {}).get("scope", {}).get("resource_ids", [])
@@ -572,6 +575,23 @@ class Knowledge:
             claims.append(claim)
         return {"repository": str(self.store.repo), "claims": claims,
                 "authority": "Historical recorded claims only; verify current code and user authority before acting"}
+
+    def about(self, resources):
+        scope, found = self._local_paths("local:" + name for name in resources), []
+        near = scope.union(*(path.parents for path in scope))
+        for claim in reversed(self.query()["claims"]):
+            metadata = self._metadata(claim["id"]) or {}
+            if (claim["superseded_by"] is not None or metadata.get("kind") == "task_summary"
+                    or metadata.get("workspace_id", self.store.workspace_id) != self.store.workspace_id):
+                continue
+            paths = self._local_paths([*("local:" + name for name in metadata.get("scope", {}).get("paths", [])),
+                                       *(ref.split("#", 1)[0] for ref in claim["source_refs"])])
+            if paths & near or any(scope.intersection(path.parents) for path in paths):
+                found.append((metadata.get("kind") != "user_decision", not paths & scope,
+                              claim["observed_at"][:10] + " " + claim["topic"] + ": " + claim["statement"]))
+        lines = [row[2] for row in sorted(found, key=lambda row: row[:2])]
+        rest = len(lines) - SIMILAR_CLAIMS
+        return lines[:SIMILAR_CLAIMS] + (["and " + str(rest) + " more: `ase knowledge-query`"] if rest > 0 else [])
 
     def search(self, topic=None):
         found = self.query(topic)

@@ -37,7 +37,8 @@ def draft_contract():
                        {'id': 'publish', 'scope': {'resources': ['guide.md'], 'effects': []},
                         'acceptance_ids': [], 'depends_on': ['draft'], 'unknown_ids': ['destination']}],
             'unknowns': [{'id': 'destination', 'statement': 'Publication destination is not confirmed.',
-                          'blocking_stage_ids': ['publish'], 'status': 'UNRESOLVED'}],
+                          'blocking_stage_ids': ['publish'], 'status': 'UNRESOLVED',
+                          'checked': 'brief.md names no destination'}],
             'sources': [{'id': 'brief', 'reference': 'local:brief.md'}],
             'reporting': {'timezone': 'Europe/Bucharest'}}
 

@@ -99,7 +99,7 @@ Persist stable operation IDs and intents before effects. Keep the same logical a
 
 ## Closure, memory and reports
 
-Use revision-checked `checkpoint` and `session finish` records with concise results, actual checks, decisions, blockers, evidence references and one next action. The closure key/payload is idempotent; conflicting content or stale CAS requires reconciliation. Reasons include completed, awaiting approval, blocked, paused, cancelled and interrupted. Closing the session does not silently complete or cancel the task.
+Use revision-checked `checkpoint` and `session finish` records with concise results, actual checks, decisions, blockers, evidence references and one next action. The closure key/payload is idempotent; conflicting content or stale CAS requires reconciliation. Reasons include completed, awaiting approval, blocked, paused and interrupted. Closing the session does not silently complete or cancel the task: `ase task cancel` drops it on the owner's message.
 
 Use task-orchestrator's conditional finish-and-reports reference for the current CLI payload. Store occurred UTC separately from recorded UTC and retain corrections. `worklog --from DATE --until DATE` reports dated events; `meeting-report` adds results, decisions and carried blockers, with historical `--as-of-end` separate from current status. The upper date is exclusive. New projects default to `local`, using date-specific OS rules on the executing computer. Explicit project/CLI timezone selections remain supported; missing rules for an explicitly named zone block rather than silently falling back. UTC event storage is unchanged.
 

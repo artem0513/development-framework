@@ -267,6 +267,49 @@ class FinishTests(unittest.TestCase):
         self.assertIn('test:ok', result['owner_review'])
         self.assertNotIn('Approved in advance', result['pr_body'])
 
+    def test_minor_findings_gaps_and_the_owners_words_reach_the_owner_but_not_the_body(self):
+        from ase import prompts
+        from ase.state import read_record, write_record
+        from test_runner import patched_verify_receipt
+        yes = prompts.capture(self.store, {'prompt': 'Fine, go with the plan', 'session_id': 's'})['id']
+        write_record(self.store.db, 'approval', 't', {**{key: self.task[key] for key in ('contract_hash', 'proposal_hash')},
+            'approved_stage_ids': ['draft'], 'user_message_ref': yes, 'provenance': 'captured_prompt'}, expected_revision=0)
+        write_record(self.store.db, 'approval_version', 't:1', read_record(self.store.db, 'approval', 't')['payload'],
+                     expected_revision=0)
+        from ase.review import blind
+        self.task['contract'].update(profile='software', blind_review=blind.POLICY)
+        write_record(self.store.db, 'verification', 't:review', {'bindings': {'fingerprint': 'before the fix'}, 'old': True},
+                     expected_revision=0)
+        write_record(self.store.db, 'verification_blind', blind.key('t', None), {'bindings': {'fingerprint': 'now'}}, expected_revision=0)
+        write_record(self.store.db, 'task', 'kid', {'state': 'CANCELLED', 'contract': {'parent_task_id': 't'}}, expected_revision=0)
+        gate = {'status': 'APPROVED', 'reasons': [], 'fingerprint': 'now', 'change_justification': {
+            'coverage_gaps': [{'reverted': 'app.py#1', 'hunks': ['app.py#1'], 'coverage_gap': 'needs a browser'}],
+            'rejected_simplifications': ['app.py#1: drop the cache would reread the file'], 'owner_decided': ['app.py#2 kept']}}
+        from ase.findings import KIND, finding_id
+        minor = {'severity': 'P3', 'path': 'app.py', 'line': 1, 'message': 'Repeats the helper in util.py'}
+        answered = {**minor, 'message': 'The owner waived this one'}
+        write_record(self.store.db, KIND, 't', {finding_id(answered): {'disposition': 'waive', 'severity': 'P3', 'verified': True,
+            'contract_hash': self.task['contract_hash']}}, expected_revision=0)
+        rows = [minor, answered, {**minor, 'severity': 'P2', 'message': 'A blocking one'}]
+        outdated = [{**minor, 'message': 'Already fixed'}]
+        with patched_verify_receipt(side_effect=lambda receipt, **options: {'result': {'payload': {
+                'findings': outdated if receipt.get('old') else rows}}}), \
+                patch('ase.finish.GateService.gate', return_value=gate):
+            result = finish(self.store, 't', 'main')
+        self.assertEqual(result['status'], 'READY', result['reasons'])
+        told = '\n'.join(result['for_the_owner'])
+        self.assertEqual(told.count('app.py:1 Repeats the helper in util.py'), 1)
+        self.assertIn('drop the cache', told)
+        self.assertIn('app.py#2 kept', told)
+        self.assertNotIn('waived', told)
+        self.assertNotIn('Already fixed', told)
+        self.assertIn('Subtask dropped, not done: kid', told)
+        self.assertNotIn('A blocking one', told)
+        self.assertIn('Not shown by a test: app.py#1: needs a browser', result['not_verified'])
+        self.assertEqual([row['words'] for row in result['owner_replies']], ['Fine, go with the plan'])
+        for private in ('Repeats the helper', 'Fine, go with the plan', 'drop the cache'):
+            self.assertNotIn(private, result['pr_body'])
+
     def test_base_must_leave_a_nonempty_change_against_its_merge_base(self):
         for base, message in (('HEAD', 'already contains HEAD'), ('feature', 'already contains HEAD'),
                               ('no-such-ref', 'does not resolve'), ('HEAD~1', 'is not a branch')):

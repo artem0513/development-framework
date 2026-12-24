@@ -249,6 +249,27 @@ class ExtractAndRootTests(unittest.TestCase):
                  'def check(user):\n    require_connection(user)\n')
         self.assertTrue(any('order' in hunk['categories'] for hunk in hunks_of(before, after)))
 
+    def test_the_body_belongs_to_a_function_whose_parameters_are_wrapped(self):
+        before = 'def save(user, name):\n    require_connection(user)\n    require_name(name)\n    return store(name)\n'
+        after = ('def save(user, name):\n    check(user, name)\n    return store(name)\n\n\n'
+                 'def check(\n    user,\n    name,\n):\n    require_connection(user)\n    require_name(name)\n')
+        self.assertFalse(any('order' in hunk['categories'] for hunk in hunks_of(before, after)))
+        heading = 'def save(\n    user,\n    name,\n):\n'
+        before = ('def load(user):\n    require_connection(user)\n    return fetch(user)\n\n\n'
+                  + heading + '    require_connection(user)\n    write_audit(name)\n    return store(name)\n')
+        after = ('def load(user):\n    check(user)\n    return fetch(user)\n\n\n'
+                 + heading + '    write_audit(name)\n    check(user)\n    return store(name)\n\n\n'
+                 'def check(user):\n    require_connection(user)\n')
+        self.assertTrue(any('order' in hunk['categories'] for hunk in hunks_of(before, after)))
+
+    def test_a_call_that_opens_a_brace_is_no_definition(self):
+        for line, functions in (('    print(json.dumps({', 0), ('  useEffect(function () {', 0), ('  subscribe(value => {', 0),
+                                ('  load(id: number): Observable<Row> {', 1), ('  async save(row) {', 1),
+                                ('  render({ id, name }: Props) {', 1)):
+            with self.subTest(line):
+                hunk, = hunks_of('start\n', 'start\n' + line + '\n')
+                self.assertEqual(count([hunk], PATTERNS)[1]['functions'], functions)
+
     def test_an_allman_style_extracted_helper_is_not_a_reorder(self):
         before = ('    public void Save(User user)\n    {\n        RequireConnection(user);\n        RequireName(user);\n'
                   '        Store(user);\n    }\n')

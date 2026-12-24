@@ -13,6 +13,7 @@ import unittest
 import zipfile
 from unittest.mock import patch
 
+from scripts import build_assets
 from scripts import install as installer
 from scripts import vendor_skills
 
@@ -368,6 +369,11 @@ class ProjectInstallationTests(unittest.TestCase):
             copies = {p.name: p.read_bytes() for p in (ROOT / installed).glob(pattern)}
             self.assertEqual(len(sources), 3, source)
             self.assertEqual(copies, sources, installed + " is stale; run python scripts/build_assets.py")
+
+    def test_every_checkout_carries_the_bytes_the_build_wrote(self):
+        paths = [path.relative_to(ROOT).as_posix() for path in build_assets.generated_assets()]
+        rules = subprocess.run(["git", "-C", str(ROOT), "check-attr", "eol", "--", *paths], capture_output=True, text=True, check=True)
+        self.assertEqual(rules.stdout.splitlines(), [path + ": eol: lf" for path in paths])
 
 
 class VendorDestinationTests(unittest.TestCase):

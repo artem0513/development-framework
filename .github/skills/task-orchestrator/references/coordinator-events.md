@@ -14,7 +14,7 @@ If the provider exposes no usable original chat ID, use `ase events bind-local T
 
 ## Process results without another user prompt
 
-Inspect `ase events list TASK` at restore, after worker/check/verifier completion, and before the final report. `ase restore TASK` and `report TASK` include the inbox. `ase events recover TASK` reconciles sealed delegated/captured verifier facts after interruption; it never launches a worker or upgrades historical evidence to current acceptance.
+Inspect `ase events list TASK` at restore, after worker/check/verifier completion, and before the final report. `ase restore TASK` gives the number of unprocessed events; `ase restore TASK --full` and `report TASK` include the inbox. `ase events recover TASK` reconciles sealed delegated/captured verifier facts after interruption; it never launches a worker or upgrades historical evidence to current acceptance.
 
 For each unprocessed event:
 

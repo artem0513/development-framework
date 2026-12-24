@@ -120,7 +120,7 @@ DEFAULT_PATTERNS = {
     'signatures': [r'@Input\s*\(', r'@Output\s*\(', r'\[From(Query|Route|Body|Header|Form)\]', r'@(Query|Param|Body)\s*\('],
     'definitions': [r'^\s*(?:async\s+)?def\s+(\w+)\s*\((.*)', r'^\s*(?:export\s+)?(?:async\s+)?function\s+(\w+)\s*\((.*)',
                     r'^\s*(?:public|private|protected|internal)\b[^=;(]*?\b(\w+)\s*\((.*)',
-                    r'^\s*(?:public\s+|private\s+|protected\s+)?(?:async\s+)?(\w+)\s*\(([^)]*\)?)\s*(?::\s*[\w<>\[\]|. ]+)?\s*\{'],
+                    r'^\s*(?:public\s+|private\s+|protected\s+)?(?:async\s+)?(\w+)\s*\(([^()]*\))\s*(?::\s*[\w<>\[\]|. ]+)?\s*\{'],
     'error_types': [r'\b(?:class|record|interface)\s+\w*(?:Exception|Error)\b', r'\bextends\s+\w*(?:Exception|Error)\b'],
     'messages': [r'"[^"\n]*[A-Za-z][^"\n]*\s[^"\n]*"', r"'[^'\n]*[A-Za-z][^'\n]*\s[^'\n]*'"],
     'statuses': [r'\b(?:StatusCode|status_code|status|Status)\w*\s*[:=(]\s*[1-5]\d\d\b', r'\breturn\s+[1-5]\d\d\b'],
@@ -543,7 +543,7 @@ def _new_definition_lines(old, new, definitions):
             continue
         if line.strip() == '{' and _indent(line) == depth and inside.get(j - 1) == name:
             inside[j] = name  # An opening brace on its own line (Allman style) belongs to the header.
-        elif not line.strip() or _indent(line) > depth:
+        elif not line.strip() or _indent(line) > depth or line.strip()[0] in ')]' and _indent(line) == depth:
             inside[j] = name
         elif line.strip().startswith('}') and _indent(line) == depth:
             inside[j] = name
@@ -569,12 +569,16 @@ def _span(lines, name, definitions):
         return range(len(lines))
     for j, line in enumerate(lines):
         if name in _definitions(definitions, [line]):
-            depth, end = _indent(line), j + 1
-            while end < len(lines) and (not lines[end].strip() or _indent(lines[end]) > depth
-                                        or lines[end].strip() in ('{', '}')):
-                end += 1
-            return range(j, end)
+            return range(j, _block_end(lines, j))
     return range(len(lines))
+
+
+def _block_end(lines, start):
+    depth, end = _indent(lines[start]), start + 1
+    while end < len(lines) and (not lines[end].strip() or _indent(lines[end]) > depth
+                                or lines[end].strip() == '{' or lines[end].strip()[0] in ')]}'):
+        end += 1
+    return end
 
 
 def _openings(lines, definitions):

@@ -194,6 +194,51 @@ class QuickLaneTests(unittest.TestCase):
                                  approved_stage_ids=['implement'])
         self.assertEqual(approved['state'], 'READY')
 
+    def test_a_recorded_decision_about_the_file_is_shown_on_the_quick_lane_too(self):
+        from ase.knowledge import Knowledge
+        Knowledge(self.store).record({'topic': 'limit', 'statement': 'X stays 1', 'observed_at': '2026-01-05T10:00:00+00:00',
+                                      'source_refs': ['owner:reply'], 'scope': {'paths': ['src/app.py']}})
+        result = start(self.store, task_id='k', request='X must be 2', resources=['src'], test_command='pytest',
+                       summary='Set X to 2', user_message_ref='chat:1')
+        self.assertEqual(result['already_recorded'], ['2026-01-05 limit: X stays 1'])
+
+    def test_an_answer_kept_as_a_source_still_approves_the_plan(self):
+        from ase.prompts import capture
+        tasks = TaskService(self.store)
+        request = capture(self.store, {'prompt': 'X must be 2', 'session_id': 's'})['id']
+        start(self.store, task_id='a', request='X must be 2', resources=['src'], test_command='pytest',
+              summary='Set X to 2', user_message_ref=request)
+        answer = capture(self.store, {'prompt': 'Two is right, go ahead', 'session_id': 's'})['id']
+        task = tasks.snapshot('a')
+        grown = copy.deepcopy(task['contract'])
+        grown['test_adequacy'] = {'version': 1, 'required': True}
+        grown['sources'].append({'id': 'ANSWER', 'locator': answer})
+        task = tasks.revise('a', grown, expected_revision=task['revision'])
+        task = tasks.propose('a', {'summary': 'Set X to 2', 'stage_ids': ['implement']}, expected_revision=task['revision'])
+        approved = tasks.approve('a', proposal_hash=task['proposal_hash'], user_message_ref=answer, approved_stage_ids=['implement'])
+        self.assertEqual(approved['state'], 'READY')
+
+    def test_the_captured_request_is_no_approval_on_the_full_path_either(self):
+        from ase.prompts import capture
+        from ase.tasks import approval_words
+        tasks = TaskService(self.store)
+        request = capture(self.store, {'prompt': 'X must be 2', 'session_id': 's'})['id']
+        between = capture(self.store, {'prompt': 'What is this column for?', 'session_id': 's'})['id']
+        start(self.store, task_id='f', request='X must be 2', resources=['src'], test_command='pytest',
+              summary='Set X to 2', user_message_ref=request)
+        task = tasks.snapshot('f')
+        grown = copy.deepcopy(task['contract']); grown['test_adequacy'] = {'version': 1, 'required': True}
+        task = tasks.revise('f', grown, expected_revision=task['revision'])
+        task = tasks.propose('f', {'summary': 'Set X to 2', 'stage_ids': ['implement']}, expected_revision=task['revision'])
+        approve = lambda ref, **how: tasks.approve('f', proposal_hash=task['proposal_hash'], user_message_ref=ref,
+                                                   approved_stage_ids=['implement'], **how)
+        with self.assertRaisesRegex(ValueError, 'not the request message'):
+            approve(request)
+        approve(between)
+        shown, = approval_words(self.store, tasks.snapshot('f'))
+        self.assertEqual(shown['words'], 'What is this column for?')
+        self.assertIn('before the plan was recorded', shown['note'])
+
     def test_adding_test_adequacy_moves_the_task_to_the_full_path(self):
         start(self.store, task_id='grow', request='X must be 2', resources=['src'], test_command='pytest',
               summary='Set X to 2', user_message_ref='chat:owner-2')

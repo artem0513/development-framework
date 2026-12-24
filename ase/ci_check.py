@@ -183,13 +183,49 @@ def comment_finding(violations, limits):
     return findings
 
 
+def repeated_code(repo, merge_base, head, patterns):
+    from .inspection import safe_blobs
+    from .review.complexity import count, cut
+    from .review.existing_code import existing_code, searched
+    from .review.hunks import file_hunks
+    from .review.tracing import MAX_FILE_BYTES
+
+    def texts(revision, paths):
+        found = {}
+        for path, data in safe_blobs(repo, revision, filter(searched, paths), MAX_FILE_BYTES)[0].items():
+            try:
+                found[path] = _text(data)
+            except ValueError:
+                continue
+        return found
+
+    changed = _names(repo, 'diff', '--name-only', '--no-renames', '-z', merge_base, head)
+    before, after = texts(merge_base, changed), texts(head, changed)
+    hunks = [hunk for path in changed for hunk in file_hunks(path, before.get(path), after.get(path))]
+    things, totals = count(hunks, patterns)
+    if not things:
+        return []
+    after = texts(head, _names(repo, 'ls-tree', '-r', '-z', '--name-only', '--full-tree', head))
+    paths = {hunk['id']: hunk['path'] for hunk in hunks}
+    findings = []
+    repeated = [paths[thing['hunk']] + ': ' + thing['line'] + ' repeats ' + hit['at'] + ' '
+                + hit['excerpt'][0].partition(': ')[2]
+                for thing in existing_code(things, hunks, after, patterns) for hit in thing.get('hits', [])]
+    if repeated:
+        findings.append({'level': 'INFO', 'check': 'repeated_code', 'paths': repeated,
+                         'message': 'New code repeats existing code; reuse it or say why it does not fit.'})
+    if cut(things, totals):
+        findings.append({'level': 'INFO', 'check': 'repeated_code_not_checked', 'paths': [], 'message': cut(things, totals)})
+    return findings
+
+
 def run(repo, base, head='HEAD', *, max_lines=DEFAULT_MAX_LINES, max_files=DEFAULT_MAX_FILES,
         allow_protected=False, allow_large=False, allow_test_removal=False, allow_test_skip=False):
     from .review.comments import rules_version
     repo = Path(repo) / _git(repo, 'rev-parse', '--show-cdup').strip()
     _git(repo, 'rev-parse', '--verify', base + '^{commit}')
     merge_base = _git(repo, 'merge-base', base, head).strip()
-    findings, rules = [], None
+    findings, rules, patterns = [], None, None
     try:
         patterns = comment_patterns(repo, base)
         rules = rules_version(patterns)
@@ -205,6 +241,12 @@ def run(repo, base, head='HEAD', *, max_lines=DEFAULT_MAX_LINES, max_files=DEFAU
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         findings.append({'level': 'FAIL', 'check': 'ci_check', 'paths': [],
                          'message': 'The other merge checks could not run: ' + str(error)[:400]})
+    try:
+        commit = _git(repo, 'rev-parse', head + '^{commit}').strip()
+        findings += repeated_code(repo, merge_base, commit, patterns) if patterns else []
+    except Exception as error:
+        findings.append({'level': 'INFO', 'check': 'repeated_code_not_checked', 'paths': [],
+                         'message': 'The search for existing code this change repeats could not run: ' + str(error)[:400]})
     status = ('FAIL' if any(f['level'] in {'FAIL', 'REVIEW'} for f in findings) else 'PASS')
     return {'status': status, 'base': base, 'head': head, 'files': files, 'lines': lines,
             'findings': findings, 'dependency_lines': dependencies[:200],

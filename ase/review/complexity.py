@@ -2,7 +2,7 @@
 
 A deterministic script, not a model. Its list goes to the independent complexity validator, which
 must name an existing mechanism that could replace each new thing (a finding) or state that it
-searched and found none. Patterns are generic defaults, tunable per project under
+found none. Patterns are generic defaults, tunable per project under
 `[change_justification]` with the `new_*` keys.
 """
 import re
@@ -23,6 +23,7 @@ DEFAULT_PATTERNS = {
 KIND_KEYS = {'types': 'new_types', 'flags': 'new_flags', 'conditions': 'new_conditions', 'endpoints': 'new_endpoints',
              'extension_points': 'new_extension_points'}
 MAX_ITEMS = 200
+MAX_LINE_CHARACTERS = 200
 NOT_PRODUCTION = re.compile(r'\.(?:md|markdown|rst|adoc|txt)$|(?:^|/)conftest\.py$|(?:^|/)[\w.]*\.Tests?/', re.I)
 
 
@@ -48,20 +49,26 @@ def count(hunks, patterns):
         for kind, key in KIND_KEYS.items():
             for line in added:
                 if any(re.search(pattern, line) for pattern in patterns[key]):
-                    items.append({'hunk': hunk['id'], 'kind': kind, 'line': line.strip()[:200]})
+                    items.append({'hunk': hunk['id'], 'kind': kind, 'line': line.strip()[:MAX_LINE_CHARACTERS]})
         for line in added:
             if any(re.search(pattern, line) for pattern in patterns['error_types']):
-                items.append({'hunk': hunk['id'], 'kind': 'exceptions', 'line': line.strip()[:200]})
+                items.append({'hunk': hunk['id'], 'kind': 'exceptions', 'line': line.strip()[:MAX_LINE_CHARACTERS]})
         before = _definitions(patterns['definitions'], hunk['removed'])
         for name, lines in _definitions(patterns['definitions'], hunk['added']).items():
             if name in before and before[name] != lines:
-                items.append({'hunk': hunk['id'], 'kind': 'parameters', 'line': sorted(lines)[0][:200]})
+                items.append({'hunk': hunk['id'], 'kind': 'parameters', 'line': sorted(lines)[0][:MAX_LINE_CHARACTERS]})
             elif lines - gone.get(name, set()) and not NOT_PRODUCTION.search(hunk.get('path', '')) \
                     and not TEST_PATH.search(hunk.get('path', '')):
                 items.append({'hunk': hunk['id'], 'kind': 'parameters' if name in gone and name not in before else 'functions',
-                              'line': sorted(lines - gone.get(name, set()))[0][:200]})
+                              'line': sorted(lines - gone.get(name, set()))[0][:MAX_LINE_CHARACTERS]})
         for line in added:
             if any(re.search(pattern, line) for pattern in patterns['signatures']):
-                items.append({'hunk': hunk['id'], 'kind': 'parameters', 'line': line.strip()[:200]})
+                items.append({'hunk': hunk['id'], 'kind': 'parameters', 'line': line.strip()[:MAX_LINE_CHARACTERS]})
     totals = {kind: sum(1 for item in items if item['kind'] == kind) for kind in KINDS}
     return items[:MAX_ITEMS], totals
+
+
+def cut(things, totals):
+    total = sum(totals.values())
+    return (f'Only the first {len(things)} of {total} new things are listed and searched for in the existing code.'
+            if len(things) < total else None)

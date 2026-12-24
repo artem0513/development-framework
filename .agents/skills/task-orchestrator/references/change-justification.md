@@ -109,7 +109,9 @@ on (`change_justification: {"version": 1}`); the quick lane takes `--intent FILE
   also when only this place runs into it today. When the requirement is itself this change of a signature or of shared
   code, because the ticket demands that result and does not only suggest where to write it, say so and cite that code.
   `task propose` refuses the plan without it and returns it in
-  `tell_owner_in_plan`, because the plan the owner reads names the shared change and this reason. If
+  `tell_owner_in_plan`, because the plan the owner reads names the shared change and this reason. The
+  same list holds open questions, places the trace marks `changed` and what was not checked; pass all of
+  it on. `already_recorded` in that answer holds decisions recorded earlier about the same files. If
   a change at that place that touches neither shared files nor signatures meets the requirement, plan it and drop the
   category. A contract from
   before this requirement is reported as unverified.
@@ -119,9 +121,11 @@ on (`change_justification: {"version": 1}`); the quick lane takes `--intent FILE
 
 ## 2. Change ledger (implementation)
 
-`ase task hunks TASK` lists each hunk with its stable id (`path#hash`, `.2` for a repeated edit)
-and the categories it touches. Record `ase task ledger TASK --file ledger.json`, keeping the file
-outside the repository or in an ignored folder (it is not part of the diff):
+`ase task hunks TASK` lists each hunk with its stable id (`path#hash`, `.2` for a repeated edit),
+the categories it touches and, in `existing_code`, the places anywhere in the repository that repeat
+its new lines, literals or calls (`hits`; `similar_names` are only a hint). Record
+`ase task ledger TASK --file ledger.json`, keeping the file outside the repository or in an ignored
+folder (it is not part of the diff):
 
 ```json
 {"version": 1, "entries": [
@@ -263,12 +267,14 @@ outside the repository or in an ignored folder (it is not part of the diff):
    without grounds or with no existing cited line blocks; the questions and answers go into the
    final report.
 5. **Complexity and workarounds**: a script counts what is new (types, exceptions, functions,
-   parameters, flags, conditions, endpoints, extension points); a session cites an existing mechanism that
-   could replace each, and flags workarounds (a consumer compensating for a source fault, a flag
-   that compensates for the change's own side effect, a symptom patched instead of its cause). It
-   also flags pattern gaps, each citing the existing pattern as `path:line`: a value hardcoded or
-   repeated where the codebase has a configuration or settings pattern for its class, and a rule
-   enforced on one tier where the pattern enforces it on the server too. A condition derived from
+   parameters, flags, conditions, endpoints, extension points) and searches the whole repository for
+   places that repeat it; a session cites an existing mechanism that could replace each, says of every
+   found place why it does not fit (without that reason "none found" is a finding), and flags
+   workarounds (a consumer compensating for a source fault, a flag that compensates for the change's
+   own side effect, a symptom patched instead of its cause). It also flags pattern gaps, each citing
+   the existing pattern as `path:line`: a value hardcoded or repeated where the codebase has a
+   configuration or settings pattern for its class, and a rule enforced on one tier where the
+   pattern enforces it on the server too. A condition derived from
    an existing mapping or single source of truth is reuse, not a finding. A finding the owner
    decides otherwise is recorded as `owner_approval` on that hunk's entry and reported, not
    blocking.
@@ -291,6 +297,8 @@ outside the repository or in an ignored folder (it is not part of the diff):
    view, beside the part that reviews the file the finding names. Either review can close it; a
    part that still sees the defect reports it again, and the finding stays open.
 
+Findings of the sessions 2, 4 and 5 end `ase task verify` before the acceptance, test adequacy and
+code review sessions start (`change_justification.open_findings`); unanswered author questions do not.
 Fix each finding yourself, or raise it openly to the owner, then validate again. A human sees the
 PR only after every validator passes. What the records list as unverified reaches the owner in
 `ase task finish` before a push.

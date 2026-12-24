@@ -120,7 +120,8 @@ class ScopedReadinessTests(unittest.TestCase):
 
     def tracked_gap_task(self, *, legacy_approval=False):
         value=copy.deepcopy(self.approved['contract'])
-        value['unknowns']=[{'id':'destination','statement':'Missing destination','status':'UNRESOLVED','blocking_stage_ids':['publish']}]
+        value['unknowns']=[{'id':'destination','statement':'Missing destination','status':'UNRESOLVED','blocking_stage_ids':['publish'],
+                            'checked':'guide.md names none'}]
         task=self.tasks.revise('scope-task',value,expected_revision=self.approved['revision'])
         task=self.tasks.propose('scope-task',{'summary':'Prepare then publish','stage_ids':['draft','publish','follow-up']},expected_revision=task['revision'])
         if legacy_approval:
@@ -152,7 +153,8 @@ class ScopedReadinessTests(unittest.TestCase):
 
     def ambiguous_unknown_task(self, mapping, *, legacy_approval=False, resolved=False):
         value=copy.deepcopy(self.approved['contract'])
-        unknown={'id':'ambiguous','statement':'Impact is not established','status':'RESOLVED' if resolved else 'UNRESOLVED'}
+        unknown={'id':'ambiguous','statement':'Impact is not established','status':'RESOLVED' if resolved else 'UNRESOLVED',
+                 **({'resolution':'The owner: no impact'} if resolved else {'checked':'guide.md says nothing'})}
         if mapping is not None:unknown['blocking_stage_ids']=mapping
         value['unknowns']=[unknown]
         task=self.tasks.revise('scope-task',value,expected_revision=self.approved['revision'])

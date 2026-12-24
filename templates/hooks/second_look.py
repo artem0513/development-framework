@@ -124,6 +124,15 @@ def repositories(folder, edited=()):
     return sorted(found)
 
 
+def worked_in(folder, event, blocks):
+    tops = repositories(folder, edited_files(blocks))
+    if not (Path(folder) / '.git').exists():
+        return tops
+    used = json.dumps([event.get('cwd'), *(block.get('input') for block in blocks if block.get('type') == 'tool_use')], ensure_ascii=False)
+    return [top for top in tops if top == Path(folder).resolve().as_posix()
+            or re.search(rf'(?<![\w.-]){re.escape(Path(top).name)}(?![\w.-])', used, re.IGNORECASE)]
+
+
 def is_code(name):
     return Path(name).suffix.lower() not in PROSE and Path(name).name not in GENERATED
 
@@ -274,8 +283,9 @@ def named(files):
 def start_turn(event, repo, state):
     transcript = event.get('transcript_path')
     before = state.get('before') if state.get('deferred') else None
-    state.update(turn=size_of(transcript), marks=[], rounds=0, looked=0, asked=False, insisted=False,
-                 before=before or snapshot(repositories(repo), {}))
+    turn = size_of(transcript)
+    state.update(turn=turn, since=state.get('since', state['turn']) if before else turn, marks=[], rounds=0, looked=0, asked=False,
+                 insisted=False, before=before or snapshot(repositories(repo), {}))
     return {'hookSpecificOutput': {'hookEventName': 'UserPromptSubmit', 'additionalContext': BEFORE}}
 
 
@@ -294,10 +304,10 @@ def question_tool(event, state):
                                    'permissionDecisionReason': '\n- '.join([QUESTION_HEAD, *questions])}}
 
 
-def code_pass(event, repo, state, blocks):
+def code_pass(event, repo, state):
     before = state.get('before') or {}
-    edited = edited_files(blocks)
-    now = snapshot(repositories(repo, edited), before, edited)
+    blocks = rows(event.get('transcript_path'), state.get('since', state['turn']))
+    now = {**before, **snapshot(worked_in(repo, event, blocks), before, edited_files(blocks))}
     files, size = differences(before, now)
     if not files or (size < SMALLEST_CHANGE and not state.get('rounds')):
         return None
@@ -333,12 +343,12 @@ def end_turn(event, repo, state):
     transcript = event.get('transcript_path')
     blocks = rows(transcript, state.get('turn', 0))
     message = answer(event, blocks)
-    waiting = bool(event.get('background_tasks')) and not state.get('deferred')
+    waiting = bool(event.get('background_tasks')) and not state.get('deferred') and not state.get('rounds')
     since = lookups(rows(transcript, state['marks'][-1])) if state.get('marks') else None
     if since == 0 and not state.get('insisted') and state.get('rounds', 0) < 2:
         state['insisted'] = True
         return {'decision': 'block', 'reason': NOTHING_OPENED}
-    reason = None if waiting else code_pass(event, repo, state, blocks)
+    reason = None if waiting else code_pass(event, repo, state)
     state.update(deferred=waiting, insisted=not reason)
     reason = reason or answer_look(event, state, blocks, message)
     if not reason:

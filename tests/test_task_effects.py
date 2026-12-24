@@ -20,7 +20,7 @@ def contract(unknown_stage='implement'):
         'evidence': [{'id': 'tests', 'kind': 'test', 'parser': 'unittest',
                       'argv': [sys.executable, '-B', '-m', 'unittest', 'discover']}],
         'unknowns': [{'id': 'IDLE-DETECTION', 'statement': 'Must a failure be detected while nothing is syncing?',
-                      'blocking_stage_ids': [unknown_stage]}],
+                      'blocking_stage_ids': [unknown_stage], 'checked': 'The ticket names only failed renewals'}],
         'stages': [{'id': 'implement', 'acceptance_ids': ['ALERT']},
                    {'id': 'other', 'acceptance_ids': ['ALERT']}]}
 
@@ -79,8 +79,11 @@ class TaskEffectTests(unittest.TestCase):
         self.propose(task, [timer(kind='infrastructure', basis='DECISION', ref='IDLE-DETECTION')])
 
     def test_infrastructure_assumption_needs_a_recorded_resolution_before_approval(self):
-        for status, resolution in (('RESOLVED', None), ('CONFIRMED', '  '),
-                                   ('RESOLVED', 'Owner approved the named timer')):
+        unanswered = contract()
+        unanswered['id'], unanswered['unknowns'][0]['status'] = 'unanswered', 'RESOLVED'
+        with self.assertRaisesRegex(ValueError, 'RESOLVED without its answer'):
+            self.propose(self.tasks.create(unanswered), [timer(kind='infrastructure')])
+        for status, resolution in (('CONFIRMED', None), ('RESOLVED', 'Owner approved the named timer')):
             with self.subTest(status=status, resolution=resolution):
                 spec = contract()
                 spec['id'] += '-' + str(len(self.store.db.execute('SELECT id FROM tasks').fetchall()))

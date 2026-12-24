@@ -155,8 +155,10 @@ class VerificationService:
                 blind_sha256 = hash_value(blind_receipt)
             except (ValueError, OSError, KeyError, TypeError):
                 blind_findings = []  # The gate reports the unusable blind receipt.
-        _justification_passes(context, task, task_id, stage_id, chains['review'],
-                              review_schema_for(task['contract'], self.review_schema))
+        unsettled = _justification_passes(context, task, task_id, stage_id, chains['review'],
+                                          review_schema_for(task['contract'], self.review_schema))
+        if unsettled:
+            return unsettled
         planned = []
         journal = Findings(context.store)
         journal_scopes = {}
@@ -280,7 +282,7 @@ class VerificationService:
 def _justification_passes(context, task, task_id, stage_id, chain, base_schema):
     """Blind justification and the skeptical-lead pass: ticket, intent and diff only (whole-task verification)."""
     from . import justification, justification_sessions as passes
-    from .complexity import count
+    from .existing_code import things_with_hits
     from .hunks import load_patterns
     if stage_id is not None or not justification.enabled(task['contract']):
         return
@@ -289,14 +291,17 @@ def _justification_passes(context, task, task_id, stage_id, chain, base_schema):
     hunks, _, _ = justification.current_hunks(context.store, task['contract'], task_id, baseline, source)
     ids = [hunk['id'] for hunk in hunks]
     try:
-        new_things, _ = count(hunks, load_patterns(context.store.repo))
+        patterns = load_patterns(context.store.repo)
     except ValueError:
         return  # The invalid project patterns are a gate blocker; no validator session can be judged against them.
+    new_things, cut = things_with_hits(context.store.repo, hunks, source['files'], patterns)
     requirements = [row['id'] for row in (task['contract'].get('intent') or {}).get('requirements', [])]
     planned = [(passes.LABELS[purpose], chain, context._request(
         task_id, 'review', passes.schema(base_schema, purpose, ids, requirements, new_things),
         {'instruction': passes.INSTRUCTIONS[purpose], 'stage_id': None, 'purpose': purpose,
-         'hunks': passes.hunk_view(hunks), **({'new_things': new_things} if purpose == passes.COMPLEXITY else {})}))
+         'hunks': passes.hunk_view(hunks), **({'new_things': new_things} if purpose == passes.COMPLEXITY else {}),
+         **({'new_things_cut': cut + ' Judge the others from handoff.hunks; name what you could not judge in '
+                                     'unverified_material.'} if cut and purpose == passes.COMPLEXITY else {})}))
         for purpose in passes.PURPOSES]
     results, error = context._call(task_id, lambda timeout: _run_sessions(context, task_id, planned, timeout))
     for purpose in passes.PURPOSES:
@@ -305,6 +310,12 @@ def _justification_passes(context, task, task_id, stage_id, chain, base_schema):
             context._save('verification_justification', passes.key(task_id, None, purpose), receipt)
     if error is not None:
         raise error
+    verdict = GateService(context.store).gate(task_id)
+    if (verdict.get('change_justification') or {}).get('open_findings'):
+        return {**verdict, 'next_action': (
+            'Settle each finding in change_justification.open_findings (fix it, or record the owner\'s decision), then run '
+            '`ase task check ' + task_id + '` and `ase task verify ' + task_id + '`. The acceptance, test adequacy and '
+            'code review sessions were not started.')}
 
 
 def _build_backend_chains(context, task_id, contract):

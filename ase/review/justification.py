@@ -798,6 +798,7 @@ def justification_gate(store, contract, task_id, current, baseline, source):
     from .ablation import ablation_gate
     from . import justification_sessions as sessions
     from ..evidence.representation import part_key, parts
+    from ..findings import _journal_request
     from .complexity import count
     from .hunks import load_patterns
     hunks, files, problems = current_hunks(store, contract, task_id, baseline, source)
@@ -814,9 +815,9 @@ def justification_gate(store, contract, task_id, current, baseline, source):
             store, contract, task_id, read_record(store.db, 'verification', task_id + ':review')['payload'], versions)
         blocked += checked
     try:
-        new_things, totals = count(hunks, load_patterns(store.repo))
+        _, totals = count(hunks, load_patterns(store.repo))
     except ValueError:
-        new_things, totals = [], {}  # The pattern error is already a blocked reason from current_hunks.
+        totals = {}  # The pattern error is already a blocked reason from current_hunks.
     ablation_blocked, gaps = ablation_gate(store, task_id, current['fingerprint'], current['checks'], hunks, entries)
     blocked += ablation_blocked
     rejected = []
@@ -851,13 +852,15 @@ def justification_gate(store, contract, task_id, current, baseline, source):
         if purpose == sessions.BLIND:
             rejected += sessions.blind_gate(contract, entries, hunks, receipt, store)
         elif purpose == sessions.COMPLEXITY:
-            found, report['owner_decided'] = sessions.complexity_gate(receipt, new_things, entries, store)
+            judged = _journal_request(receipt)['handoff']['new_things']
+            found, report['owner_decided'] = sessions.complexity_gate(receipt, judged, entries, store)
             report['rejected_simplifications'] = sessions.rejected_simplifications(receipt)
             rejected += found
         else:
             author_blocked, report['author_questions'] = sessions.author_gate(store, contract, task_id, receipt, entries,
                                                                              versions)
             blocked += author_blocked
+    report['open_findings'] = rejected
     return blocked, rejected, report
 
 

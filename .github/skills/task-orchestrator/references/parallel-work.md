@@ -32,12 +32,12 @@ The result JSON has `attempt_id`, actual `agent_id`, `status` (`COMPLETE`, `FAIL
 ase delegation result TASK WORK --attempt ATTEMPT --expected-revision N --file result.json
 ase delegation accept TASK WORK --attempt ATTEMPT --expected-revision N --coordinator LEAD --summary "Compared result with original inputs"
 ase delegation recover TASK
-ase restore TASK
+ase restore TASK --full
 ```
 
 The lead checks actual output before accepting it. `RESULT_READY` is receipt of a result; `ACCEPTED` is coordinator acceptance of advisory work, not original semantic AC or a permission to apply edits. Dependent dispatch requires intact accepted results and current original context. Accepted research remains dated history after legitimate integration; register fresh work when changed context invalidates a dependency. Shared runtime mutations stay serialized through their existing authority/operation paths.
 
-After interruption, inspect restore/recover before spawning. A complete sealed result can be recovered for the same attempt without another worker. `DISPATCHING`, `RUNNING` or `UNKNOWN` without a recoverable result requires observing the original native worker; attach or record its positive matching result. Timeout, missing acknowledgement and absence from one list do not prove that it never started. There is no automatic retry/expiry/reset. Cancel only undispatched work or discard a recorded terminal result with a reason; active/unknown attempts must be reconciled. Reuse the logical work ID rather than creating aliases to evade its history.
+After interruption, inspect `restore --full`/recover before spawning. A complete sealed result can be recovered for the same attempt without another worker. `DISPATCHING`, `RUNNING` or `UNKNOWN` without a recoverable result requires observing the original native worker; attach or record its positive matching result. Timeout, missing acknowledgement and absence from one list do not prove that it never started. There is no automatic retry/expiry/reset. Cancel only undispatched work or discard a recorded terminal result with a reason; active/unknown attempts must be reconciled. Reuse the logical work ID rather than creating aliases to evade its history.
 
 Unsettled delegated work blocks task closure/publication; ase checks again at publication launch. Native observation metadata is supplied by the trusted coordinator and is not independently authenticated provider evidence. The registry cannot prevent a bot from bypassing this cooperative protocol. Complete valid saved results/process crashes are covered; raw transient output, power loss and hostile same-user enforcement are not.
 

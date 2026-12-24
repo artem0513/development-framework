@@ -1,0 +1,181 @@
+from collections import defaultdict
+from functools import lru_cache
+import keyword
+import re
+
+from .comments import GENERATED_FILE, comment_only_lines, language, unparsed
+from .complexity import MAX_LINE_CHARACTERS, NOT_PRODUCTION, count, cut
+from .hunks import NOT_NAMES, _block_end, _definitions, _enum_source, _indent, _openings, identifier_words
+from .tracing import read_corpus
+
+IDIOM_PLACES = 5
+COPY_PLACES = 30
+COPIED_LINES = 3
+TELLING_NAMES = 5
+SHARED_MARKS = 2
+SIMILAR_NAME_WORDS = 2
+SIMILAR_NAME_RATIO = 0.6
+MAX_HITS = 3
+EXCERPT_LINES = 6
+HEADED = ('functions', 'types')
+KEYWORDS = NOT_NAMES | set(keyword.kwlist) | {
+    'bool', 'const', 'false', 'function', 'int', 'let', 'null', 'private', 'public', 'self', 'static', 'string', 'this',
+    'true', 'undefined', 'var', 'void'}
+LONG_ENOUGH = re.compile(r'(?:\W*\w){8}')
+STRING = re.compile(r'''("[^"\n]*"|'[^'\n]*')''')
+OWN_NAME = re.compile(r'(?<![.\w@])[a-z_]\w*(?!\w|\s*\()')
+NAME = re.compile(r'[A-Za-z_]\w+')
+MARK = re.compile(r'''"([^"\n]{4,})"|'([^'\n]{4,})'|\b([A-Za-z_]\w*)\s*\(''')
+
+
+def searched(path):
+    return _enum_source(path) and (language(path) is not None or unparsed(path)) and not (
+        NOT_PRODUCTION.search(path) or GENERATED_FILE.search(path))
+
+
+def _names(line):
+    return set(NAME.findall(line)) - KEYWORDS
+
+
+def _shape(line):
+    return ''.join(part if index % 2 else OWN_NAME.sub(lambda name: name[0] if name[0] in KEYWORDS else '_', part)
+                   for index, part in enumerate(STRING.split(line)))
+
+
+def _marks(line):
+    found = {('call', call) if call else ('literal', double or single) for double, single, call in MARK.findall(line)
+             if call not in KEYWORDS}
+    if LONG_ENOUGH.match(line) and _names(line):
+        found |= {('line', line), ('line', _shape(line))}
+    return found
+
+
+def _new_lines(thing, hunk, lines):
+    added = [number for tag, _, _, first, last in hunk['opcodes'] if tag != 'equal' for number in range(first, last)]
+    start = next((number for number in added if lines[number].strip()[:MAX_LINE_CHARACTERS] == thing['line']), None)
+    if start is None:
+        return []
+    end = _block_end(lines, start)
+    kept = {line.strip() for line in hunk['removed']}
+    return [number for number in added if start <= number < end and lines[number].strip() not in kept]
+
+
+def _home(lines, units, number):
+    around = [start for start, end in units if start <= number < end]
+    return around[-1] if around else next((
+        above for above in range(number - 1, -1, -1)
+        if re.search(r'\w', lines[above]) and _indent(lines[above]) < _indent(lines[number])), number)
+
+
+def _telling(own, numbers):
+    return len(set().union(*(_names(own[number][0]) for number in numbers))) >= TELLING_NAMES
+
+
+def _repeats(thing, own, found, usual):
+    repeated = {number for number, marks in found.items() if any(kind == 'line' for kind, _ in marks)}
+    if len(repeated | usual) >= max(COPIED_LINES, len(own) / 2) and _telling(own, repeated | usual):
+        repeated |= usual
+    covered = (len(repeated) + sum(len(marks) / sum(kind != 'line' for kind, _ in own[number][1])
+                                   for number, marks in found.items() if number not in repeated)) / len(own)
+    if not repeated:
+        shared = set().union(*found.values())
+        literal = any(kind == 'literal' for kind, _ in shared)
+        return (literal + covered) / 2 if len(shared) >= SHARED_MARKS and covered >= 1 / 3 else 0
+    copied = _telling(own, repeated) and (len(repeated) >= COPIED_LINES or covered >= 1 / 2)
+    return 1 + covered if copied or thing['kind'] == 'functions' and covered >= 2 / 3 else 0
+
+
+def _similar(name, definitions, path):
+    words = identifier_words(name)
+    return [place + ' ' + line for other, other_words, other_path, place, line in definitions
+            if len(words & other_words) >= max(SIMILAR_NAME_WORDS, SIMILAR_NAME_RATIO * len(words | other_words))
+            and (other, other_path) != (name, path)][:MAX_HITS]
+
+
+def _own_lines(things, hunks, lines, patterns, commented):
+    by_id = {hunk['id']: hunk for hunk in hunks}
+    named_here = {name for hunk in hunks for name in _definitions(patterns['definitions'], hunk['added'])}
+    claimed, result = set(), {}
+    for index, thing in sorted(enumerate(things), key=lambda row: row[1]['kind'] != 'functions'):
+        path = by_id[thing['hunk']]['path']
+        if path not in lines:
+            continue
+        numbers = [number for number in _new_lines(thing, by_id[thing['hunk']], lines[path]) if (path, number) not in claimed]
+        claimed.update((path, number) for number in numbers)
+        own = {}
+        for number in numbers[1:] if thing['kind'] in HEADED and len(numbers) > 1 else numbers:
+            line = lines[path][number].strip()
+            marks = {mark for mark in _marks(line) if mark[0] != 'call' or mark[1] not in named_here}
+            if marks and line not in commented(path):
+                own[number] = (line, marks)
+        result[index] = (path, numbers, own)
+    return result
+
+
+def _look_up(lines, wanted, names, patterns):
+    places, definitions = {mark: [] for mark in wanted}, []
+    words = {word for name in names for word in identifier_words(name)}
+    named = re.compile('|'.join(sorted(words))) if words else None
+    for path in sorted(lines) if wanted or named else ():
+        for number, line in enumerate(lines[path]):
+            for mark in _marks(line.strip()):
+                if mark in places:
+                    places[mark].append((path, number))
+            if named and named.search(line.lower()):
+                at = path + ':' + str(number + 1)
+                definitions += [(name, identifier_words(name), path, at, line.strip()[:MAX_LINE_CHARACTERS])
+                                for name in _definitions(patterns['definitions'], [line])]
+    return places, definitions
+
+
+def existing_code(things, hunks, texts, patterns):
+    lines = {path: text.splitlines() for path, text in texts.items() if searched(path)}
+    commented = lru_cache(None)(lambda path: comment_only_lines(path, texts[path]))
+    own_lines = _own_lines(things, hunks, lines, patterns, commented)
+    names = {index: name for index in own_lines if things[index]['kind'] == 'functions'
+             for name in _definitions(patterns['definitions'], [things[index]['line']])}
+    places, definitions = _look_up(lines, {mark for _, _, own in own_lines.values() for _, marks in own.values()
+                                           for mark in marks}, names.values(), patterns)
+    units, reported, result = {}, set(), [dict(thing) for thing in things]
+
+    def home_of(path, number):
+        if path not in units:
+            starts, _ = _openings(lines[path], patterns['definitions'])
+            units[path] = [(start, _block_end(lines[path], start)) for start in starts]
+        return path, _home(lines[path], units[path], number)
+
+    for index, (path, numbers, own) in own_lines.items():
+        homes = defaultdict(lambda: (defaultdict(set), set(), set()))
+        around = home_of(path, numbers[0]) if own else None
+        for number, (_, marks) in own.items():
+            for mark in marks:
+                spots = [spot for spot in places[mark] if spot[0] != path or spot[1] not in numbers]
+                rare = len(spots) <= IDIOM_PLACES
+                for other, at in spots if rare or mark[0] == 'line' and len(spots) <= COPY_PLACES else ():
+                    home = home_of(other, at)
+                    if home != around and lines[other][at].strip() not in commented(other):
+                        found, usual, matched = homes[home]
+                        if rare:
+                            found[number].add(mark)
+                        else:
+                            usual.add(number)
+                        matched.add(at)
+        ranked = sorted((-score, home, matched) for home, (found, usual, matched) in homes.items()
+                        if (home, around) not in reported and (score := _repeats(things[index], own, found, usual)))[:MAX_HITS]
+        reported.update((around, home) for _, home, _ in ranked)
+        if ranked:
+            result[index]['hits'] = [{'at': other + ':' + str(home + 1), 'excerpt': [
+                str(at + 1) + ': ' + lines[other][at].strip()[:MAX_LINE_CHARACTERS]
+                for at in sorted({home, *matched})[:EXCERPT_LINES]]} for _, (other, home), matched in ranked]
+        similar = _similar(names[index], definitions, path) if index in names else []
+        if similar:
+            result[index]['similar_names'] = similar
+    return result
+
+
+def things_with_hits(root, hunks, paths, patterns):
+    things, totals = count(hunks, patterns)
+    if not things:
+        return [], None
+    texts = read_corpus(root, filter(searched, sorted(paths))).texts
+    return existing_code(things, hunks, texts, patterns), cut(things, totals)

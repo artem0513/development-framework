@@ -108,6 +108,9 @@ class UniversalCLITests(unittest.TestCase):
         finish = {"finish_reason": "paused", "summary": "Saved guide", "next_action": "Review guide", "context": {"summary": "Guide awaits review"}, "blockers": []}
         closure = self.cli("session", "finish", "guide", "editing", "--closure-key", "close-1", "--expected-revision", "0", "--expected-context-revision", "0", "--file", self.payload(finish))
         self.assertEqual(closure["state"], "PAUSED")
+        dropped = self.cli("session", "finish", "guide", "other", "--closure-key", "close-2", "--expected-revision", "1", "--expected-context-revision", "1",
+                           "--file", self.payload({**finish, "finish_reason": "cancelled"}), ok=3)
+        self.assertIn("ase task cancel guide", dropped["error"])
         worklog = self.cli("worklog", "--start", "2026-01-01", "--until", "2027-01-01")
         self.assertTrue(worklog["events"])
         self.cli("meeting", "--start", "2026-01-01", "--until", "2027-01-01")

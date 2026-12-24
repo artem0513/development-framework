@@ -171,7 +171,7 @@ def finish(store, task_id, base, *, allow_protected=False, allow_large=False, al
     from . import ci_check
     from .report_md import render
     from .state import read_record
-    from .tasks import TaskService, changed_before_approval, current_approval_decisions, outside_scope
+    from .tasks import TaskService, approval_words, changed_before_approval, current_approval_decisions, outside_scope
     from .usage import task_usage
     from .repositories import repository_path, task_repository
     from .remote_work import finish as finish_elsewhere, task_elsewhere
@@ -283,8 +283,17 @@ def finish(store, task_id, base, *, allow_protected=False, allow_large=False, al
                           + ' Evidence: ' + row['evidence'] + ' Recommendation: ' + row['recommendation'])
     # What was not checked reaches the owner before a push, not only the gate's JSON. It is listed, never a reason to
     # hold READY: an honest list must cost nothing.
-    not_verified = list((gate.get('change_justification') or {}).get('unverified') or [])
+    justified = gate.get('change_justification') or {}
+    not_verified = list(justified.get('unverified') or [])
     not_verified += list(dict.fromkeys(gate.get('not_checked', []) + comment_limits))
+    not_verified += ['Not shown by a test: ' + ', '.join(gap['hunks']) + ': ' + str(gap['coverage_gap'])
+                     for gap in justified.get('coverage_gaps') or []]
+    from .findings import Findings
+    from .obligations import dropped_subtasks
+    for_owner = (['Minor review finding, not blocking: ' + row for row in Findings(store).minor(task, gate.get('fingerprint'))]
+                 + dropped_subtasks(store, task_id)
+                 + ['Simpler variant considered and rejected: ' + row for row in justified.get('rejected_simplifications') or []]
+                 + ['Finding closed by an owner approval: ' + str(row) for row in justified.get('owner_decided') or []])
     outside = outside_scope(store.repo, task['contract'], committed)
     if outside:
         not_verified.append('Changed outside the scope the plan was approved for: ' + ', '.join(outside[:10])
@@ -347,7 +356,7 @@ def finish(store, task_id, base, *, allow_protected=False, allow_large=False, al
             'pending_events': inbox['events'], 'pending_events_hint': events_hint,
             'head': head, 'base': base, 'merge_base': fork, 'repository': str(repo), 'gate_status': gate.get('status'), 'overrides': overrides,
             'override_owner': override_owner, 'needs_owner_review': review, 'owner_asserted': asserted,
-            'not_verified': not_verified,
+            'not_verified': not_verified, 'for_the_owner': for_owner, 'owner_replies': approval_words(store, task),
             'approval_provenance': 'owner_asserted' if unverified else 'captured_prompt' if approvals else None,
             'ci_check': {'status': check['status'], 'findings': check['findings'], 'checked': check.get('checked')},
             'dirty': dirty,

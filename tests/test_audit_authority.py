@@ -346,7 +346,7 @@ class AuditAuthorityTests(unittest.TestCase):
                 {"id": "deferred", "scope": {"resources": ["deferred-command-ran"], "effects": ["command"]},
                  "acceptance_ids": ["B"], "unknown_ids": ["access"]}],
             "unknowns": [{"id": "access", "statement": "Production authority not yet granted",
-                "status": "UNRESOLVED", "blocking_stage_ids": ["deferred"]}]}
+                "status": "UNRESOLVED", "blocking_stage_ids": ["deferred"], "checked": "No grant is recorded"}]}
         return value
 
     def test_task_wide_checks_skip_unapproved_stage(self):

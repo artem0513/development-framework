@@ -25,6 +25,7 @@ OPEN_STEP_STATUSES = ("open", "awaiting-owner")
 LOG_EXCERPT_LIMIT_BYTES = 64 * 1024
 GATE_REASON_LIMIT = 8
 WAITING_LIMIT = 3
+HELPER_LIMIT = 8
 RECORDS_KIND = "recorded_evidence"
 HEADS_KIND = "repository_heads"
 DISPOSITIONS_KIND = "evidence_dispositions"
@@ -225,6 +226,8 @@ def step(store, task_id, step_id, status, *, note=None, user_message_ref=None):
     tasks = TaskService(store)
     with transaction(store.db) as db:
         task = tasks.snapshot(task_id)
+        if task["state"] == "CANCELLED":
+            raise ValueError("Task " + task_id + " is CANCELLED; its steps are closed")
         approval = _approved(store, task)
         if approval is None:
             raise ValueError("Plan steps are tracked once the owner approved the current proposal")
@@ -466,6 +469,37 @@ def _children(store, task_id):
             yield row[0], child
 
 
+def child_items(store, task):
+    required = {stage.get("required_child_task_id") for stage in task["contract"]["stages"]}
+    return [{"kind": "child", "id": key, "status": child["state"], "problem": "child task is " + child["state"]
+             + (", but a stage requires it: revise the contract without this `required_child_task_id`"
+                if child["state"] == "CANCELLED" else "")}
+            for key, child in _children(store, task["task_id"])
+            if child["state"] not in TERMINAL_STATES or (child["state"] == "CANCELLED" and key in required)]
+
+
+def dropped_subtasks(store, task_id):
+    return [line for key, child in _children(store, task_id)
+            for line in (["Subtask dropped, not done: " + key] if child["state"] == "CANCELLED" else []) + dropped_subtasks(store, key)]
+
+
+def _helper_items(store, task_id):
+    from .delegations import DelegationRegistry
+    objected, others = [], []
+    for row in DelegationRegistry(store).relevant(task_id):
+        if row["state"] in {"ACCEPTED", "CANCELLED"}:
+            continue
+        result = row.get("result_summary")
+        answer = (", answered " + result["status"] + ": " + result["summary"][:300]) if result else ""
+        (objected if result and result["status"] != "COMPLETE" else others).append(
+            {"kind": "helper", "id": row["id"], "status": row["state"], "problem": row["state"] + answer})
+    items = objected + others
+    if len(items) > HELPER_LIMIT:
+        items[HELPER_LIMIT:] = [{"kind": "helper", "id": "others", "status": "OPEN", "problem": str(len(items) - HELPER_LIMIT)
+                                 + " more, `ase delegation list " + task_id + "`"}]
+    return items
+
+
 def _open_root_tasks(store, *, approved):
     known = {row[0] for row in store.db.execute("SELECT DISTINCT task_id FROM runtime_events WHERE kind='approval'")}
     rows = store.db.execute("SELECT key,payload FROM runtime_records WHERE kind='task' ORDER BY updated DESC")
@@ -494,6 +528,8 @@ def open_items(store, task_id, *, run_gate=True):
     task = tasks.snapshot(task_id)
     if task["legacy_v1"]:
         raise ValueError("Legacy task has no v2 obligations; revise it to a v2 contract")
+    if task["state"] == "CANCELLED":
+        return {"task_id": task_id, "state": task["state"], "items": [], "accepted_blocked": []}
     plan = tasks.execution_plan(task_id)
     specs = _recorded_specs(plan["checks"])
     evaluation = _evaluate_recorded(store, task, specs)
@@ -517,8 +553,9 @@ def open_items(store, task_id, *, run_gate=True):
     else:
         items.extend(_checked_items(store, task, plan, fresh=run_gate))
         items.extend(_step_items(store, task))
-        items.extend({"kind": "child", "id": key, "status": child["state"], "problem": "child task is " + child["state"]}
-                     for key, child in _children(store, task_id) if child["state"] != "COMPLETED")
+        items.extend(child_items(store, task))
+        if not (run_gate and all_remote):
+            items.extend(_helper_items(store, task_id))
         stored = read_record(store.db, "gate", task_id)["payload"]
         report["last_gate_status"] = stored.get("status") if stored else None
         if all_remote:

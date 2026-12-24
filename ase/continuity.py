@@ -37,6 +37,11 @@ def _observation(repo):
     return observed
 
 
+def _drift(previous, current):
+    return [key for key in ("repository", "branch", "commit", "fingerprint", "worktree")
+            if previous and previous.get(key) != current.get(key)]
+
+
 class Continuity:
     def __init__(self, store):
         self.store = store
@@ -93,8 +98,7 @@ class Continuity:
         checkpoint = self.snapshot(task_id)
         current = _observation(self.store.repo)
         previous = checkpoint["observation"]
-        drift = [key for key in ("repository", "branch", "commit", "fingerprint", "worktree")
-                 if previous and previous.get(key) != current.get(key)]
+        drift = _drift(previous, current)
         identity = self.store.db.execute("SELECT locator FROM task_identities WHERE task_id=?", (task_id,)).fetchone()
         return {"task_id": task_id, "task": self.store.task(task_id), "task_url": identity[0] if identity else None,
                 "decisions": [dict(r) for r in self.store.db.execute("SELECT * FROM decisions WHERE task_id=? ORDER BY id DESC LIMIT 20", (task_id,))],
@@ -102,6 +106,48 @@ class Continuity:
                 "checkpoint": checkpoint, "current": current, "drift": drift,
                 "coverage": self.coverage(task_id), "delegations": DelegationRegistry(self.store).snapshot(task_id),
                 "coordinator_events": CoordinatorEvents(self.store).snapshot(task_id),
+                "authority": "Observations only; no execution or publication authorization"}
+
+    def brief(self, task_id):
+        from .coordinator import CoordinatorEvents
+        from .obligations import report
+        from .repositories import repository_path, task_repository
+        from .tasks import TaskService, approval_words, owner_notes
+        tasks = TaskService(self.store)
+        task = tasks.snapshot(task_id)
+        if task["legacy_v1"]:
+            return self.restore(task_id)
+        checkpoint = self.snapshot(task_id)
+        current, previous = _observation(self.store.repo), checkpoint["observation"]
+        contract, proposal = task["contract"], task.get("proposal") or {}
+        try:
+            nested = task_repository(self.store.repo, contract)["path"]
+            source = _observation(repository_path(self.store.repo, nested)) if nested else current
+        except (OSError, ValueError) as error:
+            source = {"repository": None, "branch": None, "commit": None, "worktree": "unknown: " + str(error)}
+        no_git = ["unknown: no Git root in this folder"]
+        changed = no_git if "limitation" in source else source["worktree"].splitlines()
+        events = CoordinatorEvents(self.store).pending(task_id)["events"]
+        intent = contract.get("intent") or {}
+        return {"task_id": task_id, "state": task["state"], "parent_task_id": contract.get("parent_task_id"),
+                "checkpoint": {key: checkpoint[key] for key in ("revision", "payload")},
+                "next_command": tasks.readiness(task_id, include_progress=True).get("next_action"),
+                "request": contract["request"], "scope": contract["scope"].get("resources", []),
+                "requirements": [row["id"] + ": " + row["text"] for row in intent.get("requirements", [])],
+                "acceptance": [row["id"] + ": " + row["expected"] for row in contract["acceptance"]],
+                "answers": [row["id"] + ": " + str(row["resolution"]) for row in contract.get("unknowns", []) if row.get("resolution")],
+                "decisions": [row["decision"] + " (" + row["rationale"] + ")" for row in self.store.db.execute(
+                    "SELECT decision,rationale FROM decisions WHERE task_id=? ORDER BY id DESC LIMIT 20", (task_id,))],
+                "plan": {key: value for key, value in proposal.items() if value and key not in {"task_id", "stage_ids"}},
+                "approved_stage_ids": task["approved_stage_ids"], "owner_replies": approval_words(self.store, task),
+                "open_items": report(self.store, task_id, run_gate=False)["summary"],
+                "tell_owner_in_plan": owner_notes(contract),
+                "changed_since_checkpoint": (["unknown: checkpoints do not cover this nested repository"] if source is not current
+                                             else no_git if "limitation" in current else _drift(previous, current)),
+                "repository": source["repository"], "branch": source["branch"], "commit": source["commit"],
+                "uncommitted": changed[:20] + (["and " + str(len(changed) - 20) + " more: `git status`"] if len(changed) > 20 else []),
+                "unprocessed_events": len(events),
+                "more": "`ase restore " + task_id + " --full` adds the whole contract, sessions, helper records and events",
                 "authority": "Observations only; no execution or publication authorization"}
 
     def source_record(self, task_id, payload, expected_sequence):

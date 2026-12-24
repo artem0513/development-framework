@@ -44,6 +44,12 @@ class UsageTests(unittest.TestCase):
         self.assertEqual((result['total']['input_tokens'], result['total']['output_tokens'], result['total']['cost_usd']), (30, 3, 0.3))
         self.assertEqual((len(result['sessions']), result['sessions_without_usage']), (2, 1))
 
+    def test_every_kind_of_review_session_is_counted(self):
+        store = _Store()
+        for number, kind in enumerate(('verification', 'verification_part', 'verification_blind', 'verification_justification')):
+            store.put(kind, 't1:' + str(number), {'terminal': {'usage': {'input_tokens': 1}, 'total_cost_usd': 0.5}})
+        self.assertEqual(task_usage(store, 't1')['total']['cost_usd'], 2.0)
+
 
 if __name__ == '__main__':
     unittest.main()

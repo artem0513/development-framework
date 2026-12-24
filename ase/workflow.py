@@ -24,7 +24,7 @@ from .state import append_event, encode, hash_value, read_record, text, transact
 from .store import now
 from .projects import _safe_state
 from .native_paths import logical_path, state_io
-from .tasks import (DIAGNOSTIC_APPROVAL_ACTION, TaskService, approval_for_stage, current_candidate_blocker,
+from .tasks import (DIAGNOSTIC_APPROVAL_ACTION, TERMINAL_STATES, TaskService, approval_for_stage, current_candidate_blocker,
                     diagnostic_approval_pending, proposal_sequence, record_baseline)
 from .recovery import initial_history, bind_stage, canonical_failures, progress_tokens, group_tokens, original_case_progress, task_bound_contexts, initialize_timing, task_active_seconds
 
@@ -73,7 +73,7 @@ def _exclusive(path):
                 import fcntl
                 fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            raise ValueError("Another execution owns this root task") from None
+            raise ValueError("Another execution owns this root task; wait for it or ask it to stop with `ase task stop`") from None
         try:
             yield
         finally:
@@ -753,6 +753,83 @@ class WorkflowController:
             write_record(db, "stop", task_id, value, expected_revision=latest["revision"])
         return {**self.tasks.snapshot(task_id), "stop": value}
 
+    def _settle_interrupted_call(self, root_id, active):
+        elapsed = max(0, (datetime.fromisoformat(now()) - datetime.fromisoformat(active["payload"]["started"])).total_seconds())
+        if active['payload'].get('implementation_capture'):
+            try:
+                from .candidate_capture import completed_interval
+                elapsed = completed_interval(self, active['payload'], root_id)
+            except (ValueError, OSError, KeyError, TypeError):
+                # Partial/invalid/legacy calls cannot establish a trusted
+                # completion time; retain conservative bounded charging.
+                pass
+        with transaction(self.store.db) as db:
+            owner = active["payload"].get("task_id")
+            if owner is not None and self._root_task(owner) != root_id:
+                raise ValueError("Interrupted call owner differs from its root")
+            self.charge_time(owner or root_id, min(elapsed, active["payload"]["timeout"]), attributed=owner is not None)
+            write_record(db, "active_call", root_id, None, expected_revision=active["revision"])
+
+    def _close_interrupted_session(self, journal, previous):
+        old_session = journal.session(previous["task_id"], previous["session_id"])
+        if old_session["payload"] and old_session["payload"]["status"] == "RUNNING":
+            previous_task = self.tasks.snapshot(previous["task_id"])
+            revision = self.store.db.execute("SELECT COALESCE(MAX(revision),0) FROM checkpoints WHERE task_id=?", (previous["task_id"],)).fetchone()[0]
+            journal.finish_session(previous["task_id"], previous["session_id"], {"finish_reason": "interrupted",
+                "summary": "Previous coordinator ended without a closure", "next_action": "Reconcile actual effects and resume approved work",
+                "context": {"summary": previous_task["contract"]["request"][:4000]}}, closure_key=previous["session_id"] + ":recovered",
+                expected_revision=revision, expected_context_revision=journal.context()["revision"])
+
+    def cancel(self, task_id, *, reason, user_message_ref):
+        from .delegations import DelegationRegistry
+        from .findings import _excerpt, capture_in_use
+        from .journal import Journal
+        from .obligations import _children
+        from .prompts import resolve
+        text(reason, "cancel reason", limit=2000)
+        ref = text(user_message_ref, "user_message_ref", limit=500).strip()
+        captured = resolve(self.store, ref)
+        lineage = [task["task_id"] for task in self._ancestry(task_id)]
+        if captured is None and any(capture_in_use(self.store, item) for item in lineage):
+            raise ValueError("This task uses prompt capture: dropping it needs the owner's prompt:<id> from `ase prompt list`")
+        with self._ownership(task_id), transaction(self.store.db) as db:
+            task = self.tasks.snapshot(task_id)
+            if task["state"] in TERMINAL_STATES:
+                raise ValueError("Task is already " + task["state"])
+            decided = [(read_record(db, "approval", item)["payload"] or {}).get("approved_at_utc") for item in lineage]
+            if captured is not None and captured["captured"] <= max([self.store.task(task_id)["created"], *filter(None, decided)]):
+                raise ValueError("The cited owner prompt predates the task or its approval; cite the owner's decision to drop it")
+            dropped = [task_id]
+            for parent in dropped:
+                dropped += [key for key, child in _children(self.store, parent) if child["state"] not in TERMINAL_STATES]
+            operations = [json.loads(row[0]) or {} for row in db.execute("SELECT payload FROM runtime_records WHERE kind='operation'")]
+            uncertain = [row["action_id"] for row in operations
+                         if row.get("task_id") in dropped and row["state"] not in {"PREPARED", "APPLIED", "ABSENT"}]
+            if uncertain:
+                raise ValueError("Uncertain external operation: " + ", ".join(uncertain) + ". Establish whether it took effect "
+                                 "first; a dropped task would hide it")
+            journal, root_id = Journal(self.store), lineage[-1]
+            call, workflow = (read_record(db, kind, root_id) for kind in ("active_call", "active_workflow"))
+            if (call["payload"] or {}).get("task_id") in dropped:
+                self._settle_interrupted_call(root_id, call)
+            if (workflow["payload"] or {}).get("task_id") in dropped:
+                self._close_interrupted_session(journal, workflow["payload"])
+                self._save("active_workflow", root_id, None)
+            summary = ("Dropped by the owner (" + ref + (', captured: "' + _excerpt(captured["text"]) + '"' if captured
+                       else ", not verified") + "): " + reason)
+            for item in reversed(dropped):
+                session_id = "cancel-" + uuid.uuid4().hex
+                journal.start_session(item, session_id)
+                revision = db.execute("SELECT COALESCE(MAX(revision),0) FROM checkpoints WHERE task_id=?", (item,)).fetchone()[0]
+                closure = journal.finish_session(item, session_id, {"finish_reason": "cancelled", "summary": summary,
+                    "next_action": "None: the task is dropped; edits already in the working tree stay there",
+                    "context": {"summary": "Task " + item + " was dropped: " + reason},
+                    "events": [{"kind": "blocker_resolved", "blocker_id": row["id"], "summary": "The task was dropped"}
+                               for row in journal.active_blockers() if row["task_id"] == item]},
+                    closure_key=session_id + ":closure", expected_revision=revision, expected_context_revision=journal.context()["revision"])
+        return {**self.tasks.snapshot(task_id), "closure": closure, "dropped_subtasks": dropped[1:],
+                "helpers_to_stop": DelegationRegistry(self.store).closure_blockers(task_id)}
+
     def _save(self, kind, task_id, value):
         with transaction(self.store.db) as db:
             old = read_record(db, kind, task_id)
@@ -1235,33 +1312,11 @@ class WorkflowController:
             if active["payload"]:
                 if not resume:
                     raise ValueError("Interrupted call needs explicit resume")
-                elapsed = max(0, (datetime.fromisoformat(now()) - datetime.fromisoformat(active["payload"]["started"])).total_seconds())
-                if active['payload'].get('implementation_capture'):
-                    try:
-                        from .candidate_capture import completed_interval
-                        elapsed = completed_interval(self, active['payload'], root_id)
-                    except (ValueError, OSError, KeyError, TypeError):
-                        # Partial/invalid/legacy calls cannot establish a trusted
-                        # completion time; retain conservative bounded charging.
-                        pass
-                with transaction(self.store.db) as db:
-                    owner = active["payload"].get("task_id")
-                    if owner is not None and self._root_task(owner) != root_id:
-                        raise ValueError("Interrupted call owner differs from its root")
-                    self.charge_time(owner or root_id, min(elapsed, active["payload"]["timeout"]), attributed=owner is not None)
-                    write_record(db, "active_call", root_id, None, expected_revision=active["revision"])
+                self._settle_interrupted_call(root_id, active)
             journal = Journal(self.store)
             old_workflow = read_record(self.store.db, "active_workflow", root_id)
             if old_workflow["payload"]:
-                previous = old_workflow["payload"]
-                old_session = journal.session(previous["task_id"], previous["session_id"])
-                if old_session["payload"] and old_session["payload"]["status"] == "RUNNING":
-                    previous_task = self.tasks.snapshot(previous["task_id"])
-                    revision = self.store.db.execute("SELECT COALESCE(MAX(revision),0) FROM checkpoints WHERE task_id=?", (previous["task_id"],)).fetchone()[0]
-                    journal.finish_session(previous["task_id"], previous["session_id"], {"finish_reason": "interrupted",
-                        "summary": "Previous coordinator ended without a closure", "next_action": "Reconcile actual effects and resume approved work",
-                        "context": {"summary": previous_task["contract"]["request"]}}, closure_key=previous["session_id"] + ":recovered",
-                        expected_revision=revision, expected_context_revision=journal.context()["revision"])
+                self._close_interrupted_session(journal, old_workflow["payload"])
             session_id = uuid.uuid4().hex
             journal.start_session(task_id, session_id)
             self._save("active_workflow", root_id, {"task_id": task_id, "session_id": session_id})

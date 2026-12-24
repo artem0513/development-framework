@@ -117,6 +117,23 @@ class MixedProfileTests(unittest.TestCase):
                    for ac in task["contract"]["acceptance"]]} if receipt["role"] == "ac" else {"findings": [], "summary": "Protocol-only fixture for mixed-profile routing; no independent semantic acceptance."}
         return {"evidence_kind": "independent_cli", "result": {"payload": payload, "session_id": receipt["execution_id"]}}
 
+    def test_the_request_message_does_not_approve_a_plan_with_an_infrastructure_stage(self):
+        from ase.prompts import capture
+        request = capture(self.store, {"prompt": "Write the guide and open the port", "session_id": "owner"})["id"]
+        for profile, allowed in (("research", True), ("infrastructure", False)):
+            value = mixed_contract(profile)
+            value["stages"][1]["profile"] = profile
+            value["sources"] = [{"id": "REQUEST", "locator": request}]
+            task = self.tasks.create(value)
+            stages = [stage["id"] for stage in value["stages"]]
+            task = self.tasks.propose(profile, {"summary": "Both parts", "stage_ids": stages}, expected_revision=task["revision"])
+            approve = lambda: self.tasks.approve(profile, proposal_hash=task["proposal_hash"], user_message_ref=request, approved_stage_ids=stages)
+            with self.subTest(profile=profile):
+                if allowed:
+                    self.assertEqual(approve()["state"], "READY")
+                else:
+                    self.assertRaisesRegex(ValueError, "Show the owner the implementation plan first", approve)
+
     def test_flat_mixed_cannot_pass_as_artifact_only(self):
         result = profiles.evaluate_profile("mixed", [{"id": "guide", "kind": "artifact", "path": "guide.md"}], [self.artifact("guide", "guide.md")])
         self.assertEqual(result["status"], "BLOCKED")

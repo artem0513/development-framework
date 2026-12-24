@@ -1,6 +1,6 @@
 # Finish and reports
 
-Use at completed stages, awaiting approval, blocked/paused/cancelled work, interruptions and requested stop.
+Use at completed stages, awaiting approval, blocked or paused work, interruptions and requested stop. Work the owner dropped is closed with `ase task cancel`, see [stopping and recovery](stopping-and-recovery.md).
 
 Resolve the current task and context/checkpoint revisions. Prepare a concise session closure using the bundled session-finish template: outcome, actual checks, decisions, unresolved blockers, source/artifact references, reason and one precise next action. Run `ase --project PROJECT session finish TASK --session-id SESSION --closure-key KEY --expected-revision N --expected-context-revision M --file CLOSURE_JSON`. The same key/payload is idempotent; a changed payload conflicts. On stale revisions reload and reconcile before retrying. Closure is atomic; it does not imply task completion. Only satisfied current obligations plus APPROVED permit COMPLETED (RECORDED when the code is on another machine).
 

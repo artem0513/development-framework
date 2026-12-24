@@ -216,6 +216,7 @@ class TaskContractTests(unittest.TestCase):
         repeated = self.tasks.revise(task_id, contract(), expected_revision=approved["revision"])
         self.assertEqual(repeated, approved)
         repeated = self.tasks.propose(task_id, approved["proposal"], expected_revision=approved["revision"])
+        self.assertIn("Open question", repeated.pop("tell_owner_in_plan")[0])
         self.assertEqual(repeated, approved)
         self.assertEqual(self.tasks.execution_plan(task_id), checked)
         self.assertEqual(read_record(self.store.db, "approval", task_id), approval)
@@ -223,6 +224,117 @@ class TaskContractTests(unittest.TestCase):
         for operation, value in ((self.tasks.revise, contract()), (self.tasks.propose, approved["proposal"])):
             with self.assertRaisesRegex(ValueError, "Stale"):
                 operation(task_id, value, expected_revision=approved["revision"] - 1)
+
+    def test_an_open_question_reaches_the_owner_with_the_plan_and_says_where_the_answer_was_sought(self):
+        value = contract()
+        task = self.tasks.create(value)
+        both = {"summary": "Draft and publish.", "stage_ids": ["draft", "publish"]}
+        with self.assertRaisesRegex(ValueError, "access.*look for the answer first"):
+            self.tasks.propose(task["task_id"], both, expected_revision=task["revision"])
+        value["unknowns"][0]["checked"] = "README.md and the wiki name no destination"
+        task = self.tasks.revise(task["task_id"], value, expected_revision=task["revision"])
+        proposed = self.tasks.propose(task["task_id"], both, expected_revision=task["revision"])
+        self.assertEqual(proposed["tell_owner_in_plan"], ["Open question access: Publishing destination is not confirmed. "
+                                                          "Checked: README.md and the wiki name no destination"])
+        approve = lambda current: self.tasks.approve(task["task_id"], proposal_hash=current["proposal_hash"],
+                                                     user_message_ref="chat:yes-to-the-site", approved_stage_ids=["publish"])
+        with self.assertRaisesRegex(ValueError, "Unresolved unknown blocks stage: access.*resolution"):
+            approve(proposed)
+        value["unknowns"][0]["status"] = "RESOLVED"
+        task = self.tasks.revise(task["task_id"], value, expected_revision=proposed["revision"])
+        with self.assertRaisesRegex(ValueError, "RESOLVED without its answer"):
+            self.tasks.propose(task["task_id"], both, expected_revision=task["revision"])
+        value["unknowns"][0]["resolution"] = "The owner: publish to the internal site"
+        task = self.tasks.revise(task["task_id"], value, expected_revision=task["revision"])
+        proposed = self.tasks.propose(task["task_id"], both, expected_revision=task["revision"])
+        self.assertNotIn("tell_owner_in_plan", proposed)
+        self.assertEqual(approve(proposed)["state"], "READY")
+
+    def test_the_plan_names_other_places_that_change_and_what_was_not_checked(self):
+        from ase.tasks import owner_notes
+        places = [{"at": "src/orders.py:" + str(line), "effect": "changed", "why": "same total"} for line in range(1, 13)]
+        intent = {"problem": "p", "requirements": [{"id": "R1", "text": "t"}], "trace": {
+            "path": ["src/orders.py:1 reads the total"], "unverified": ["the nightly export"],
+            "entry_points": {"query": ["total("], "places": places},
+            "consumers": {"query": ["total("], "places": [{**places[0], "effect": "unchanged"}], "unverified": "calls by name"}}}
+        notes = owner_notes({"unknowns": [], "intent": intent})
+        self.assertIn("Also behaves differently after this change: src/orders.py:1,", notes[0])
+        self.assertTrue(notes[0].endswith("src/orders.py:10 and 2 more"), notes[0])
+        self.assertEqual(notes[1:], ["Not checked: the nightly export", "Not checked: consumers: calls by name"])
+
+    def test_a_recorded_decision_about_the_same_files_is_shown_with_the_plan(self):
+        from ase.knowledge import Knowledge
+        base = {"observed_at": "2026-01-05T10:00:00+00:00", "source_refs": ["owner:reply"]}
+        for topic, extra in (("guide format", {"scope": {"paths": ["guide.md"]}}), ("other file", {"scope": {"paths": ["notes.md"]}}),
+                             ("no file named", {}), ("a run summary", {"kind": "task_summary", "scope": {"paths": ["guide.md"]}}),
+                             ("whole folder", {"scope": {"paths": ["docs"]}}),
+                             ("cited part", {"source_refs": ["local:notes/plan.md#sha256=abc"]})):
+            Knowledge(self.store).record({**base, "topic": topic, "statement": "Decided: " + topic, **extra})
+        task = self.tasks.create(contract())
+        proposed = self.tasks.propose(task["task_id"], {"summary": "Draft.", "stage_ids": ["draft"]}, expected_revision=task["revision"])
+        self.assertEqual(proposed["already_recorded"], ["2026-01-05 guide format: Decided: guide format"])
+        self.assertEqual(Knowledge(self.store).about(["docs/setup/first.md"]), ["2026-01-05 whole folder: Decided: whole folder"])
+        self.assertEqual(Knowledge(self.store).about([str(self.repo / "docs" / "x" / ".." / "setup")]),
+                         ["2026-01-05 whole folder: Decided: whole folder"])
+        self.assertEqual(Knowledge(self.store).about(["notes/plan.md"]), ["2026-01-05 cited part: Decided: cited part"])
+        self.assertEqual(len(Knowledge(self.store).about(["."])), 4)
+
+    def test_the_owners_decision_comes_before_newer_facts_and_the_rest_is_counted(self):
+        from ase.knowledge import Knowledge
+        base = {"observed_at": "2026-01-05T10:00:00+00:00", "source_refs": ["owner:reply"], "scope": {"paths": ["guide.md"]}}
+        Knowledge(self.store).record({**base, "topic": "tone", "statement": "Keep it formal", "kind": "user_decision"})
+        for number in range(6):
+            Knowledge(self.store).record({**base, "topic": "fact " + str(number), "statement": "s" + str(number)})
+        lines = Knowledge(self.store).about(["guide.md"])
+        self.assertEqual((lines[0], len(lines), lines[-1]),
+                         ("2026-01-05 tone: Keep it formal", 6, "and 2 more: `ase knowledge-query`"))
+
+    def test_a_question_of_an_older_record_keeps_the_task_readable(self):
+        from ase.state import read_record, write_record
+        value = contract()
+        for wrong in ({"checked": ["README.md", "the wiki"]}, {"status": "RESOLVED", "resolution": {"by": "owner"}}):
+            with self.assertRaisesRegex(ValueError, "unknown access (checked|resolution)"):
+                self.tasks.create({**value, "unknowns": [{**value["unknowns"][0], **wrong}]})
+        task = self.tasks.create(value)
+        record = read_record(self.store.db, "task", task["task_id"])
+        record["payload"]["contract"]["unknowns"][0].update(checked=["README.md"], status="RESOLVED")
+        write_record(self.store.db, "task", task["task_id"], record["payload"], expected_revision=record["revision"])
+        from ase.tasks import owner_notes
+        stored = self.tasks.snapshot(task["task_id"])
+        self.assertEqual(owner_notes(stored["contract"]), [])
+        stored["contract"]["unknowns"][0]["status"] = "UNRESOLVED"
+        self.assertIn("Checked: ['README.md']", owner_notes(stored["contract"])[0])
+        proposed = self.tasks.propose(task["task_id"], {"summary": "Draft.", "stage_ids": ["draft"]}, expected_revision=stored["revision"])
+        self.assertEqual(proposed["state"], "AWAITING_APPROVAL")
+
+    def test_the_next_step_of_a_plan_with_an_open_question_is_the_answer_not_the_approval(self):
+        value = contract()
+        value["unknowns"][0]["checked"] = "README.md names no destination"
+        task = self.tasks.create(value)
+        for stages, expected, absent in ((["draft", "publish"], "open questions (access)", "--proposal-hash"),
+                                         (["draft"], "--proposal-hash", "open questions")):
+            task = self.tasks.propose(task["task_id"], {"summary": "Plan", "stage_ids": stages}, expected_revision=task["revision"])
+            from ase.tasks import approval_hint
+            self.assertIn(expected, approval_hint(task))
+            self.assertNotIn(absent, approval_hint(task))
+            self.assertEqual(approval_hint(task).endswith("can be approved now: draft"), "publish" in stages)
+
+    def test_an_empty_placeholder_of_an_older_question_counts_as_missing(self):
+        value = contract()
+        value["unknowns"][0].update(checked="", resolution="")
+        task = self.tasks.create(value)
+        self.assertEqual(self.tasks.revise(task["task_id"], value, expected_revision=task["revision"])["revision"], task["revision"])
+        with self.assertRaisesRegex(ValueError, "Open question access.*look for the answer first"):
+            self.tasks.propose(task["task_id"], {"summary": "Plan", "stage_ids": ["publish"]}, expected_revision=task["revision"])
+
+    def test_a_subtask_cannot_call_a_question_answered_without_the_answer(self):
+        task = self.proposed()
+        self.tasks.approve(task["task_id"], proposal_hash=task["proposal_hash"], user_message_ref="chat:yes", approved_stage_ids=["draft"])
+        value = {**contract("kid"), "parent_task_id": "approval-task", "parent_stage_id": "draft"}
+        value["stages"], value["scope"] = value["stages"][:1], value["stages"][0].get("scope", value["scope"])
+        value["unknowns"] = [{"id": "tone", "statement": "Which tone?", "status": "RESOLVED"}]
+        with self.assertRaisesRegex(ValueError, "tone is RESOLVED without its answer"):
+            self.tasks.create(value)
 
     def test_exact_retry_keeps_existing_provenance_without_reviving_a_replaced_proposal(self):
         from ase.prompts import capture
@@ -285,6 +397,8 @@ class TaskContractTests(unittest.TestCase):
                               ("legacy", "Legacy task", "PLANNED", '{"request":"Legacy task","max_attempts":2}', "old", "old"))
         self.store.db.commit()
         self.assertTrue(self.tasks.snapshot("legacy")["legacy_v1"])
+        with self.assertRaisesRegex(ValueError, "needs a reviewed v2 contract"):
+            self.tasks.propose("legacy", {"summary": "s", "stage_ids": ["draft"]}, expected_revision=0)
         with self.assertRaisesRegex(ValueError, "legacy|approval"):
             self.tasks.require_approval("legacy", "draft")
 

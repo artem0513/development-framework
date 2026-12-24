@@ -15,7 +15,7 @@ from .knowledge import Knowledge
 from .projects import ProjectRegistry, local_config, resolve_state_home
 from .project_local import validate_local_state
 from .store import Store
-from .tasks import TaskService
+from .tasks import TERMINAL_STATES, TaskService
 from .workflow import WorkflowController
 from .gates import GateService, source_snapshot
 from .journal import Journal
@@ -126,6 +126,7 @@ TASK_HELP = {
     'verify': 'Run verification and report its verdict',
     'gate': 'Evaluate the quality gate',
     'stop': 'Request the task to stop',
+    'cancel': 'Drop a task the owner no longer wants; it leaves the open items and cannot be reopened',
     'authorize-protected': 'Record owner authorization for protected paths at the current source',
     'approve-high-risk': 'Record owner approval for HIGH-risk work at the current source',
 }
@@ -325,6 +326,8 @@ def parser():
     for name in ("continuity-snapshot", "restore", "coverage"):
         sub = commands.add_parser(name)
         sub.add_argument("task_id")
+        if name == "restore":
+            sub.add_argument("--full", action="store_true", help="Also the whole contract, sessions, helper records and events")
     checkpoint = commands.add_parser("checkpoint", help="Save a source-observed handoff with revision compare-and-swap")
     checkpoint.add_argument("task_id")
     checkpoint.add_argument("--expected-revision", required=True, type=int)
@@ -477,6 +480,10 @@ def parser():
     stop = task.add_parser("stop", help=TASK_HELP["stop"])
     stop.add_argument("task_id")
     stop.add_argument("--reason", required=True)
+    cancel = task.add_parser("cancel", help=TASK_HELP["cancel"])
+    cancel.add_argument("task_id")
+    cancel.add_argument("--reason", required=True)
+    cancel.add_argument("--user-message-ref", required=True, help="The owner's message that drops the task: prompt:<id> or a chat ref")
     for name in ("authorize-protected", "approve-high-risk"):
         command = task.add_parser(name, help=TASK_HELP[name])
         command.add_argument("task_id")
@@ -548,8 +555,11 @@ def _task_command(store, action, args):
         from .remote_work import brief
         return brief(store, args.task_id, args.role, args.repository)
     if action == "status":
+        from .tasks import owner_notes
         from .usage import task_usage
-        return {**task, "readiness": tasks.readiness(args.task_id, include_progress=True), "usage": task_usage(store, args.task_id)}
+        tell = [] if task["legacy_v1"] or task["state"] not in {"DRAFT", "AWAITING_APPROVAL"} else owner_notes(task["contract"])
+        return {**task, "readiness": tasks.readiness(args.task_id, include_progress=True), "usage": task_usage(store, args.task_id),
+                **({"tell_owner_in_plan": tell} if tell else {})}
     if action in {"hunks", "ledger", "ablate", "author-answers", "find"}:
         return _justification_command(store, tasks, task, action, args)
     if action in {"findings", "dispose-finding"}:
@@ -579,7 +589,9 @@ def _task_command(store, action, args):
         else:
             payload = {"proposal_hash": args.proposal_hash, "user_message_ref": args.user_message_ref, "approved_stage_ids": args.approved_stage_ids,
                        "owner_preapproved": args.owner_preapproved}
+        from .tasks import approval_words
         result = tasks.approve(args.task_id, **payload)
+        result = {**result, "owner_replies": approval_words(store, result)}
         contract = task["contract"]
         if contract.get("lane") == "quick" and isinstance(result, dict):
             from .quick import steps_after_approval
@@ -632,11 +644,15 @@ def _task_command(store, action, args):
         return controller.verify(args.task_id, stage_id)
     if action == "stop":
         return controller.request_stop(args.task_id, reason=args.reason)
+    if action == "cancel":
+        return controller.cancel(args.task_id, reason=args.reason, user_message_ref=args.user_message_ref)
     if action in {"run", "resume", "verify"}:
         if task["state"] == "COMPLETED":
             if action == "verify":
                 return controller.verify(args.task_id)
             return GateService(store).gate(args.task_id)
+        if task["state"] == "CANCELLED":
+            raise ValueError("Task " + args.task_id + " is CANCELLED and stays closed; start a new task to take the work up again")
         # Prevent even backend probing until at least one current stage is approved.
         approved = task.get("approved_stage_ids", []) or ([task["contract"]["stages"][0]["id"]] if task["contract"].get("parent_task_id") else [])
         if not approved:
@@ -701,11 +717,18 @@ def _justification_command(store, tasks, task, action, args):
                         "field before recording it"}
     intent = task["contract"].get("intent") or {"requirements": []}
     entries = justification.current_entries(store, task_id, hunks)
+    repeats, cut = [], None
+    if hunks:
+        from .review.existing_code import things_with_hits
+        from .review.hunks import load_patterns
+        repeats, cut = things_with_hits(store.repo, hunks, source["files"], load_patterns(store.repo))
     rows = [{"id": hunk["id"], "header": hunk["header"], "categories": hunk["categories"],
              "structural": hunk.get("structural", []), "new_values": hunk.get("new_values", []),
              "member_conditions": hunk.get("member_conditions", []), "defensive": hunk.get("defensive", []),
              "helper_names": hunk.get("helper_names", {}), "failure_lines": hunk.get("failure_lines", []),
              "duplicated_values": hunk.get("duplicated_values", []), "changed_units": hunk.get("changed_units", []),
+             "existing_code": [row for row in repeats
+                               if row["hunk"] == hunk["id"] and ("hits" in row or "similar_names" in row)],
              "removed": hunk["removed"][:20], "added": hunk["added"][:20],
              "ledger": entries.get(hunk["id"]),
              "problems": (justification.entry_problems(store, intent, entries, hunk, hunks)
@@ -717,6 +740,7 @@ def _justification_command(store, tasks, task, action, args):
         problems = problems + justification.trace_problems(intent, versions[1], versions[0], {hunk["path"] for hunk in hunks})
     merged = justification.merged_work(store, task["contract"], baseline) if hunks else None
     return {"task_id": task_id, "hunks": rows, "problems": problems, **({"merged": merged} if merged else {}),
+            **({"existing_code_cut": cut} if cut else {}),
             "stale_ledger_entries": stale,
             "held": justification.held(store, task_id)}
 
@@ -968,7 +992,10 @@ def main(argv=None):
             elif cmd == "backup": result = {"backup": store.backup()}
             elif cmd == "continuity-snapshot": result = Continuity(store).snapshot(args.task_id)
             elif cmd == "checkpoint": result = Continuity(store).checkpoint(args.task_id, args.expected_revision, load(args.file))
-            elif cmd == "restore": result = Continuity(store).restore(args.task_id)
+            elif cmd == "restore":
+                result = Continuity(store).brief(args.task_id)
+                if args.full:
+                    result = {**result, **Continuity(store).restore(args.task_id)}
             elif cmd == "source-record": result = Continuity(store).source_record(args.task_id, load(args.file), args.expected_sequence)
             elif cmd == "coverage": result = Continuity(store).coverage(args.task_id)
             elif cmd == "knowledge-record": result = Knowledge(store).record(load(args.file))
@@ -987,8 +1014,13 @@ def main(argv=None):
                 if not args.session_id:
                     raise ValueError("Session identifier is required")
                 journal = Journal(store)
+                payload = load(args.file) if args.action == "finish" else {}
+                if (isinstance(payload, dict) and payload.get("finish_reason") == "cancelled"
+                        and TaskService(store).snapshot(args.task_id)["state"] not in TERMINAL_STATES):
+                    raise ValueError("Closing a session does not drop its task. When the owner dropped it: `ase task cancel "
+                                     + args.task_id + " --reason ... --user-message-ref <the owner's message>`")
                 result = (journal.start_session(args.task_id, args.session_id) if args.action == "start" else
-                          journal.finish_session(args.task_id, args.session_id, load(args.file), closure_key=args.closure_key,
+                          journal.finish_session(args.task_id, args.session_id, payload, closure_key=args.closure_key,
                               expected_revision=args.expected_revision, expected_context_revision=args.expected_context_revision))
             elif cmd in {"worklog", "meeting", "meeting-report"}:
                 journal = Journal(store)

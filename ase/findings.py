@@ -466,6 +466,22 @@ class Findings:
         payload = read_record(self.store.db, KIND, task_id)['payload'] or {}
         return {key: value for key, value in payload.items() if value.get('contract_hash') == contract_hash}
 
+    def minor(self, task, fingerprint):
+        from .framework import required_verdicts
+        task_id, rows = task['task_id'], []
+        for _, receipt in required_verdicts(self.store, task['contract'], task_id):
+            if (receipt.get('bindings') or {}).get('fingerprint') != fingerprint:
+                continue
+            try:
+                found = self._review(task_id, receipt)
+            except (ValueError, OSError, KeyError, TypeError):
+                continue
+            dispositions = self.current(task_id)
+            rows += [str(row['path']) + (':' + str(row['line']) if row.get('line') else '') + ' ' + str(row['message'])
+                     for row in found
+                     if row['severity'] == 'P3' and not applies(row, dispositions.get(finding_id(row)))]
+        return [*dict.fromkeys(rows)]
+
     def list(self, task_id):
         dispositions = self.current(task_id)
         history = [_effective_row(row, dispositions) for row in self.journal(task_id)]

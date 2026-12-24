@@ -127,6 +127,18 @@ class OwnCodeTests(SessionCase):
         self.prompt()
         self.assertEqual(self.stop()['decision'], 'block')
 
+    def test_a_pass_made_while_work_runs_is_not_asked_again_with_the_next_message(self):
+        running = {'background_tasks': [{'id': 'tests'}]}
+        (self.repo / 'steps.py').write_text(CODE, encoding='utf-8')
+        self.assertIsNone(self.stop(**running))
+        self.prompt()
+        self.assertEqual(self.stop(**running)['decision'], 'block')
+        self.say(('Grep', {'pattern': 'step'}))
+        self.assertIsNone(self.stop(**running))
+        self.prompt()
+        self.assertIsNone(self.stop(**running))
+        self.assertIsNone(self.stop(**running))
+
     def test_a_repository_the_bot_edited_elsewhere_counts(self):
         other = self.base / 'elsewhere'
         self.commit(repo=other)
@@ -169,12 +181,66 @@ class OwnCodeTests(SessionCase):
         self.assertIsNone(self.stop())
 
 
+class NestedWorktreeTests(SessionCase):
+    def setUp(self):
+        super().setUp()
+        self.commit()
+        self.nested = self.repo / 'outputs' / 'wt-prices'
+        self.git('worktree', 'add', '-q', '-b', 'prices', str(self.nested))
+        self.prompt()
+
+    def test_the_work_of_another_session_is_not_the_bots(self):
+        self.commit('steps.py', CODE, self.nested)
+        (self.nested / 'other.py').write_text(CODE, encoding='utf-8')
+        self.assertIsNone(self.stop())
+
+    def test_a_worktree_named_in_a_command_or_worked_in_counts(self):
+        self.commit('steps.py', CODE, self.nested)
+        self.assertIn('steps.py', self.stop(cwd=str(self.nested))['reason'])
+        self.prompt()
+        self.commit('later.py', CODE, self.nested)
+        self.say(('Bash', {'command': 'python fix.py outputs/wt-prices'}))
+        self.assertIn('later.py', self.stop()['reason'])
+
+    def test_a_longer_word_does_not_name_a_worktree(self):
+        self.commit('steps.py', CODE, self.nested)
+        self.say(('Grep', {'pattern': 'swt-prices-old'}))
+        self.assertIsNone(self.stop())
+        self.say(('Bash', {'command': 'cd Outputs/WT-Prices && python fix.py'}))
+        self.assertIn('steps.py', self.stop()['reason'])
+
+    def test_a_command_from_before_a_wait_still_counts(self):
+        self.say(('Bash', {'command': 'python fix.py outputs/wt-prices'}))
+        self.commit('steps.py', CODE, self.nested)
+        self.assertIsNone(self.stop(background_tasks=[{'id': 'tests'}]))
+        self.prompt()
+        self.assertIn('steps.py', self.stop()['reason'])
+
+    def test_the_state_of_an_older_hook_is_read(self):
+        for wait in (False, True):
+            with self.subTest(wait=wait):
+                self.prompt()
+                state = hook.load(hook.state_file('one'))
+                del state['since']
+                hook.save(hook.state_file('one'), state)
+                self.say(('Bash', {'command': 'python fix.py outputs/wt-prices'}))
+                self.commit(f'steps_{wait}.py', CODE, self.nested)
+                if wait:
+                    self.assertIsNone(self.stop(background_tasks=[{'id': 'tests'}]))
+                    self.prompt()
+                self.assertIn(f'steps_{wait}.py', self.stop()['reason'])
+
+
 class WorkspaceTests(SessionCase):
     def test_clones_below_a_folder_without_git_are_read(self):
         self.commit(repo=self.repo / 'orders')
         self.prompt()
         (self.repo / 'orders' / 'steps.py').write_text(CODE, encoding='utf-8')
         self.assertIn('steps.py', self.stop()['reason'])
+
+    def test_clones_are_read_when_a_folder_above_is_in_git(self):
+        self.git('init', '-q', repo=self.base)
+        self.test_clones_below_a_folder_without_git_are_read()
 
 
 class AnswerTests(SessionCase):

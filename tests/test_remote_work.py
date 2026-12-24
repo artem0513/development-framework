@@ -854,6 +854,23 @@ class GateTests(RemoteWorkTestCase):
                           expected_revision=task["revision"])
         self.assertIn("HIGH risk requires", "\n".join(self.gate()["blocked_reasons"]))
 
+    def test_a_dropped_task_never_answers_recorded(self):
+        self.approved()
+        self.done_there()
+        self.assertEqual(self.gate()["status"], "RECORDED")
+        task = self.tasks.snapshot("sort")
+        self.tasks.transition("sort", "CANCELLED", expected_revision=task["revision"], reason="Dropped")
+        self.assertEqual(self.gate()["blocked_reasons"], ["Task is cancelled"])
+
+    def test_the_final_answer_names_a_dropped_subtask(self):
+        from ase.workflow import WorkflowController
+        self.approved()
+        self.tasks.create({**contract(), "id": "rows", "parent_task_id": "sort", "parent_stage_id": "code"})
+        WorkflowController(self.store).cancel("rows", reason="Not needed", user_message_ref=self.prompt("Drop the rows part"))
+        self.done_there()
+        answer = remote_work.finish(self.store, "sort", ["orders-app"])
+        self.assertEqual((answer["gate_status"], answer["for_the_owner"]), ("RECORDED", ["Subtask dropped, not done: rows"]))
+
     def test_an_open_unknown_blocks(self):
         self.approved(contract(unknowns=[{"id": "zone", "statement": "Which time zone?", "status": "UNRESOLVED",
                                           "blocking_stage_ids": ["later"]}],

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from ase import obligations, prompts
 from ase.gates import GateService, verification_context_hash
@@ -499,6 +500,218 @@ class OpenItemsCliTests(unittest.TestCase):
         self.assertIn("clause flow/C2: BLOCKED: HTTP 500 after validation", summary)
         self.assertIn("orders-api", summary)
         self.assertNotIn("plan step S1", summary)
+
+
+class ResumeAndCancelTests(ObligationTestCase):
+    def test_restore_shows_the_approved_plan_and_the_next_step_in_a_short_answer(self):
+        from ase.continuity import Continuity
+        task = self.approved()
+        self.store.db.execute("INSERT INTO decisions(task_id,context,decision,rationale,created) VALUES(?,?,?,?,?)",
+                              (task, "fees", "Fees are gross", "the owner chose it", "2026-01-05"))
+        self.store.db.commit()
+        brief = Continuity(self.store).brief(task)
+        self.assertEqual(brief["state"], "READY")
+        self.assertIn("ase task", brief["next_command"])
+        self.assertEqual((brief["scope"], brief["acceptance"][0]), (["guide.txt"], "AC1: Guide exists"))
+        self.assertEqual(brief["decisions"], ["Fees are gross (the owner chose it)"])
+        self.assertEqual(brief["changed_since_checkpoint"], ["unknown: no Git root in this folder"])
+        self.assertEqual(brief["plan"]["steps"][0], "Implement the flow")
+        self.assertEqual([row["words"] for row in brief["owner_replies"]], ["Approved"])
+        self.assertTrue(any("plan step S1 open" in item for item in brief["open_items"]), brief["open_items"])
+        self.assertIn("this list leaves the gate out", brief["open_items"][-1])
+        self.assertEqual(brief["uncommitted"], ["unknown: no Git root in this folder"])
+        self.assertNotIn("coordinator_events", brief)
+        self.assertLess(len(json.dumps(brief)), len(json.dumps(Continuity(self.store).restore(task), default=str)))
+
+    def test_a_helper_that_objected_is_listed_before_the_others(self):
+        from ase.delegations import DelegationRegistry
+        task = self.approved()
+        work = [{"id": name, "state": state, **({"result_summary": {"status": status, "summary": words}} if status else {})}
+                for name, state, status, words in (
+                    ("settled", "ACCEPTED", "COMPLETE", "x"), ("running", "RUNNING", None, None),
+                    ("ready", "RESULT_READY", "COMPLETE", "Found two callers"),
+                    ("objects", "RESULT_READY", "BLOCKED", "The planned change repeats existing code"))]
+        with patch.object(DelegationRegistry, "relevant", return_value=work):
+            lines = [obligations.describe(item) for item in self.items() if item["kind"] == "helper"]
+        with patch.object(DelegationRegistry, "relevant", return_value=[{"id": "h" + str(n), "state": "RUNNING"} for n in range(20)]):
+            many = [obligations.describe(item) for item in self.items() if item["kind"] == "helper"]
+        self.assertEqual((len(many), many[-1]), (9, "helper others: 12 more, `ase delegation list " + task + "`"))
+        self.assertEqual(lines, ["helper objects: RESULT_READY, answered BLOCKED: The planned change repeats existing code",
+                                 "helper running: RUNNING", "helper ready: RESULT_READY, answered COMPLETE: Found two callers"])
+
+    def test_a_cancelled_task_leaves_the_open_items_and_needs_the_owners_message(self):
+        from ase.workflow import WorkflowController
+        early = self.prompt("An older message")
+        task = self.approved()
+        cancel = lambda ref: WorkflowController(self.store).cancel(task, reason="Replaced by another plan", user_message_ref=ref)
+        yes = self.tasks.snapshot(task)
+        from ase.tasks import current_approval_decisions
+        for ref in (early, current_approval_decisions(self.store.db, yes)[0]["user_message_ref"]):
+            with self.assertRaisesRegex(ValueError, "predates the task or its approval"):
+                cancel(ref)
+        with self.assertRaisesRegex(ValueError, "needs the owner's prompt"):
+            cancel("chat:whatever")
+        WorkflowController(self.store).request_stop(task, reason="Pause first")
+        with self.assertRaisesRegex(ValueError, "Unknown captured prompt"):
+            cancel("prompt:0000000000000000")
+        self.assertEqual(obligations.active_task_ids(self.store), [task])
+        result = cancel(self.prompt("Drop it, we do not need this"))
+        self.assertEqual(result["state"], "CANCELLED")
+        self.assertIn('captured: "Drop it, we do not need this"', result["closure"]["summary"])
+        self.assertEqual(obligations.active_task_ids(self.store), [])
+        self.assertEqual(obligations.report(self.store)["status"], "READY")
+        self.assertEqual(obligations.open_items(self.store, task)["items"], [])
+        from ase.journal import Journal
+        self.assertEqual(Journal(self.store).active_blockers(), [])
+        with self.assertRaisesRegex(ValueError, "steps are closed"):
+            obligations.step(self.store, task, "S1", "done", note="x")
+        with self.assertRaisesRegex(ValueError, "already CANCELLED"):
+            cancel(self.prompt("Again"))
+
+    def test_a_plan_the_owner_rejects_can_be_dropped_before_any_approval(self):
+        from ase.workflow import WorkflowController
+        request = self.prompt("Write the order guide")
+        cancel = lambda name, ref: WorkflowController(self.store).cancel(name, reason="Not this way", user_message_ref=ref)
+        for name, propose in (("draft", False), ("proposed", True)):
+            value = {**contract(name), "sources": [{"id": "REQUEST", "locator": request}]}
+            task = self.tasks.create(value)
+            if propose:
+                self.tasks.propose(name, {"summary": "Order flow", "stage_ids": ["draft"]}, expected_revision=task["revision"])
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, "predates the task"):
+                    cancel(name, request)
+                self.assertEqual(cancel(name, self.prompt("No, drop it"))["state"], "CANCELLED")
+
+    def test_running_work_blocks_a_cancel_and_the_traces_of_a_crash_do_not(self):
+        from ase.state import write_record
+        from ase.workflow import WorkflowController
+        task = self.approved()
+        drop = self.prompt("Drop it")
+        cancel = lambda: WorkflowController(self.store).cancel(task, reason="x", user_message_ref=drop)
+        with WorkflowController(self.store)._ownership(task):
+            with self.assertRaisesRegex(ValueError, "Another execution owns.*task stop"):
+                cancel()
+        write_record(self.store.db, "active_workflow", task, {"task_id": task, "session_id": "s"}, expected_revision=0)
+        self.assertEqual(cancel()["state"], "CANCELLED")
+
+    def test_a_crashed_run_of_a_dropped_subtask_leaves_nothing_on_the_parent(self):
+        from ase.journal import Journal
+        from ase.state import write_record
+        from ase.store import now
+        from ase.workflow import WorkflowController
+        task = self.approved()
+        kid = self.tasks.create({**contract("kid"), "request": "Order flow. " * 500, "parent_task_id": task, "parent_stage_id": "draft"})["task_id"]
+        Journal(self.store).start_session(kid, "dead")
+        write_record(self.store.db, "active_workflow", task, {"task_id": kid, "session_id": "dead"}, expected_revision=0)
+        write_record(self.store.db, "active_call", task, {"task_id": kid, "started": now(), "timeout": 1}, expected_revision=0)
+        WorkflowController(self.store).cancel(kid, reason="x", user_message_ref=self.prompt("Drop it"))
+        self.assertIsNone(read_record(self.store.db, "active_workflow", task)["payload"])
+        self.assertIsNone(read_record(self.store.db, "active_call", task)["payload"])
+        self.assertEqual(Journal(self.store).session(kid, "dead")["payload"]["status"], "INTERRUPTED")
+        from ase.continuity import Continuity
+        self.assertIn("None: the task is dropped", Continuity(self.store).snapshot(kid)["payload"]["next_action"])
+
+    def test_an_operation_with_an_unknown_effect_keeps_the_task_open(self):
+        from ase.state import read_record, write_record
+        from ase.workflow import WorkflowController
+        task = self.approved()
+        write_record(self.store.db, "operation", "op-1", {"action_id": "op-1", "task_id": task, "state": "UNKNOWN"}, expected_revision=0)
+        cancel = lambda: WorkflowController(self.store).cancel(task, reason="x", user_message_ref=self.prompt("Drop it"))
+        with self.assertRaisesRegex(ValueError, "Uncertain external operation: op-1"):
+            cancel()
+        write_record(self.store.db, "operation", "op-1", {"action_id": "op-1", "task_id": task, "state": "PREPARED"},
+                     expected_revision=read_record(self.store.db, "operation", "op-1")["revision"])
+        self.assertEqual(cancel()["state"], "CANCELLED")
+        self.assertIn("Task is cancelled", GateService(self.store).gate(task)["blocked_reasons"])
+
+    def subtask(self, name, parent="orders"):
+        value = contract(name)
+        return self.tasks.create({**value, "parent_task_id": parent, "parent_stage_id": "draft"})["task_id"]
+
+    def test_a_dropped_subtask_frees_its_parent_and_a_dropped_parent_takes_its_subtasks_along(self):
+        from ase.gates import GateService
+        from ase.workflow import WorkflowController
+        task = self.approved()
+        first, second = self.subtask("first"), self.subtask("second")
+        waits = lambda: [reason for reason in GateService(self.store).gate(task)["reasons"] if reason.startswith("child task")
+                         or reason.startswith("Child obligation")]
+        cancel = lambda name: WorkflowController(self.store).cancel(name, reason="x", user_message_ref=self.prompt("Drop " + name))
+        self.assertTrue(any("first" in reason or "child" in reason.lower() for reason in waits()), GateService(self.store).gate(task)["reasons"])
+        cancel(first)
+        self.assertEqual([item["id"] for item in self.items() if item["kind"] == "child"], [second])
+        self.assertEqual(len(waits()), 1)
+        self.assertIn("second", waits()[0])
+        from ase.continuity import Continuity
+        self.assertEqual(Continuity(self.store).brief(second)["parent_task_id"], task)
+        cancel(self.subtask("deeper", parent=second))
+        self.assertEqual(obligations.dropped_subtasks(self.store, task),
+                         ["Subtask dropped, not done: first", "Subtask dropped, not done: deeper"])
+        result = cancel(task)
+        self.assertEqual(result["dropped_subtasks"], [second])
+        self.assertEqual(self.tasks.snapshot(second)["state"], "CANCELLED")
+        self.assertEqual(self.tasks.snapshot(task)["state"], "CANCELLED")
+
+    def test_a_subtask_is_dropped_only_by_an_owner_message_after_the_approval_of_its_parent(self):
+        from ase.workflow import WorkflowController
+        task = self.approved()
+        kid = self.subtask("kid")
+        current = self.tasks.snapshot(task)
+        proposed = self.tasks.propose(task, {"summary": "Changed", "stage_ids": ["draft"]}, expected_revision=current["revision"])
+        yes = self.prompt("Approved again")
+        self.tasks.approve(task, proposal_hash=proposed["proposal_hash"], user_message_ref=yes, approved_stage_ids=["draft"])
+        cancel = lambda ref: WorkflowController(self.store).cancel(kid, reason="x", user_message_ref=ref)
+        for ref, message in (("chat:whatever", "needs the owner's prompt"), (yes, "predates the task or its approval")):
+            with self.subTest(ref=ref), self.assertRaisesRegex(ValueError, message):
+                cancel(ref)
+        self.assertEqual(cancel(self.prompt("Drop the subtask"))["state"], "CANCELLED")
+
+    def test_a_dropped_subtask_that_a_stage_requires_still_holds_the_parent(self):
+        from ase.workflow import WorkflowController
+        value = contract()
+        value["stages"][0]["required_child_task_id"] = "kid"
+        self.approved(value)
+        kid = self.subtask("kid")
+        WorkflowController(self.store).cancel(kid, reason="x", user_message_ref=self.prompt("Drop it"))
+        problem = next(item["problem"] for item in self.items() if item["kind"] == "child")
+        self.assertIn("CANCELLED, but a stage requires it: revise the contract", problem)
+
+    def test_a_task_revised_from_the_old_format_can_be_dropped(self):
+        from ase.workflow import WorkflowController
+        task = self.approved()
+        record = read_record(self.store.db, "task", task)
+        payload = {key: value for key, value in record["payload"].items() if key != "created"}
+        from ase.state import write_record
+        write_record(self.store.db, "task", task, payload, expected_revision=record["revision"])
+        dropped = WorkflowController(self.store).cancel(task, reason="x", user_message_ref=self.prompt("Drop it"))
+        self.assertEqual(dropped["state"], "CANCELLED")
+
+    def test_the_commands_answer_in_one_go(self):
+        value = contract()
+        value["unknowns"] = [{"id": "site", "statement": "Which site?", "blocking_stage_ids": ["draft"], "checked": "README.md"}]
+        task = self.tasks.create(value)["task_id"]
+        prefix = [sys.executable, "-B", "-m", "ase", "--repo", str(self.repo), "--home", str(self.base / "state")]
+        def cli(*arguments):
+            done = subprocess.run([*prefix, *arguments], cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=60)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            return json.loads(done.stdout)
+        told = ["Open question site: Which site? Checked: README.md"]
+        self.assertEqual(cli("task", "status", task)["tell_owner_in_plan"], told)
+        self.assertEqual(cli("restore", task)["tell_owner_in_plan"], told)
+        value["unknowns"][0].update(status="RESOLVED", resolution="The owner: the internal one")
+        self.tasks.revise(task, value, expected_revision=1)
+        proposed = self.tasks.propose(task, {"summary": "Order flow", "stage_ids": ["draft"]}, expected_revision=2)
+        answer = cli("task", "approve", task, "--proposal-hash", proposed["proposal_hash"], "--stage", "draft",
+                     "--user-message-ref", self.prompt("The internal one, go ahead"))
+        self.assertEqual([row["words"] for row in answer["owner_replies"]], ["The internal one, go ahead"])
+        self.assertEqual(cli("restore", task)["plan"]["summary"], "Order flow")
+        self.assertEqual(cli("restore", task)["answers"], ["site: The owner: the internal one"])
+        full = cli("restore", task, "--full")
+        self.assertIn("delegations", full)
+        self.assertEqual(full["plan"]["summary"], "Order flow")
+        self.assertEqual(cli("task", "cancel", task, "--reason", "Not needed", "--user-message-ref", self.prompt("Drop it"))["state"],
+                         "CANCELLED")
+        again = subprocess.run([*prefix, "task", "resume", task], cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertIn("stays closed; start a new task", again.stdout + again.stderr)
 
 
 if __name__ == "__main__":
