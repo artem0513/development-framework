@@ -164,6 +164,15 @@ class CiCheckTests(unittest.TestCase):
         self.assertEqual(result['dependency_lines'], [{'manifest': 'requirements.txt', 'line': 'requests==2.32.3'}])
         self.assertEqual(self.checks(ci_check.run(self.repo, 'main', max_lines=20, allow_large=True))['diff_budget']['level'], 'INFO')
 
+    def test_a_subfolder_gives_the_same_findings(self):
+        self.write('tests/test_other.py', 'import pytest\n@pytest.mark.skip\ndef test_x():\n    assert True\n')
+        self.write('tests/test_app.py', 'import unittest\nclass T(unittest.TestCase):\n    def test_add(self):\n        pass\n')
+        self.write('lib/deep/x.ts', 'export const x = 1;\n')
+        self.commit('skip')
+        expected = ci_check.run(self.repo, 'main')
+        self.assertLessEqual({'test_skip_added', 'assertions_removed'}, set(self.checks(expected)))
+        self.assertEqual(ci_check.run(self.repo / 'lib' / 'deep', 'main'), expected)
+
     def test_cli_exit_codes(self):
         self.write('tests/test_other.py', 'import pytest\n@pytest.mark.skip\ndef test_x():\n    assert True\n')
         self.commit('skip')

@@ -8,7 +8,7 @@ it enforces nothing on the server.
 import subprocess
 
 from .gates import GateService
-from .inspection import SOURCE_STATUS, source_status
+from .inspection import SOURCE_STATUS, source_status, status_paths
 
 
 def _git(repo, *args):
@@ -98,6 +98,15 @@ def plain_body(task, gate, notes=()):
     return '\n'.join(lines + list(notes)).rstrip() + '\n'
 
 
+def committed_before(root, repo, fork, commit, contract):
+    from .tasks import outside_scope
+    prefix = '' if repo == root.resolve() else repo.relative_to(root.resolve()).as_posix() + '/'
+    names = [prefix + path for path in _git(repo, 'diff', '--name-only', '-z', '--no-renames', '--relative',
+                                            fork + '...' + commit).split('\0') if path]
+    outside = set(outside_scope(root, contract, names))
+    return [name for name in names if name not in outside]
+
+
 def _merge_base(repo, base, head, dirty=()):
     """The fork point the change is measured from; a base that hides the change is refused."""
     if not base or base.startswith('-'):
@@ -161,9 +170,16 @@ def finish(store, task_id, base, *, allow_protected=False, allow_large=False, al
            allow_test_skip=False, body_file=None, override_ref=None, override_quote=None):
     from . import ci_check
     from .report_md import render
-    from .tasks import TaskService, current_approval_decisions
+    from .state import read_record
+    from .tasks import TaskService, changed_before_approval, current_approval_decisions, outside_scope
     from .usage import task_usage
     from .repositories import repository_path, task_repository
+    from .remote_work import finish as finish_elsewhere, task_elsewhere
+    remote = task_elsewhere(store, task_id)
+    if remote:
+        if allow_protected or allow_large or allow_test_removal or allow_test_skip:
+            raise ValueError('The code is on another machine: the checks these overrides are for do not run here')
+        return finish_elsewhere(store, task_id, remote, body_file=body_file)
     # The repository this task pushes: a declared nested clone or the workspace root.
     repo = repository_path(store.repo, task_repository(store.repo, TaskService(store).snapshot(task_id)['contract'])['path'])
     reasons = []
@@ -177,14 +193,8 @@ def finish(store, task_id, base, *, allow_protected=False, allow_large=False, al
     supplied = body.read_text(encoding='utf-8') if private and body and own is None and body.is_file() else None
 
     def tree_state():
-        entries = iter(filter(None, source_status(_git(repo, 'status', *SOURCE_STATUS)).split('\0')))
-        dirty = []
-        for entry in entries:
-            if 'R' in entry[:2] or 'C' in entry[:2]:
-                next(entries, None)  # -z puts the rename/copy source in its own entry
-            if entry[3:] != own:
-                dirty.append(entry[3:])
-        return _git(repo, 'rev-parse', 'HEAD').strip(), dirty
+        dirty = status_paths(source_status(_git(repo, 'status', *SOURCE_STATUS)))
+        return _git(repo, 'rev-parse', 'HEAD').strip(), [path for path in dirty if path != own]
 
     head, dirty = tree_state()
     fork = _merge_base(repo, base, head, dirty)
@@ -240,6 +250,20 @@ def finish(store, task_id, base, *, allow_protected=False, allow_large=False, al
     review = [f"{row['severity']} finding disproved by owner ({row['user_message_ref']}, {_basis(False)}): "
               f"{row.get('message')}" for row in gate.get('disposed_findings') or []
               if row.get('severity') in {'P0', 'P1'} and not row.get('verified')]
+    prefix = '' if repo == store.repo.resolve() else repo.relative_to(store.repo.resolve()).as_posix() + '/'
+    committed = [prefix + path for path in
+                 _git(repo, 'diff', '--name-only', '-z', '--no-renames', fork, head).split('\0') if path]
+    early = sorted(set(changed_before_approval(store, task_id)) & set(committed))
+    if early:
+        review.append('Changed before the plan was approved, so the gate did not check these changes: ' + ', '.join(early[:10])
+                      + (f' and {len(early) - 10} more' if len(early) > 10 else ''))
+    started = (read_record(store.db, 'baseline', task_id)['payload']
+               or read_record(store.db, 'approval_baseline', task_id)['payload'] or {}).get('commit')
+    before = sorted(set(committed_before(store.repo, repo, fork, started, task['contract'])) & set(committed) - set(early)
+                    ) if started else []
+    if before:
+        review.append('Committed before the task started, so the gate did not check these changes: ' + ', '.join(before[:10])
+                      + (f' and {len(before) - 10} more' if len(before) > 10 else ''))
     asserted = []
     if override_owner:
         asserted.append('Overrides ' + ', '.join(overrides) + ' by owner (' + _owner(override_owner) + ')')
@@ -261,6 +285,10 @@ def finish(store, task_id, base, *, allow_protected=False, allow_large=False, al
     # hold READY: an honest list must cost nothing.
     not_verified = list((gate.get('change_justification') or {}).get('unverified') or [])
     not_verified += list(dict.fromkeys(gate.get('not_checked', []) + comment_limits))
+    outside = outside_scope(store.repo, task['contract'], committed)
+    if outside:
+        not_verified.append('Changed outside the scope the plan was approved for: ' + ', '.join(outside[:10])
+                            + (f' and {len(outside) - 10} more' if len(outside) > 10 else ''))
     report = {'task': task, 'quality_gate': gate, 'usage': task_usage(store, task_id)}
     body = render(report)
     ci_line = f"ci-check against {base} (merge-base {fork[:12]}): {check['status']}"

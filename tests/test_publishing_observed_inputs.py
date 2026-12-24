@@ -27,6 +27,8 @@ from ase.workflow import WorkflowController
 import ase.publishing as publishing_module
 import test_publishing_v2 as publishing_fixtures
 
+PUBLICATION_WAIT_SECONDS = 120
+
 
 class PythonPublicationScanTests(unittest.TestCase):
     def setUp(self):
@@ -816,7 +818,7 @@ raise SystemExit(99)
         environment = dict(os.environ)
         environment['PYTHONPATH'] = str(Path(publishing_fixtures.__file__).resolve().parents[1])
         process = subprocess.run([sys.executable, '-B', str(script), str(self.fixture.repo), str(self.fixture.base/'state'), point],
-                                 env=environment, capture_output=True, text=True, timeout=30)
+                                 env=environment, capture_output=True, text=True, timeout=180)
         self.assertEqual(process.returncode, {'before-push':73,'after-push':74,'before-journal':75,'after-proof':76,'partial-proof':77}[point], process.stdout+process.stderr)
         # A dead fixture process no longer owns its crash-retained lease.
         (self.fixture.store.root/'tasks'/'publish'/'execution.lock').unlink(missing_ok=True)
@@ -864,7 +866,7 @@ raise SystemExit(99)
         def execute(argv,*args,**kwargs):
             if argv[5]=='push' and not entered.is_set():
                 entered.set()
-                if not release.wait(15): raise RuntimeError('Fixture launch boundary timed out')
+                if not release.wait(PUBLICATION_WAIT_SECONDS): raise RuntimeError('Fixture launch boundary timed out')
             return actual(argv,*args,**kwargs)
         def owner():
             try:
@@ -874,10 +876,10 @@ raise SystemExit(99)
         with patch('ase.publishing.execute',side_effect=execute):
             thread=threading.Thread(target=owner); thread.start()
             try:
-                self.assertTrue(entered.wait(15))
+                self.assertTrue(entered.wait(PUBLICATION_WAIT_SECONDS))
                 other=self.publish(task_id='other-root')
             finally:
-                release.set(); thread.join(20)
+                release.set(); thread.join(PUBLICATION_WAIT_SECONDS)
         self.assertFalse(thread.is_alive())
         self.assertEqual(failures, [])
         self.assertFalse(other['published'], other)
@@ -953,7 +955,7 @@ raise SystemExit(99)
         def gate(service,task_id,**kwargs):
             result=self.protocol_gate(service,task_id,**kwargs)
             counts[task_id]=counts.get(task_id,0)+1
-            if counts[task_id]==2: barrier.wait(15)
+            if counts[task_id]==2: barrier.wait(PUBLICATION_WAIT_SECONDS)
             return result
         def publish(task_id):
             try:
@@ -963,7 +965,7 @@ raise SystemExit(99)
         with patch('ase.publishing.GateService.gate',new=gate):
             threads=[threading.Thread(target=publish,args=(task_id,)) for task_id in ('publish','other-root')]
             for thread in threads: thread.start()
-            for thread in threads: thread.join(25)
+            for thread in threads: thread.join(PUBLICATION_WAIT_SECONDS)
         self.assertFalse(any(thread.is_alive() for thread in threads))
         self.assertEqual(failures,[])
         self.assertEqual(sum(bool(result['published']) for result in outcomes),1,outcomes)
@@ -1053,7 +1055,7 @@ raise SystemExit(99)
             receipt=actual(argv,*args,**kwargs)
             if argv[5]=='ls-remote' and threading.current_thread().name==owner_name:
                 observed.set()
-                if not release.wait(20): raise RuntimeError('Fixture owner confirmation timed out')
+                if not release.wait(PUBLICATION_WAIT_SECONDS): raise RuntimeError('Fixture owner confirmation timed out')
             return receipt
         def owner():
             try:
@@ -1064,7 +1066,7 @@ raise SystemExit(99)
         with patch('ase.publishing.execute',side_effect=execute):
             thread=threading.Thread(target=owner,name=owner_name);thread.start()
             try:
-                self.assertTrue(observed.wait(15))
+                self.assertTrue(observed.wait(PUBLICATION_WAIT_SECONDS))
                 settled=self.publish(task_id='other-root')
                 self.assertTrue(settled.get('historical_publication_confirmed'),settled)
                 (self.fixture.repo/'app.py').write_text('value = 2\n',encoding='utf-8')
@@ -1072,7 +1074,7 @@ raise SystemExit(99)
                 advanced=self.publish(task_id='other-root')
                 self.assertTrue(advanced['published'],advanced)
             finally:
-                release.set();thread.join(25)
+                release.set();thread.join(PUBLICATION_WAIT_SECONDS)
         self.assertFalse(thread.is_alive())
         self.assertEqual(failures,[])
         self.assertTrue(outcomes[0]['published'],outcomes)

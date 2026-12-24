@@ -17,6 +17,7 @@ accident barrier: server-side branch protection remains the enforcement boundary
 """
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -26,21 +27,33 @@ try:
     from .install import git_top, private_exclude, check_ignored, is_framework_source
 except ImportError:
     from install import git_top, private_exclude, check_ignored, is_framework_source
+from ase.hook_status import command_script, framework_script, parts, workspace_above
+from ase.project_local import find_local_config
 
 ROOT = Path(__file__).resolve().parents[1]
 GUARD = ROOT / 'templates' / 'hooks' / 'pretooluse_guard.py'
 CAPTURE = ROOT / 'templates' / 'hooks' / 'prompt_capture.py'
 STOP_GUARD = ROOT / 'templates' / 'hooks' / 'stop_guard.py'
 TASK_STATUS = ROOT / 'templates' / 'hooks' / 'task_status.py'
+SECOND_LOOK = ROOT / 'templates' / 'hooks' / 'second_look.py'
 CLAUDE_SETTINGS = Path('.claude') / 'settings.local.json'
 CLAUDE_SHARED_SETTINGS = Path('.claude') / 'settings.json'
 COPILOT_SETTINGS = Path('.github') / 'copilot' / 'settings.local.json'
 COPILOT_SHELL_MATCHER = 'bash|powershell'
 HOOK_TIMEOUT_SECONDS = 400
-COMMENTS_HELP = ('The Claude guard also runs with --comments: on Bash it denies a git commit that adds a code comment, '
-                 'and a PreToolUse(Write|Edit|MultiEdit|NotebookEdit) entry denies such a write before it happens. '
+COMMENTS_HELP = ('The Claude guard also runs with --comments: on Bash and PowerShell it denies a git commit that adds a code '
+                 'comment, and a PreToolUse(Write|Edit|MultiEdit|NotebookEdit) entry denies such a write before it happens. '
                  'Running the installer again updates an earlier guard entry in place.')
+SHELL_MATCHER = 'Bash|PowerShell'
+EARLIER_SHELL_MATCHER = 'Bash'
 WRITE_MATCHER = 'Write|Edit|MultiEdit|NotebookEdit'
+QUESTION_MATCHER = 'AskUserQuestion'
+GAP_MATCHER = 'compact|resume'
+NOT_BLOCKING = ' || exit 1'
+ON_WINDOWS = os.name == 'nt'
+COPILOT_DENIED = ('Copilot also runs Claude\'s hooks, and on Windows their command does not parse in PowerShell, so they deny '
+                  'Copilot\'s shell commands and file edits. If Copilot is used in this project, have only its own hooks here '
+                  '(--target copilot), not Claude\'s.')
 
 
 def _quote(value):
@@ -54,29 +67,52 @@ def commands(repo, ci_base=None, python=sys.executable):
     guard = [_quote(python), _quote(GUARD), '--framework', _quote(ROOT), '--comments']
     if ci_base:
         guard += ['--ci-base', _quote(ci_base)]
-    # Interpreter + script + quoted args only: no cd/&&/env syntax for the hook shell to interpret.
     capture = [_quote(python), _quote(CAPTURE), '--repo', _quote(repo)]
-    return ' '.join(guard), ' '.join(capture)
+    return ' '.join(guard) + NOT_BLOCKING, ' '.join(capture) + NOT_BLOCKING
 
 
 def readiness_commands(repo, python=sys.executable):
-    return tuple(' '.join([_quote(python), _quote(script), '--repo', _quote(repo)]) for script in (STOP_GUARD, TASK_STATUS))
+    return tuple(' '.join([_quote(python), _quote(script), '--repo', _quote(repo)]) + NOT_BLOCKING
+                 for script in (STOP_GUARD, TASK_STATUS))
 
 
-def _add(hooks, event, matcher, command, script=None):
-    entries = hooks.setdefault(event, [])
-    present = [h for entry in entries if (entry.get('matcher') or None) == (matcher or None) for h in entry.get('hooks', [])
-               if h.get('command') == command]
-    for hook in present:
-        hook['timeout'] = max(hook.get('timeout', 0), HOOK_TIMEOUT_SECONDS)
-    if present:
+def second_look_command(repo, python=sys.executable):
+    return ' '.join([_quote(python), _quote(SECOND_LOOK), '--repo', _quote(repo)]) + NOT_BLOCKING
+
+
+def _superseded(command, new):
+    if command_script(command) != command_script(new):
         return False
-    for entry in entries:
-        for hook in entry.get('hooks', []):
-            if (entry.get('matcher') or None) == (matcher or None) and script and script in hook.get('command', ''):
-                hook['command'] = command
-                hook['timeout'] = max(hook.get('timeout', 0), HOOK_TIMEOUT_SECONDS)
-                return True
+    old, wanted = parts(command), parts(new)
+    return (command_script(new) == GUARD.name or old[2:4] == wanted[2:4]
+            or any(Path(path).is_absolute() and not Path(path).is_file() for path in old[:2]))
+
+
+def _add(hooks, event, matcher, command, earlier=None, renew=False):
+    entries = hooks.setdefault(event, [])
+    ours = [(entry, hook) for entry in entries if (entry.get('matcher') or None) in (matcher, earlier or matcher)
+            for hook in entry.get('hooks', []) if _superseded(hook.get('command', ''), command)]
+    if ours:
+        kept = next((hook for _, hook in ours if hook['command'] == command), ours[0][1])
+        changed = kept['command'] != command
+        kept.update(command=command, timeout=max(kept.get('timeout', 0), HOOK_TIMEOUT_SECONDS))
+        for entry, hook in ours:
+            if hook is not kept:
+                entry['hooks'] = [other for other in entry['hooks'] if other is not hook]
+        owner = next(entry for entry, hook in ours if hook is kept)
+        if earlier and owner['matcher'] == earlier:
+            changed = True
+            if len(owner['hooks']) == 1:
+                owner['matcher'] = matcher
+            else:
+                owner['hooks'] = [other for other in owner['hooks'] if other is not kept]
+                entries.append({'matcher': matcher, 'hooks': [kept]})
+        hooks[event] = [entry for entry in entries if entry.get('hooks') or not any(entry is mine for mine, _ in ours)]
+        return changed
+    if renew:
+        if not entries:
+            del hooks[event]
+        return None
     entry = {'hooks': [{'type': 'command', 'command': command, 'timeout': HOOK_TIMEOUT_SECONDS}]}
     if matcher:
         entry['matcher'] = matcher
@@ -104,29 +140,60 @@ def build_copilot_entries(repo, ci_base=None, python=sys.executable):
     return guard, capture
 
 
-def _add_copilot(hooks, event, entry):
+def _add_copilot(hooks, event, entry, renew=False):
     entries = hooks.setdefault(event, [])
-    present = [e for e in entries if isinstance(e, dict) and e.get('exec') == entry['exec'] and e.get('args') == entry['args']]
-    for hook in present:
-        hook['timeoutSec'] = max(hook.get('timeoutSec', 0), HOOK_TIMEOUT_SECONDS)
-    if present:
+    ours = [e for e in entries if _copilot_script(e) == framework_script(entry['args'][0])]
+    if renew and not ours:
+        if not entries:
+            del hooks[event]
+        return None
+    kept = next((e for e in ours if e.get('exec') == entry['exec'] and e['args'] == entry['args']), None)
+    hooks[event] = [e for e in entries if e is kept or not any(e is other for other in ours)]
+    if kept is not None:
+        kept['timeoutSec'] = max(kept.get('timeoutSec', 0), HOOK_TIMEOUT_SECONDS)
         return False
-    entries.append(entry)
+    hooks[event].append(entry)
     return True
 
 
-def _install_copilot(repo, *, ci_base, guard, prompts, python):
+def _copilot_script(entry):
+    arguments = entry.get('args') if isinstance(entry, dict) else None
+    return framework_script(arguments[0]) if isinstance(arguments, list) and arguments else None
+
+
+def claude_hooks_deny_copilot(repo):
+    try:
+        config = find_local_config(repo)
+    except (OSError, ValueError):
+        return False
+    return bool(ON_WINDOWS and git_top(repo) and config and 'copilot' in config['targets'])
+
+
+def hide_from_git(repo, path):
+    top = git_top(repo)
+    if top is None or is_framework_source(top):
+        return None
+    exclude = private_exclude(repo, [path])
+    if not exclude['path'].exists() or exclude['path'].read_bytes() != exclude['data']:
+        exclude['path'].parent.mkdir(parents=True, exist_ok=True)
+        exclude['path'].write_bytes(exclude['data'])
+    check_ignored(exclude['top'], exclude['paths'])
+    return str(exclude['path'])
+
+
+def _install_copilot(repo, *, ci_base, guard, prompts, python, renew):
     path = repo / COPILOT_SETTINGS
     settings = json.loads(path.read_text(encoding='utf-8-sig')) if path.exists() else {}
     if not isinstance(settings, dict) or not isinstance(settings.get('hooks', {}), dict):
         raise SystemExit('Unexpected ' + COPILOT_SETTINGS.as_posix() + ' shape; integrate hooks manually.')
     hooks = settings.setdefault('hooks', {})
+    if ci_base is None:
+        earlier = [entry['args'] for entry in hooks.get('preToolUse', []) if _copilot_script(entry) == GUARD.name]
+        ci_base = next((args[args.index('--ci-base') + 1] for args in earlier if '--ci-base' in args[:-1]), None)
     guard_entry, capture_entry = build_copilot_entries(repo, ci_base, python)
-    added = []
-    if guard and _add_copilot(hooks, 'preToolUse', guard_entry):
-        added.append('preToolUse')
-    if prompts and _add_copilot(hooks, 'userPromptSubmitted', capture_entry):
-        added.append('userPromptSubmitted')
+    done = {event: _add_copilot(hooks, event, entry, renew) for wanted, event, entry in (
+        (guard, 'preToolUse', guard_entry), (prompts, 'userPromptSubmitted', capture_entry)) if wanted}
+    exclude = hide_from_git(repo, path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     claude = [name.as_posix() for name in (CLAUDE_SETTINGS, CLAUDE_SHARED_SETTINGS) if (repo / name).exists()
@@ -137,19 +204,23 @@ def _install_copilot(repo, *, ci_base, guard, prompts, python):
                         'and prompt capture runs twice, and on Windows the Claude command may not parse in '
                         'PowerShell, where a failing preToolUse hook denies the tool call. Keep one agent\'s hooks '
                         'per clone.')
-    ignored = subprocess.run(['git', '-C', str(repo), 'check-ignore', '-q', COPILOT_SETTINGS.as_posix()],
-                             capture_output=True).returncode == 0
-    if not ignored:
-        warnings.append(COPILOT_SETTINGS.as_posix() + ' holds local absolute paths and is not ignored by Git; '
-                        'add it to .gitignore or .git/info/exclude.')
-    return {'settings': str(path), 'added': added, 'warnings': warnings}
+    return _result(path, hooks, done, exclude, warnings)
 
 
-def install(repo, *, ci_base=None, guard=True, prompts=True, python=sys.executable, target='claude', readiness=True):
+def _result(path, hooks, done, exclude, warnings):
+    return {'settings': str(path), 'added': [name for name, changed in done.items() if changed],
+            'absent': [name for name, changed in done.items() if changed is None], 'git_exclude': exclude, 'warnings': warnings}
+
+
+def install(repo, *, ci_base=None, guard=True, prompts=True, python=sys.executable, target='claude', readiness=True,
+            second_look=True, renew=False):
     repo = Path(repo).resolve(strict=True)
-    subprocess.run(['git', '-C', str(repo), 'rev-parse', '--show-toplevel'], check=True, capture_output=True)
+    if not repo.is_dir():
+        raise SystemExit('Not a folder: ' + str(repo))
     if target == 'copilot':
-        return _install_copilot(repo, ci_base=ci_base, guard=guard, prompts=prompts, python=python)
+        if git_top(repo) is None:
+            raise SystemExit('Copilot hooks need a Git repository: ' + str(repo) + ' is outside one.')
+        return _install_copilot(repo, ci_base=ci_base, guard=guard, prompts=prompts, python=python, renew=renew)
     path = repo / CLAUDE_SETTINGS
     settings = json.loads(path.read_text(encoding='utf-8-sig')) if path.exists() else {}
     if not isinstance(settings, dict) or not isinstance(settings.get('hooks', {}), dict):
@@ -158,43 +229,41 @@ def install(repo, *, ci_base=None, guard=True, prompts=True, python=sys.executab
     shared_commands = _hook_commands(repo / CLAUDE_SHARED_SETTINGS)
     if ci_base is None:
         guards = [hook.get('command', '') for entry in hooks.get('PreToolUse', [])
-                  for hook in entry.get('hooks', []) if _quote(GUARD) in hook.get('command', '')]
+                  for hook in entry.get('hooks', []) if command_script(hook.get('command', '')) == GUARD.name]
         guards += [command for command in shared_commands if GUARD.name in command]
         bases = [re.search(r'--ci-base "([^"]+)"', command) for command in guards]
         ci_base = next((match.group(1) for match in bases if match), None)
     guard_command, capture_command = commands(repo, ci_base, python)
-    added = []
-    if guard and _add(hooks, 'PreToolUse', 'Bash', guard_command, _quote(GUARD)):
-        added.append('PreToolUse')
-    if guard and _add(hooks, 'PreToolUse', WRITE_MATCHER, guard_command, _quote(GUARD)):
-        added.append('PreToolUse(' + WRITE_MATCHER + ')')
-    if prompts and _add(hooks, 'UserPromptSubmit', None, capture_command):
-        added.append('UserPromptSubmit')
     stop_command, status_command = readiness_commands(repo, python)
-    if readiness and _add(hooks, 'Stop', None, stop_command):
-        added.append('Stop')
-    if readiness and _add(hooks, 'UserPromptSubmit', None, status_command):
-        added.append('UserPromptSubmit (task status)')
-    earlier = [script.name for script in (GUARD, CAPTURE, STOP_GUARD, TASK_STATUS)
+    look_command = second_look_command(repo, python)
+    done = {name: _add(hooks, event, matcher, command, earlier, renew) for wanted, name, event, matcher, command, earlier in (
+        (guard, 'PreToolUse', 'PreToolUse', SHELL_MATCHER, guard_command, EARLIER_SHELL_MATCHER),
+        (guard, 'PreToolUse(' + WRITE_MATCHER + ')', 'PreToolUse', WRITE_MATCHER, guard_command, None),
+        (prompts, 'UserPromptSubmit', 'UserPromptSubmit', None, capture_command, None),
+        (readiness, 'Stop', 'Stop', None, stop_command, None),
+        (readiness, 'UserPromptSubmit (task status)', 'UserPromptSubmit', None, status_command, None),
+        (readiness, 'SessionStart (task status)', 'SessionStart', GAP_MATCHER, status_command, None),
+        (second_look, 'SessionStart (second look)', 'SessionStart', GAP_MATCHER, look_command, None),
+        (second_look, 'UserPromptSubmit (second look)', 'UserPromptSubmit', None, look_command, None),
+        (second_look, 'Stop (second look)', 'Stop', None, look_command, None),
+        (second_look, 'PreToolUse(' + QUESTION_MATCHER + ')', 'PreToolUse', QUESTION_MATCHER, look_command, None)) if wanted}
+    earlier = [script.name for script in (GUARD, CAPTURE, STOP_GUARD, TASK_STATUS, SECOND_LOOK)
                if any(script.name in command for command in shared_commands)]
-    warnings = []
+    warnings = [COPILOT_DENIED] if claude_hooks_deny_copilot(repo) else []
     if earlier:
         warnings.append(CLAUDE_SHARED_SETTINGS.as_posix() + ' still runs framework hooks from an earlier install ('
                         + ', '.join(earlier) + '). They duplicate the hooks this installer keeps in '
                         + CLAUDE_SETTINGS.as_posix() + ', and an older entry may keep a shorter timeout. The installer '
                         'never changes the shared file: ask the owner to remove those entries from it.')
-    top = git_top(repo)
-    exclude = None
-    if top is not None and not is_framework_source(top):
-        exclude = private_exclude(repo, [path])
-        if not exclude['path'].exists() or exclude['path'].read_bytes() != exclude['data']:
-            exclude['path'].parent.mkdir(parents=True, exist_ok=True)
-            exclude['path'].write_bytes(exclude['data'])
-        check_ignored(exclude['top'], exclude['paths'])
+    workspace = None if (repo / '.devframework').is_dir() else workspace_above(repo)
+    if workspace:
+        warnings.append('These hooks run only in a session opened in ' + str(repo) + '. The framework is installed in '
+                        + str(workspace) + ', and a session opened there does not run them: install them with --repo '
+                        + _quote(workspace) + ' as well, or instead.')
+    exclude = hide_from_git(repo, path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    return {'settings': str(path), 'added': added, 'git_exclude': str(exclude['path']) if exclude else None,
-            'warnings': warnings}
+    return _result(path, hooks, done, exclude, warnings)
 
 
 def main(argv=None):
@@ -205,12 +274,17 @@ def main(argv=None):
     parser.add_argument('--ci-base', help='Run ase ci-check against this base before push/PR, e.g. origin/main')
     parser.add_argument('--no-guard', action='store_true')
     parser.add_argument('--no-prompt-capture', action='store_true')
+    parser.add_argument('--renew', action='store_true',
+                        help='Only bring the framework entries that are already there up to date; add none')
     parser.add_argument('--no-readiness-hooks', action='store_true',
                         help='Skip the Claude Stop guard and the live task status on each prompt')
+    parser.add_argument('--no-second-look', action='store_true',
+                        help='Skip the Claude hooks that send the bot back to look before it asks or recommends, and over its own new code')
     args = parser.parse_args(argv)
     print(json.dumps(install(args.repo, ci_base=args.ci_base, guard=not args.no_guard,
                              prompts=not args.no_prompt_capture, target=args.target,
-                             readiness=not args.no_readiness_hooks), indent=2))
+                             readiness=not args.no_readiness_hooks, second_look=not args.no_second_look,
+                             renew=args.renew), indent=2))
 
 
 if __name__ == '__main__':

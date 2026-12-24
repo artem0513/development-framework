@@ -1,9 +1,11 @@
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import uuid
 
+from . import workspace_state
 from .core import redact, test_counts
 from .findings import _excerpt
 from .framework import short
@@ -15,13 +17,14 @@ from .prompts import resolve
 from .state import append_event, encode, hash_value, read_record, text, transaction, write_record
 from .store import now
 from .tasks import TERMINAL_STATES, TRACKED_STEPS_FIELD, TaskService
+from .workspace_state import WORKSPACE_REPOSITORY
 
 RESULTS = ("PASS", "FAIL", "BLOCKED")
 STEP_STATUSES = ("open", "done", "awaiting-owner", "dropped-by-owner")
 OPEN_STEP_STATUSES = ("open", "awaiting-owner")
-WORKSPACE_REPOSITORY = "."
 LOG_EXCERPT_LIMIT_BYTES = 64 * 1024
 GATE_REASON_LIMIT = 8
+WAITING_LIMIT = 3
 RECORDS_KIND = "recorded_evidence"
 HEADS_KIND = "repository_heads"
 DISPOSITIONS_KIND = "evidence_dispositions"
@@ -51,27 +54,52 @@ def _spec(tasks, task_id, evidence_id):
     return spec
 
 
+def _binding(task, spec):
+    return hash_value([spec, task["contract_hash"]] if spec["kind"] == "verdict" else spec)
+
+
 def _full_sha(sha):
     if not isinstance(sha, str) or not OBJECT_ID.fullmatch(sha):
         raise ValueError("--sha must be the full commit id, as `git rev-parse HEAD` prints it")
     return sha
 
 
-def _is_local(store, repository):
-    if repository == WORKSPACE_REPOSITORY:
-        return True
+def _repository_key(name):
+    return "/".join(part for part in name.replace("\\", "/").split("/") if part not in ("", ".")).casefold()
+
+
+def _declared_name(store, repository):
     from .repositories import declared_repositories
-    return repository in declared_repositories(store.repo)
+    names = {"": WORKSPACE_REPOSITORY, **{_repository_key(name): name for name in declared_repositories(store.repo)}}
+    return repository if repository in names.values() else names.get(_repository_key(repository))
+
+
+def is_local(store, repository):
+    return _declared_name(store, repository) is not None
+
+
+def elsewhere(store, contract, checks):
+    return only_elsewhere(store, contract, checks) if any(spec["kind"] == "verdict" for spec in checks) else []
+
+
+def only_elsewhere(store, contract, checks):
+    if contract["profile"] != "software":
+        return []
+    names = sorted({spec["repository"] for spec in _recorded_specs(checks)})
+    if len(_recorded_specs(checks)) != len(checks) or any(is_local(store, name) for name in names):
+        return []
+    return names
 
 
 def _head(store, repository, heads):
-    if not _is_local(store, repository):
+    name = _declared_name(store, repository)
+    if name is None:
         entry = heads.get(repository)
         return {"sha": entry["sha"], "dirty": False} if entry else {"error": "its pushed head is not recorded; run "
                                                                             "`ase task evidence head`"}
     try:
         from .repositories import repository_path
-        path = store.repo if repository == WORKSPACE_REPOSITORY else repository_path(store.repo, repository)
+        path = store.repo if name == WORKSPACE_REPOSITORY else repository_path(store.repo, name)
         return {"sha": safe_git(path, "rev-parse", "HEAD"),
                 "dirty": bool(source_status(safe_git(path, "status", *SOURCE_STATUS)))}
     except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -115,6 +143,12 @@ def record(store, task_id, evidence_id, *, result, sha, log, observed, clause_id
     if not raw.strip():
         raise ValueError("--log must be a nonempty log excerpt of at most " + str(LOG_EXCERPT_LIMIT_BYTES) + " bytes")
     content = redact(raw.decode("utf-8", errors="replace")).encode("utf-8")
+    if spec["kind"] == "verdict":
+        others = [key for key, other in (read_record(store.db, RECORDS_KIND, task_id)["payload"] or {}).items()
+                  if key != evidence_id and other.get("log_sha256") == hashlib.sha256(content).hexdigest()]
+        if others:
+            raise ValueError("This report is already recorded as " + ", ".join(others)
+                             + "; each verdict comes from its own separate session")
     folder = store.root / "tasks" / task_id / "evidence"
     _safe_state(folder)
     state_io(folder).mkdir(parents=True, exist_ok=True)
@@ -123,7 +157,7 @@ def record(store, task_id, evidence_id, *, result, sha, log, observed, clause_id
         handle.write(content)
     entry = {"evidence_id": evidence_id, "clause_id": clause_id, "result": result, "sha": sha,
              "repository": spec["repository"], "observed": observed, "log": str(path),
-             "log_sha256": hashlib.sha256(content).hexdigest(), "spec_sha256": hash_value(spec), "recorded": now()}
+             "log_sha256": hashlib.sha256(content).hexdigest(), "spec_sha256": _binding(task, spec), "recorded": now()}
     entry["record_sha256"] = hash_value(entry)
     with transaction(store.db) as db:
         old = read_record(db, RECORDS_KIND, task_id)
@@ -140,7 +174,7 @@ def head(store, task_id, repository, sha):
     if repository not in named:
         raise ValueError("No recorded evidence of this task runs in repository " + str(repository)
                          + "; its recorded evidence names: " + (", ".join(named) or "none"))
-    if _is_local(store, repository):
+    if is_local(store, repository):
         raise ValueError("Repository " + repository + " is on this machine; its HEAD is read from Git")
     entry = {"sha": _full_sha(sha), "recorded": now()}
     with transaction(store.db) as db:
@@ -158,13 +192,20 @@ def dispose(store, task_id, evidence_id, *, clause_id, user_message_ref, reason)
     text(user_message_ref, "user_message_ref", limit=2000)
     captured = resolve(store, user_message_ref.strip())
     if captured is None:
-        raise ValueError("Only the owner accepts a BLOCKED result: --user-message-ref prompt:<id> from `ase prompt list`")
+        raise ValueError("Only the owner accepts a BLOCKED result: --user-message-ref prompt:<id> from `ase prompt list`. "
+                         "Without the hooks that record the owner's messages no such id exists: offer the owner to "
+                         "install them (scripts/install_agent_hooks.py)")
     tasks = TaskService(store)
+    if evidence_id == WORKSPACE_REPOSITORY:
+        if not elsewhere(store, tasks.snapshot(task_id)["contract"], tasks.execution_plan(task_id)["checks"]):
+            raise ValueError("Only a task whose code is elsewhere has changes in this workspace accepted; here the gate checks them")
+        return workspace_state.accept(store, tasks.snapshot(task_id), captured, user_message_ref.strip(), reason)
     spec = _spec(tasks, task_id, evidence_id)
     key = _key(evidence_id, clause_id)
     with transaction(store.db) as db:
         entry = (read_record(db, RECORDS_KIND, task_id)["payload"] or {}).get(key)
-        if not entry or entry["result"] != "BLOCKED" or entry["spec_sha256"] != hash_value(spec):
+        if (not entry or entry["result"] != "BLOCKED"
+                or entry["spec_sha256"] != _binding(tasks.snapshot(task_id), spec)):
             raise ValueError("Only a current BLOCKED record can be accepted by the owner: " + key)
         if captured["captured"] <= entry["recorded"]:
             raise ValueError("The cited owner prompt predates this BLOCKED record; cite the owner decision made after it")
@@ -213,27 +254,49 @@ def step(store, task_id, step_id, status, *, note=None, user_message_ref=None):
     return {"step": step_id, "text": steps[step_id]["text"], **entry}
 
 
-def _log_problem(spec, entry):
+def _log_problem(spec, entry, criteria):
     try:
         raw = state_io(Path(entry["log"])).read_bytes()
     except (OSError, KeyError, TypeError, ValueError):
         return "BLOCKED", "its recorded log is missing"
     if hashlib.sha256(raw).hexdigest() != entry.get("log_sha256"):
         return "BLOCKED", "its recorded log was altered"
+    if spec["kind"] == "verdict" and not _states_verdict(raw.decode("utf-8", errors="replace"), entry):
+        return "BLOCKED", (entry["result"] + " recorded, but its log has no line `VERDICT: " + entry["result"]
+                           + "` followed by the commit it judged, or states another verdict as well")
+    if spec["kind"] == "verdict" and entry["result"] == "PASS":
+        against = next((line.strip() for line in raw.decode("utf-8", errors="replace").splitlines()
+                        for name, waived in criteria.items()
+                        if re.match(r"\W*" + re.escape(name) + r"\b\W*(?:is\W+)?"
+                                    + (r"FAIL" if waived else r"(?:FAIL|BLOCKED)"), line)), None)
+        if against:
+            return "BLOCKED", "PASS recorded, but its log says: " + against[:200]
     if spec["kind"] != "test" or entry["result"] != "PASS":
         return None
     counts = test_counts(raw.decode("utf-8", errors="replace"), spec.get("parser"))
     if counts["failed"] or counts["skipped"]:
         return "FAIL", "PASS recorded, but its log shows failed or skipped tests"
     if counts["total"] <= 0:
-        return "BLOCKED", "PASS recorded, but its log shows no executed test count"
+        return "BLOCKED", ("PASS recorded, but its log shows no executed test count: the evidence names its `parser` and "
+                           "the excerpt keeps the runner's own result lines")
     return None
 
 
-def _evaluate_recorded(store, task_id, specs):
+def _states_verdict(log, entry):
+    stated = {word.upper() for word in re.findall(r"(?i)\bverdict\b(?:\W+is)?\W+(PASS|FAIL|BLOCKED)\b", log)}
+    line = re.search(r"(?im)^\W*VERDICT\W+" + entry["result"] + r"[^\w\n]*$", log)
+    commit = line and re.search(r"\b[0-9a-f]{7,64}\b", log[line.end():].lower())
+    return stated == {entry["result"]} and bool(commit) and entry["sha"].startswith(commit[0])
+
+
+def _evaluate_recorded(store, task, specs):
+    task_id = task["task_id"]
     records = read_record(store.db, RECORDS_KIND, task_id)["payload"] or {}
     heads = read_record(store.db, HEADS_KIND, task_id)["payload"] or {}
     dispositions = read_record(store.db, DISPOSITIONS_KIND, task_id)["payload"] or {}
+    waived = {key.partition("/")[0] for key, row in dispositions.items()
+              if row["record_sha256"] == (records.get(key) or {}).get("record_sha256")}
+    criteria = {row["id"]: bool(waived & set(row["evidence_ids"])) for row in task["contract"]["acceptance"]}
     repositories, items, accepted, results = {}, [], [], {}
     for spec in specs:
         repository = spec["repository"]
@@ -250,9 +313,10 @@ def _evaluate_recorded(store, task_id, specs):
             item = {"kind": "evidence" if clause is None else "clause", "id": key, "repository": repository}
             if clause is not None:
                 item["expected"] = clause["expected"]
-            if entry is None or entry.get("spec_sha256") != hash_value(spec):
+            if entry is None or entry.get("spec_sha256") != _binding(task, spec):
                 item.update(status="MISSING", problem="not recorded" if entry is None
-                            else "recorded for an earlier version of this evidence")
+                            else "recorded for an earlier version of " + ("the requirements" if spec["kind"] == "verdict"
+                                                                          else "this evidence"))
             elif "error" in current:
                 item.update(status=entry["result"], problem="recorded at " + short(entry["sha"])
                             + "; the current head of " + repository + " is unknown")
@@ -262,7 +326,7 @@ def _evaluate_recorded(store, task_id, specs):
             elif current["dirty"]:
                 item.update(status="STALE", problem=repository + " has uncommitted changes that the record at "
                             + short(entry["sha"]) + " does not cover")
-            elif (log_problem := _log_problem(spec, entry)) is not None:
+            elif (log_problem := _log_problem(spec, entry, criteria)) is not None:
                 failed |= log_problem[0] == "FAIL"
                 item.update(status=log_problem[0], problem=log_problem[1])
             elif entry["result"] == "PASS":
@@ -326,8 +390,28 @@ def _checked_items(store, task, plan, *, fresh):
     return items
 
 
+def open_results(store, task, specs):
+    records = read_record(store.db, RECORDS_KIND, task["task_id"])["payload"] or {}
+    heads = read_record(store.db, HEADS_KIND, task["task_id"])["payload"] or {}
+    accepted = {row["id"] for row in _evaluate_recorded(store, task, specs)["accepted"]}
+    for spec in specs:
+        for clause in spec.get("clauses") or [None]:
+            key = _key(spec["id"], None if clause is None else clause["id"])
+            entry = records.get(key)
+            if not entry or entry["result"] == "PASS" or key in accepted:
+                continue
+            current = entry["spec_sha256"] == _binding(task, spec)
+            if ((current or spec["kind"] == "verdict")
+                    and entry["sha"] == (heads.get(spec["repository"]) or {}).get("sha")):
+                log = state_io(Path(entry["log"]))
+                report = log.read_text(encoding="utf-8", errors="replace") if spec["kind"] == "verdict" and log.is_file() else ""
+                yield {"id": key, "result": entry["result"],
+                       "text": ("" if current else "judged before the requirements changed, so check each point against the "
+                                "requirements above: ") + entry["observed"] + ("\n" + report if report else "")}
+
+
 def gate_view(store, task, checks, stage_id):
-    evaluation = _evaluate_recorded(store, task["task_id"], _recorded_specs(checks))
+    evaluation = _evaluate_recorded(store, task, _recorded_specs(checks))
     reasons = [] if stage_id is not None else [
         ITEM_PREFIX + "plan step " + item["id"] + " " + item["status"] + ": " + item["text"]
         for item in _step_items(store, task)]
@@ -343,7 +427,9 @@ def packet_files(store, task_id):
     stored = read_record(store.db, RECORDS_KIND, task_id)["payload"]
     if not stored:
         return [], []
-    current = {hash_value(spec) for spec in _recorded_specs(TaskService(store).execution_plan(task_id)["checks"])}
+    tasks = TaskService(store)
+    task = tasks.snapshot(task_id)
+    current = {_binding(task, spec) for spec in _recorded_specs(tasks.execution_plan(task_id)["checks"])}
     records = {key: entry for key, entry in stored.items() if entry.get("spec_sha256") in current}
     if not records:
         return [], []
@@ -380,15 +466,27 @@ def _children(store, task_id):
             yield row[0], child
 
 
+def _open_root_tasks(store, *, approved):
+    known = {row[0] for row in store.db.execute("SELECT DISTINCT task_id FROM runtime_events WHERE kind='approval'")}
+    rows = store.db.execute("SELECT key,payload FROM runtime_records WHERE kind='task' ORDER BY updated DESC")
+    tasks = [(key, json.loads(payload)) for key, payload in rows if (key in known) == approved]
+    return [(key, task["state"]) for key, task in tasks
+            if task and task["state"] not in TERMINAL_STATES and not task["contract"].get("parent_task_id")]
+
+
 def active_task_ids(store):
-    tasks = TaskService(store)
-    ids = []
-    for row in store.db.execute("SELECT key,payload FROM runtime_records WHERE kind='task' ORDER BY updated DESC"):
-        value = json.loads(row[1])
-        if (value and value.get("state") not in TERMINAL_STATES and not value["contract"].get("parent_task_id")
-                and _approved(store, tasks.snapshot(row[0])) is not None):
-            ids.append(row[0])
-    return ids
+    return [key for key, _ in _open_root_tasks(store, approved=True)]
+
+
+def waiting_plans(store):
+    return [key for key, state in _open_root_tasks(store, approved=False) if state == "AWAITING_APPROVAL"]
+
+
+def _gate_item(task_id, status, reasons):
+    problem = "; ".join(reasons[:GATE_REASON_LIMIT]) or "the gate is " + status
+    if len(reasons) > GATE_REASON_LIMIT:
+        problem += "; and " + str(len(reasons) - GATE_REASON_LIMIT) + " more (`ase task gate " + task_id + "`)"
+    return {"kind": "gate", "id": task_id, "status": status, "problem": problem}
 
 
 def open_items(store, task_id, *, run_gate=True):
@@ -398,8 +496,9 @@ def open_items(store, task_id, *, run_gate=True):
         raise ValueError("Legacy task has no v2 obligations; revise it to a v2 contract")
     plan = tasks.execution_plan(task_id)
     specs = _recorded_specs(plan["checks"])
-    evaluation = _evaluate_recorded(store, task_id, specs)
-    remote = sorted({spec["repository"] for spec in specs if not _is_local(store, spec["repository"])})
+    evaluation = _evaluate_recorded(store, task, specs)
+    remote = sorted({spec["repository"] for spec in specs if not is_local(store, spec["repository"])})
+    all_remote = bool(elsewhere(store, task["contract"], plan["checks"]))
     items = list(evaluation["items"])
     approval = _approved(store, task)
     report = {"task_id": task_id, "state": task["state"],
@@ -413,11 +512,8 @@ def open_items(store, task_id, *, run_gate=True):
         gate = GateService(store).gate(task_id)
         report["gate_status"] = gate["status"]
         if gate["status"] != "APPROVED":
-            reasons = [reason for reason in gate["reasons"] if ITEM_PREFIX not in reason]
-            problem = "; ".join(reasons[:GATE_REASON_LIMIT]) or "the gate is " + gate["status"]
-            if len(reasons) > GATE_REASON_LIMIT:
-                problem += "; and " + str(len(reasons) - GATE_REASON_LIMIT) + " more (`ase task gate " + task_id + "`)"
-            items.append({"kind": "gate", "id": task_id, "status": gate["status"], "problem": problem})
+            items.append(_gate_item(task_id, gate["status"],
+                                    [reason for reason in gate["reasons"] if ITEM_PREFIX not in reason]))
     else:
         items.extend(_checked_items(store, task, plan, fresh=run_gate))
         items.extend(_step_items(store, task))
@@ -425,9 +521,21 @@ def open_items(store, task_id, *, run_gate=True):
                      for key, child in _children(store, task_id) if child["state"] != "COMPLETED")
         stored = read_record(store.db, "gate", task_id)["payload"]
         report["last_gate_status"] = stored.get("status") if stored else None
-        if remote:
-            report["note"] = ("The full gate needs the repositories on this machine, and these are elsewhere: "
-                              + ", ".join(remote) + ". Recorded evidence, the last check run and plan steps decide.")
+        if all_remote:
+            report["note"] = "The code is on another machine (" + ", ".join(remote) + "): the gate answers RECORDED at best."
+            if run_gate:
+                from .gates import GateService
+                gate = GateService(store).gate(task_id)
+                report["gate_status"] = gate["status"]
+                evaluation["accepted"] = gate["accepted_blocked"]
+                listed = {describe(item) for item in items}
+                reasons = [reason for reason in gate["reasons"] if reason not in listed]
+                if reasons:
+                    items.append(_gate_item(task_id, gate["status"], reasons))
+        elif remote:
+            report["note"] = ("Part of the evidence is in repositories elsewhere (" + ", ".join(remote) + "), so this list "
+                              "leaves the gate out. `ase task gate " + task_id + "` decides and still needs its independent "
+                              "sessions.")
     report.update(items=items, accepted_blocked=evaluation["accepted"])
     return report
 
@@ -457,5 +565,10 @@ def report(store, task_id=None, *, run_gate=True):
         elif "last_gate_status" in task:
             summary.append("- last gate run: " + (task["last_gate_status"] or "none") + "; `ase task open-items "
                            + task["task_id"] + "` without --no-gate runs the gate")
+    waiting = [] if task_id else waiting_plans(store)
+    if waiting:
+        summary.append("The owner has not approved the plan of " + ", ".join(waiting[:WAITING_LIMIT])
+                       + (" and " + str(len(waiting) - WAITING_LIMIT) + " more" if len(waiting) > WAITING_LIMIT else "")
+                       + ": no work on it starts before that (`ase task status TASK_ID`)")
     return {"status": "NOT_READY" if any(task["items"] for task in tasks) else "READY", "tasks": tasks,
-            "summary": summary}
+            "summary": summary, **({"waiting": waiting} if waiting else {})}

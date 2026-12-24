@@ -25,13 +25,14 @@ DOCSTRING = 'docstring'
 
 JS = {'slash': True, 'quotes': '"\'', 'template': True, 'regex': True}
 C_LIKE = {'slash': True, 'quotes': '"', 'char': True}
-GROOVY = {'slash': True, 'quotes': '"\'', 'triple': True}
+GROOVY = {'slash': True, 'quotes': '"\'', 'triple': True, 'dollar': True}
 PHP = {'slash': True, 'quotes': '"\'', 'php': True}
 LANGUAGES = {
     **dict.fromkeys(('.ts', '.js', '.mjs', '.cjs', '.mts', '.cts'), ('code', JS)),
     **dict.fromkeys(('.tsx', '.jsx'), ('code', {**JS, 'urls': True})),
     '.cs': ('code', {**C_LIKE, 'verbatim': True, 'triple': True}),
-    **dict.fromkeys(('.java', '.kt', '.kts', '.scala'), ('code', {**C_LIKE, 'triple': True})),
+    '.java': ('code', {**C_LIKE, 'triple': True}),
+    **dict.fromkeys(('.kt', '.kts', '.scala'), ('code', {**C_LIKE, 'triple': True, 'dollar': True})),
     **dict.fromkeys(('.groovy', '.gradle'), ('code', GROOVY)),
     '.swift': ('code', {**C_LIKE, 'char': False, 'triple': True, 'nested': True, 'raw_swift': True}),
     '.go': ('code', {**C_LIKE, 'backtick': True}),
@@ -58,8 +59,8 @@ LANGUAGES = {
     '.erb': ('markup', {'template': True, 'embedded': 'ruby'}),
 }
 COMPOUND = {'.blade.php': ('markup', {'template': True, 'php': True})}
-NAMED = {**dict.fromkeys(('dockerfile', 'containerfile', 'makefile', 'gnumakefile', 'cmakelists.txt'),
-                         ('hash', {'word_start': True})),
+NAMED = {**dict.fromkeys(('dockerfile', 'containerfile', 'cmakelists.txt'), ('hash', {'word_start': True})),
+         **dict.fromkeys(('makefile', 'gnumakefile'), ('hash', {'word_start': True, 'make': True})),
          **dict.fromkeys(('rakefile', 'gemfile', 'vagrantfile', 'guardfile', 'podfile'), ('hash', {'ruby': True, 'heredoc': True})),
          **dict.fromkeys(('.bashrc', '.bash_profile', '.zshrc', '.profile'), ('hash', {'word_start': True, 'heredoc': True})),
          'jenkinsfile': ('code', GROOVY)}
@@ -116,16 +117,19 @@ def comments(path, text):
         raise Unchecked('larger than ' + str(MAX_TEXT_CHARACTERS) + ' characters')
     lexer, options = found
     spans = []
-    if lexer == 'python':
-        _python(text, spans)
-    elif lexer == 'code':
-        _code(text, 0, len(text), spans, options)
-    elif lexer == 'hash':
-        _hash(text, spans, options)
-    elif lexer == 'sql':
-        _sql(text, spans)
-    else:
-        _markup(text, spans, options)
+    try:
+        if lexer == 'python':
+            _python(text, spans)
+        elif lexer == 'code':
+            _code(text, 0, len(text), spans, options)
+        elif lexer == 'hash':
+            _hash(text, spans, options)
+        elif lexer == 'sql':
+            _sql(text, spans)
+        else:
+            _markup(text, spans, options)
+    except RecursionError:
+        raise Unchecked('strings nested too deeply') from None
     starts = _line_starts(text)
     rows = []
     for start, end, family in sorted(spans):
@@ -388,9 +392,9 @@ def _code(text, pos, end, spans, options, stop=None):
         if match is None:
             return end
         pos, token = match.start(), match.group()
-        if token in ('{', '}'):
-            depth += 1 if token == '{' else -1
-            if depth < 0:
+        if token in tuple('{([:])}'):
+            depth += (token in '{([') - (token in '])}')
+            if depth < 0 or (token == ':' and depth == 0):
                 return pos
             pos += 1
         elif token == '?>':
@@ -426,7 +430,9 @@ def _opener(options, stop):
     if options.get('php'):
         alternatives.append(r'\#')
     if options.get('verbatim'):
-        alternatives.append(r'\$?@\$?"|\$+"""|\$"')
+        alternatives.append(r'\$?@\$?"|(?<!\$)\$+"""|\$"')
+    if options.get('dollar'):
+        alternatives.append(r'(?<!\$)\$+"(?:"")?')
     if options.get('raw_rust'):
         alternatives.append(r'\bb?r\#*"')
     if options.get('raw_cpp'):
@@ -446,6 +452,8 @@ def _opener(options, stop):
         alternatives.append(r'/')
     if stop == '}':
         alternatives.append(r'[{}]')
+    if stop == ':':
+        alternatives.append(r'[{(\[:\])}]')
     if stop == '?>':
         alternatives.append(r'\?>')
     return re.compile('|'.join(alternatives))
@@ -505,6 +513,8 @@ def _regex_end(text, pos, end):
 
 
 def _string_end(text, pos, end, token, spans, options):
+    if token[-1] == '"' and ('$' in token or options.get('dollar')):
+        return _interpolated_end(text, pos, end, token, spans, options)
     if token in ('"""', "'''"):
         run = re.match('"+', text[pos:pos + 64]).group() if options.get('verbatim') else token
         close = text.find(run, pos + len(run), end)
@@ -529,10 +539,6 @@ def _string_end(text, pos, end, token, spans, options):
                 continue
             return close + 1
         return end
-    if token.endswith('"""'):
-        quotes = re.match(r'\$*("{3,})', text[pos:]).group(1)
-        close = text.find(quotes, pos + len(token), end)
-        return end if close < 0 else close + len(quotes)
     if token.endswith('#"') or re.match(r'b?r#*"$', token):
         hashes = token.count('#')
         close = text.find('"' + '#' * hashes, pos + len(token), end)
@@ -577,8 +583,31 @@ def _template_end(text, pos, end, spans, options):
     return end
 
 
-def _hash(text, spans, options, pos=0, end=None):
+def _interpolated_end(text, pos, end, token, spans, options):
+    kotlin, raw, verbatim = options.get('dollar'), token.endswith('"""'), '@' in token
+    at, dollars, closing = pos + len(token), max(1, token.count('$')), '"'
+    if raw:
+        quotes = '"""' if kotlin else re.compile('"+').match(text, at - 3, end).group()
+        at, closing = at - 3 + len(quotes), quotes + '+'
+    skipped = '' if raw else '""|' if verbatim else r'\\.|'
+    parts = re.compile(skipped + '(' + closing + ('' if raw or verbatim else r'|\n') + ')|('
+                       + (r'\$+\{?' if kotlin else r'\{+') + ')', re.DOTALL)
+    while True:
+        match = parts.search(text, at, end)
+        if match is None:
+            return end
+        if match.group(1):
+            return match.start() if match.group(1) == '\n' else match.end()
+        at, run = match.end(), match.group(2) or ''
+        if run.endswith('{') and (len(run) - bool(kotlin) >= dollars if kotlin or raw else len(run) % 2):
+            at = _code(text, at, end, spans, options, stop='}' if kotlin else ':') + 1
+
+
+def _hash(text, spans, options, pos=0, end=None, stop=None, unclosed=None):
     word_start = options.get('word_start')
+    escape = '`' if options.get('powershell') else '\\'
+    command = '$$(' if options.get('make') else '$('
+    before_comment = ';|&(){}' if options.get('powershell') else ';|&()'
     alternatives = [r'\#', r'"', r"'"]
     if options.get('powershell'):
         alternatives[:0] = [r'<\#', r'@"[ \t]*\r?\n', r"@'[ \t]*\r?\n"]
@@ -586,14 +615,20 @@ def _hash(text, spans, options, pos=0, end=None):
         alternatives.insert(0, r'^=begin\b')
     if options.get('heredoc'):
         alternatives.insert(0, r"<<[-~]?(['\"]?)([A-Z_][A-Z0-9_]*)\1" if options.get('ruby')
-                            else r"<<-?\s*(['\"]?)([A-Za-z_]\w*)\1")
+                            else r"<<-?\s*\\?(['\"]?)([A-Za-z_]\w*)\1")
+    if word_start:
+        alternatives.append(r'`\S?\#?' if options.get('powershell') else r'\\[\#"\']' if options.get('make')
+                            else r'\\[^\r\n]\#?')
+    if stop:
+        alternatives.append(r'\$\{[^\s{}"\']*\}|[()]')
     opener = re.compile('|'.join(alternatives), re.MULTILINE)
     end = len(text) if end is None else end
-    unclosed = set()
+    unclosed = set() if unclosed is None else unclosed
+    depth = 0
     while True:
         match = opener.search(text, pos, end)
         if match is None:
-            return
+            return end
         pos, token = match.start(), match.group()
         if token == '<#':
             close = _block_end(text, pos, end, '<#', '#>')
@@ -613,18 +648,27 @@ def _hash(text, spans, options, pos=0, end=None):
             pos = pos + 2 if close is None else close.end()
         elif token == '#':
             if (pos == 0 and text.startswith('#!')) or (pos and text[pos - 1] == '$') or (
-                    word_start and pos and not text[pos - 1].isspace() and text[pos - 1] not in ';|&()'):
+                    word_start and pos and not text[pos - 1].isspace() and text[pos - 1] not in before_comment):
                 pos += 1
                 continue
             close = _line_end(text, pos, end)
             spans.append((pos, close, 'hash_comments'))
             pos = close
+        elif token in ('(', ')'):
+            depth += 1 if token == '(' else -1
+            if depth < 0:
+                return pos
+            pos += 1
+        elif token[0] in (escape, '$'):
+            pos = match.end()
         else:
-            escape = '`' if options.get('powershell') else '\\'
-            escapes = token == '"' or not (word_start or options.get('powershell'))
+            escapes = token == '"' or not word_start or (escape == '\\' and text[pos - 1:pos] == '$')
             at = pos + 1
             while at < end and text[at] != token:
-                at += 2 if text[at] == escape and escapes else 1
+                if token == '"' and word_start and text.startswith(command, at):
+                    at = _hash(text, spans, options, at + len(command), end, ')', unclosed) + 1
+                else:
+                    at += 2 if text[at] == escape and escapes else 1
             pos = min(end, at + 1)
 
 

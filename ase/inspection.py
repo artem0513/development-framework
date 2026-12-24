@@ -6,6 +6,7 @@ accepts only the inspection forms used by the local runtime. Publishing
 continues to use the ordinary CLI inside its existing authorization boundary.
 """
 from datetime import datetime, timezone
+import functools
 import hashlib
 import json
 import os
@@ -54,13 +55,22 @@ def _environment():
     return env
 
 
+@functools.lru_cache(maxsize=256)
+def _line_endings(repo):
+    env = {key: value for key, value in _environment().items() if not key.startswith("GIT_CONFIG")}
+    done = subprocess.run([trusted_git(), "-C", repo, "config", "--get", "core.autocrlf"], stdin=subprocess.DEVNULL,
+                          capture_output=True, timeout=60, env=env, cwd=Path(__file__).resolve().parent)
+    value = done.stdout.decode("ascii", "replace").strip().lower()
+    return ("-c", "core.autocrlf=" + value) if value in {"true", "input", "false"} else ()
+
+
 def _base(repo):
     return [trusted_git(), "--no-pager", "--no-optional-locks", "-C", str(repo),
             # Trust only the already selected canonical checkout for this invocation.
             # Windows tool sandboxes run as a different user; helpers remain disabled.
             "-c", "safe.directory=" + str(repo), "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.devnull,
             "-c", "core.worktree=" + str(repo), "-c", "core.attributesFile=" + os.devnull,
-            "-c", "diff.external=", "-c", "submodule.recurse=false"]
+            "-c", "diff.external=", "-c", "submodule.recurse=false", *_line_endings(str(repo))]
 
 
 OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -88,6 +98,11 @@ def _validate(args):
         return
     if (command == "ls-tree" and len(options) == 4 and options[:3] == ["-r", "-z", "--full-tree"]
             and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", options[3])):
+        return
+    if command == "merge-base" and len(options) == 2 and OBJECT_ID.fullmatch(options[0]) and options[1] == "HEAD":
+        return
+    if (command == "rev-list" and len(options) == 3 and options[:2] == ["--merges", "--max-count=1"]
+            and re.fullmatch(r"([0-9a-f]{40}|[0-9a-f]{64})\.\.HEAD", options[2])):
         return
     if command == "branch" and options == ["--show-current"]:
         return
@@ -246,6 +261,30 @@ def source_status(raw):
                      if entry and not (entry.startswith("?? ") and is_bytecode_cache(entry[3:])))
 
 
+def status_paths(status):
+    entries, paths = iter(filter(None, status.split("\0"))), []
+    for entry in entries:
+        if "R" in entry[:2] or "C" in entry[:2]:
+            next(entries, None)
+        paths.append(entry[3:])
+    return paths
+
+
+def require_repository(repo):
+    repo = Path(repo).resolve(strict=True)
+    if any((folder / ".git").exists() for folder in (repo, *repo.parents)):
+        return
+    from .project_local import is_framework_source
+    from .repositories import declared_repositories
+    clones = sorted({git.parent.relative_to(repo).as_posix() for pattern in ("*/.git", "*/*/.git") for git in repo.glob(pattern)
+                     if not is_framework_source(git.parent)} - set(declared_repositories(repo)))
+    raise ValueError("This folder is no Git repository, and software work on this machine needs one: " + (
+        "if the task changes one of its clones (" + ", ".join(clones[:5]) + "), add that clone to `repositories` in "
+        ".devframework/config.toml; otherwise " if clones else "")
+        + "ask the owner to allow `git init`; then run the framework setup again, which hides its files from Git, and "
+        "make the first commit")
+
+
 def safe_snapshot(repo, *, _excluded_files=(), nested=()):
     """Source-content fingerprint: tracked and nonignored untracked files, content and mode.
 
@@ -253,6 +292,7 @@ def safe_snapshot(repo, *, _excluded_files=(), nested=()):
     repositories (`nested`, repository-relative) are observed through their own Git.
     """
     repo = Path(repo).resolve(strict=True)
+    require_repository(repo)
     raw = _run(repo, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"])
     paths = sorted(set(raw.decode("utf-8").split("\0")) - {""})
     from .project_local import is_private_path

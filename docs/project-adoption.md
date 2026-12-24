@@ -1,6 +1,6 @@
 # Explicit project or workspace adoption
 
-DevelopmentFramework is activated only in an explicitly selected existing project/workspace. It works without Git. Presence of this template, a shared runtime or a readable path grants no adoption, access, assignment or publication authority. Ordinary domain questions keep their domain workflow; managed document, research and infrastructure tasks use their own profiles rather than software checks.
+DevelopmentFramework is activated only in an explicitly selected existing project/workspace. Installation, documents, research and code on another machine need no Git; software work on this machine needs a repository with at least one commit. In a project set up without Git run `git init`, then the setup again, which hides the framework files from Git, and only then make the first commit. Presence of this template, a shared runtime or a readable path grants no adoption, access, assignment or publication authority. Ordinary domain questions keep their domain workflow; managed document, research and infrastructure tasks use their own profiles rather than software checks.
 
 ## Preview and apply
 

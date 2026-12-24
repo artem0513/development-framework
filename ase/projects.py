@@ -169,7 +169,10 @@ class ProjectRegistry:
                 project_id = row["project_id"]
             else:
                 if valid_local_home and self.db.execute("SELECT 1 FROM projects LIMIT 1").fetchone():
-                    raise ValueError("Existing project-local identity requires explicit project attach after relocation")
+                    raise ValueError("Existing project-local identity requires explicit project attach after relocation: "
+                                     "in that folder `.devframework/bin/ase project list` (`ase.ps1` in PowerShell) shows "
+                                     "its project_id and revision, then `.devframework/bin/ase project attach PROJECT_ID "
+                                     "--root \"" + str(root) + "\" --expected-revision REVISION`")
                 config = local_config(root)
                 default_timezone = config["timezone"] if config else "local"
                 selected_timezone = timezone or default_timezone

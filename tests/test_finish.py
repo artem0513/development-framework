@@ -229,6 +229,28 @@ class FinishTests(unittest.TestCase):
         self.assertEqual(result['not_verified'], ['Clients of the public endpoint outside this repository.'])
         self.assertIn('**Not verified**', result['pr_body'])
 
+    def test_changes_before_the_approval_and_outside_its_scope_are_named(self):
+        self.task['contract']['scope'] = {'resources': ['tests'], 'effects': ['file_write']}
+        with patch('ase.tasks.changed_before_approval', return_value=['app.py', 'notes.txt']):
+            result = self.run_finish('APPROVED')
+        self.assertEqual(result['status'], 'REVIEW', result['reasons'])
+        self.assertIn('Changed before the plan was approved, so the gate did not check these changes: app.py',
+                      result['needs_owner_review'])
+        self.assertEqual(result['not_verified'], ['Changed outside the scope the plan was approved for: app.py'])
+
+    def test_work_committed_before_the_task_started_is_named(self):
+        from ase.state import write_record
+        head = subprocess.run(['git', '-C', str(self.repo), 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
+        write_record(self.store.db, 'approval_baseline', 't', {'commit': head}, expected_revision=0)
+        self.write('tests/test_app.py', 'def test_x():\n    assert 2\n')
+        self.git('commit', '-qam', 'the task')
+        for resources, named in ((['app.py', 'tests'], True), (['tests'], False)):
+            self.task['contract']['scope'] = {'resources': resources, 'effects': ['file_write']}
+            with self.subTest(resources=resources):
+                result = self.run_finish('APPROVED')
+                self.assertEqual('Committed before the task started, so the gate did not check these changes: app.py'
+                                 in result['needs_owner_review'], named)
+
     def test_asserted_plan_approval_is_surfaced(self):
         from ase.state import write_record
         binding = {key: self.task[key] for key in ('contract_hash', 'proposal_hash')}

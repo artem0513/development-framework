@@ -44,6 +44,28 @@ class QuickLaneTests(unittest.TestCase):
         self.assertEqual(c['execution_policy']['recovery_mode'], 'progress')
         self.assertTrue(TaskService(self.store).readiness('fix-x')['discovery_present'])
 
+    def test_a_change_to_shared_code_names_the_smaller_change_before_the_task_exists(self):
+        from ase.review.hunks import CATEGORIES
+        places = [{'at': 'src/app.py:1', 'effect': 'requested', 'why': 'The value the request names.'}]
+        listed = {'query': ['X = 1'], 'places': places}
+        requirement = {'id': 'R1', 'text': 'X is 2.', 'changes': ['shared_files']}
+        intent = {'problem': 'Readers see 1 where X is shown.', 'requirements': [requirement],
+                  'unchanged': list(CATEGORIES), 'trace': {'path': ['src/app.py:1 holds the value'], 'entry_points': listed,
+                                                           'consumers': listed, 'unverified': []}}
+        begin = lambda task_id, value: start(
+            self.store, task_id=task_id, request='X must be 2', resources=['src'], test_command='pytest',
+            summary='Set X to 2', user_message_ref='chat:owner-1', intent=value)
+        with self.assertRaisesRegex(ValueError, 'without in_place'):
+            begin('shared', intent)
+        with self.assertRaisesRegex(ValueError, 'Unknown task'):
+            TaskService(self.store).snapshot('shared')
+        subprocess.run(['git', '-C', str(self.store.repo), 'add', '-A'], check=True)
+        with self.assertRaisesRegex(ValueError, 'correct the intent with'):
+            begin('missing-line', {**intent, 'requirements': [{**requirement, 'in_place': 'src/app.py:90 is wrong.'}]})
+        reason = 'src/app.py:1 is wrong for every reader of X.'
+        result = begin('shared', {**intent, 'requirements': [{**requirement, 'in_place': reason}]})
+        self.assertEqual(result['tell_owner_in_plan'], ['R1 changes shared_files; in place: ' + reason])
+
     def test_next_steps_are_parseable_commands_in_a_working_order(self):
         import re
         import shlex
@@ -192,6 +214,113 @@ class QuickLaneTests(unittest.TestCase):
         self.assertEqual(_parser(['make', 'check']), {})
         self.assertEqual(_parser(['uv', 'run', 'pytest']), {'parser': 'pytest'})
         self.assertEqual(_parser(['yarn.ps1', 'test']), {'parser': 'node'})
+
+    def test_a_change_before_the_approval_is_checked_or_named(self):
+        import subprocess
+        from ase.gates import source_snapshot
+        from ase.state import read_record
+        repo = self.store.repo
+        for args in (('config', 'user.email', 'q@example.invalid'), ('config', 'user.name', 'q'), ('add', '-A'),
+                     ('commit', '-qm', 'base'), ('branch', 'basebr')):
+            subprocess.run(['git', '-C', str(repo), *args], check=True)
+        tasks = TaskService(self.store)
+        for task_id, base in (('with-base', 'basebr'), ('without-base', None)):
+            result = start(self.store, task_id=task_id, request='r', resources=['src'], test_command='pytest', summary='s',
+                           user_message_ref='chat:1', base=base)
+            (repo / 'early.py').write_text('EARLY = 1\n', encoding='utf-8')
+            (repo / 'src' / 'app.py').write_text('X = 9\n', encoding='utf-8')
+            approved = tasks.approve(task_id, proposal_hash=result['proposal_hash'], user_message_ref='chat:2',
+                                     approved_stage_ids=['implement'])
+            before = read_record(self.store.db, 'approval_baseline', task_id)['payload']['files']['src/app.py']
+            now = source_snapshot(self.store, tasks.snapshot(task_id)['contract'], task_id=task_id)['files']['src/app.py']
+            with self.subTest(base=base):
+                self.assertEqual(before != now, base is not None)
+                self.assertIn('the gate will not check these changes: ' + ('early.py.' if base else 'src/app.py, early.py.'),
+                              approved['baseline_warning'])
+            (repo / 'early.py').unlink()
+            subprocess.run(['git', '-C', str(repo), 'checkout', '-q', 'src/app.py'], check=True)
+
+    def test_work_already_committed_on_either_branch_is_not_part_of_the_task(self):
+        import subprocess
+        from ase.gates import source_snapshot
+        from ase.state import read_record
+        repo = self.store.repo
+
+        def commit(name):
+            (repo / name).write_text('OTHER = 1\n', encoding='utf-8')
+            for args in (('add', '-A'), ('commit', '-qm', name)):
+                subprocess.run(['git', '-C', str(repo), *args], check=True)
+        for args in (('config', 'user.email', 'q@example.invalid'), ('config', 'user.name', 'q')):
+            subprocess.run(['git', '-C', str(repo), *args], check=True)
+        commit('start.py')
+        subprocess.run(['git', '-C', str(repo), 'checkout', '-qb', 'basebr'], check=True)
+        commit('others.py')
+        subprocess.run(['git', '-C', str(repo), 'checkout', '-q', '-b', 'feature', 'HEAD~1'], check=True)
+        commit('earlier_task.py')
+        for name in ('start.py', 'earlier_task.py'):
+            (repo / name).write_bytes(b'OTHER = 1\r\n')
+        tasks = TaskService(self.store)
+        result = start(self.store, task_id='second', request='r', resources=['src', 'earlier_task.py'], test_command='pytest',
+                       summary='s', user_message_ref='chat:1', base='basebr')
+        self.assertEqual(result['tell_owner_in_plan'],
+                         ['Committed on this branch before the task, so its checks do not cover it: earlier_task.py'])
+        tasks.approve('second', proposal_hash=result['proposal_hash'], user_message_ref='chat:2', approved_stage_ids=['implement'])
+        before = read_record(self.store.db, 'approval_baseline', 'second')['payload']['files']
+        self.assertEqual(before, source_snapshot(self.store, tasks.snapshot('second')['contract'], task_id='second')['files'])
+
+    def test_work_of_others_merged_after_the_start_is_explained(self):
+        from ase.review.justification import merged_work
+        from ase.state import read_record
+        repo = self.store.repo
+
+        def git(*args):
+            subprocess.run(['git', '-C', str(repo), '-c', 'user.email=q@example.invalid', '-c', 'user.name=q', *args], check=True)
+        git('add', '-A')
+        git('commit', '-qm', 'base')
+        git('branch', 'basebr')
+        git('checkout', '-qb', 'feature')
+        tasks = TaskService(self.store)
+        result = start(self.store, task_id='m', request='r', resources=['src'], test_command='pytest', summary='s',
+                       user_message_ref='chat:1', base='basebr')
+        tasks.approve('m', proposal_hash=result['proposal_hash'], user_message_ref='chat:2', approved_stage_ids=['implement'])
+        baseline, contract = read_record(self.store.db, 'approval_baseline', 'm')['payload'], tasks.snapshot('m')['contract']
+        self.assertIsNone(merged_work(self.store, contract, baseline))
+        git('checkout', '-q', 'basebr')
+        (repo / 'others.py').write_text('OTHER = 1\n', encoding='utf-8')
+        git('add', '-A')
+        git('commit', '-qm', 'others')
+        git('checkout', '-q', 'feature')
+        git('merge', '-q', '--no-ff', '--no-edit', 'basebr')
+        self.assertIn('come from that merge', merged_work(self.store, contract, baseline))
+
+    def test_a_base_needs_a_repository_and_a_workspace_below_its_top_starts_from_the_approval(self):
+        ask = {'request': 'r', 'resources': ['app.py'], 'test_command': 'pytest', 'summary': 's', 'user_message_ref': 'chat:1',
+               'base': 'basebr'}
+        plain = Path(self.temp.name) / 'plain'
+        (plain / 'orders' / '.git').mkdir(parents=True)
+        store = Store(plain, Path(self.temp.name) / 'plain-state')
+        self.addCleanup(store.close)
+        with self.assertRaisesRegex(ValueError, r'one of its clones \(orders\)'):
+            start(store, task_id='p', **ask)
+        repo = self.store.repo
+        for args in (('add', '-A'), ('-c', 'user.email=q@example.invalid', '-c', 'user.name=q', 'commit', '-qm', 'base'),
+                     ('branch', 'basebr')):
+            subprocess.run(['git', '-C', str(repo), *args], check=True)
+        below = Store(repo / 'src', Path(self.temp.name) / 'below-state')
+        self.addCleanup(below.close)
+        start(below, task_id='b', **ask)
+        self.assertNotIn('repository', TaskService(below).snapshot('b')['contract'])
+
+    def test_a_status_stored_by_an_earlier_version_names_the_whole_path(self):
+        from ase.state import transaction, write_record
+        from ase.tasks import changed_before_approval
+        for stored, expected in (('M src/app.py\0 M b.py', ['src/app.py', 'b.py']), (' M src/app.py', ['src/app.py']),
+                                 ('M  src/app.py', ['src/app.py']), ('MM src/app.py', ['src/app.py']), ('?? a b.py', ['a b.py'])):
+            task_id = 'stored-' + stored
+            with transaction(self.store.db) as db:
+                write_record(db, 'approval_baseline', task_id, {'dirty': stored}, expected_revision=0)
+            with self.subTest(stored=stored):
+                self.assertEqual(changed_before_approval(self.store, task_id), expected)
 
     def test_quick_lane_refused_when_the_branch_is_already_too_big(self):
         import subprocess

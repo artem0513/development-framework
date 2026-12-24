@@ -46,7 +46,8 @@ see `<batch>-map.json`, `run.json` or `stream.jsonl`, whose first event lists th
 and agents and so reveals the arm. `python scripts/eval/gradekit.py <batch> <graders>` writes one
 prompt per grader, dealing the reps of each (scenario, arm) cell to different graders; each grader
 writes its own `grades-<batch>-<n>.md`. Each grader reads from its own packet,
-`<ASE_EVAL_HOME>/blind/<batch>-<n>/`: a rubric copy, its attempts' files and their rows of
+`<ASE_EVAL_HOME>/blind/<batch>-<n>/`: the rubric's header and the sections of its scenarios (recorded
+results stand in sections of their own and stay out), its attempts' files and their rows of
 `scenarios.json` and `auto-grades.md`, so a search there cannot hit a file that reveals the arm. The
 packet prevents accidental exposure, not deliberate access: a grader with a shell can still open other
 files, and the prompt forbids them. Output one table row per attempt:

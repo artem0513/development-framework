@@ -17,7 +17,10 @@ correct when the actual contract requires them; this is no blanket prohibition.
    sanitized capture or discriminating fault injection. No forced destructive
    production reproduction. Continue useful authorized probes under existing
    recovery rules; no endless research or premature owner questions.
-3. Explain why the correction belongs at this boundary. Before adding a new
+3. Explain why the correction belongs at this boundary. Shared code that gives a wrong
+   result is the faulty boundary, also when only this place runs into it today. Shared
+   code that does what it promises is not, even when the value first changes there:
+   correct the place that needs something else. Before adding a new
    merger/wrapper/cache/retry/override, background process, timer/polling, global UI
    effect or shared-service change, inspect whether direct response use, existing
    mapping or existing project facilities meet the contract, and record the

@@ -7,7 +7,7 @@ searched and found none. Patterns are generic defaults, tunable per project unde
 """
 import re
 
-KINDS = ('types', 'exceptions', 'parameters', 'flags', 'conditions', 'endpoints', 'extension_points')
+KINDS = ('types', 'exceptions', 'functions', 'parameters', 'flags', 'conditions', 'endpoints', 'extension_points')
 DEFAULT_PATTERNS = {
     'new_types': [r'^\s*(?:export\s+)?(?:(?:public|internal|private|protected|sealed|abstract|static|partial|data)\s+)*'
                   r'(?:class|record|interface|enum|struct|type)\s+\w+'],
@@ -23,6 +23,7 @@ DEFAULT_PATTERNS = {
 KIND_KEYS = {'types': 'new_types', 'flags': 'new_flags', 'conditions': 'new_conditions', 'endpoints': 'new_endpoints',
              'extension_points': 'new_extension_points'}
 MAX_ITEMS = 200
+NOT_PRODUCTION = re.compile(r'\.(?:md|markdown|rst|adoc|txt)$|(?:^|/)conftest\.py$|(?:^|/)[\w.]*\.Tests?/', re.I)
 
 
 def _net_added(hunk):
@@ -33,8 +34,13 @@ def _net_added(hunk):
 
 def count(hunks, patterns):
     """[{hunk, kind, line}] for each new thing, plus totals per kind."""
+    from ..ci_check import TEST_PATH
     from .hunks import _definitions
     items = []
+    gone = {}
+    for hunk in hunks:
+        for name, lines in ({} if hunk.get('opaque') else _definitions(patterns['definitions'], hunk['removed'])).items():
+            gone.setdefault(name, set()).update(lines)
     for hunk in hunks:
         if hunk.get('opaque'):
             continue
@@ -50,6 +56,10 @@ def count(hunks, patterns):
         for name, lines in _definitions(patterns['definitions'], hunk['added']).items():
             if name in before and before[name] != lines:
                 items.append({'hunk': hunk['id'], 'kind': 'parameters', 'line': sorted(lines)[0][:200]})
+            elif lines - gone.get(name, set()) and not NOT_PRODUCTION.search(hunk.get('path', '')) \
+                    and not TEST_PATH.search(hunk.get('path', '')):
+                items.append({'hunk': hunk['id'], 'kind': 'parameters' if name in gone and name not in before else 'functions',
+                              'line': sorted(lines - gone.get(name, set()))[0][:200]})
         for line in added:
             if any(re.search(pattern, line) for pattern in patterns['signatures']):
                 items.append({'hunk': hunk['id'], 'kind': 'parameters', 'line': line.strip()[:200]})

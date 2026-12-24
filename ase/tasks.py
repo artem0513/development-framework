@@ -1,6 +1,7 @@
 """Versioned task intent, explicit approval, and bounded execution plans."""
 import copy
 import json
+from pathlib import Path
 import re
 import uuid
 
@@ -71,12 +72,13 @@ def record_baseline(store, task_id, contract, *, kind="baseline"):
         from .repositories import base_baseline, repository_path
         baseline = source_snapshot(store, contract, task_id=task_id)
         if has_software(contract):
-            from .inspection import SOURCE_STATUS, safe_git, source_status
+            from .inspection import SOURCE_STATUS, safe_git_bytes, source_status
             from .project_local import ADDITION_GUARDS, enabled_addition_guards
             if wanted["base"]:
                 # The task's own branch may already hold committed work: its base ref is the before state.
                 baseline = {**baseline, **base_baseline(store.repo, wanted["path"], wanted["base"], baseline["files"])}
-            baseline["dirty"] = source_status(safe_git(repository_path(store.repo, wanted["path"]), "status", *SOURCE_STATUS))
+            baseline["dirty"] = source_status(
+                safe_git_bytes(repository_path(store.repo, wanted["path"]), "status", *SOURCE_STATUS).decode("utf-8", "replace"))
             enabled = enabled_addition_guards(store.repo)
             for guard in ADDITION_GUARDS:
                 if guard in enabled or (existing or {}).get(guard):
@@ -193,12 +195,38 @@ def finish_command(task_id):
             '--body-file <PR body file outside the repository>`')
 
 
+def changed_before_approval(store, task_id):
+    baseline = read_record(store.db, 'approval_baseline', task_id)['payload']
+    if not baseline or not isinstance(baseline.get('dirty'), str):
+        return []
+    from .inspection import status_paths
+    dirty = re.sub(r'^([MDT]) (?! )', r' \1 ', baseline['dirty'])
+    if baseline.get('base_ref'):
+        dirty = '\0'.join(entry for entry in dirty.split('\0') if entry.startswith('?? '))
+    prefix = baseline['repository'] + '/' if baseline.get('repository') else ''
+    return [prefix + path for path in status_paths(dirty)]
+
+
+def outside_scope(root, contract, paths):
+    root, resources = Path(root).resolve(), []
+    declared = (contract.get('scope') or {}).get('resources')
+    if not declared:
+        return []
+    for resource in declared:
+        path = Path(resource)
+        if path.is_absolute():
+            if not path.is_relative_to(root):
+                continue
+            path = path.relative_to(root)
+        resources.append(path)
+    return [path for path in paths if not any(Path(path).is_relative_to(item) for item in resources)]
+
+
 STOP_CHANGE_LIST_LIMIT = 20
 
 
 def _baseline_changes(store, task):
     """Read-only list of in-scope paths whose content differs from the recorded task baseline."""
-    from pathlib import Path
     from .core import redact
     task_id = task['task_id']
     baseline = (read_record(store.db, 'baseline', task_id)['payload']
@@ -208,17 +236,9 @@ def _baseline_changes(store, task):
     from .gates import source_snapshot
     try:
         current = source_snapshot(store, task['contract'], task_id=task_id)['files']
-        root = store.repo.resolve()
-        resources = []
-        for resource in task['contract']['scope']['resources']:
-            path = Path(resource)
-            if path.is_absolute():
-                if not path.is_relative_to(root):
-                    continue
-                path = path.relative_to(root)
-            resources.append(path)
         changed = sorted(p for p in set(baseline['files']) | set(current) if baseline['files'].get(p) != current.get(p))
-        scoped = [p for p in changed if any(Path(p).is_relative_to(r) for r in resources)]
+        outside = outside_scope(store.repo, task['contract'], changed)
+        scoped = [p for p in changed if p not in outside]
     except Exception as error:
         # A hint never fails its caller, e.g. a git subprocess timeout.
         return 'changed files could not be listed (' + redact(error)[:200] + ')'
@@ -228,8 +248,7 @@ def _baseline_changes(store, task):
         listed = (f'{len(scoped)} file(s) in the task scope differ from the recorded baseline: '
                   + redact(', '.join(scoped[:STOP_CHANGE_LIST_LIMIT]))[:2500]
                   + (f' (and {len(scoped) - STOP_CHANGE_LIST_LIMIT} more)' if len(scoped) > STOP_CHANGE_LIST_LIMIT else ''))
-    outside = len(changed) - len(scoped)
-    return listed + (f'; {outside} other changed path(s) lie outside the task scope' if outside else '')
+    return listed + (f'; {len(outside)} other changed path(s) lie outside the task scope' if outside else '')
 
 
 def stop_next_action(store, task, *, list_changes=True):
@@ -270,6 +289,10 @@ def _post_run_next_action(store, task):
 def status_next_action(task, discovery_present, store=None):
     """The next command for a task; after execution started only when a store is given, else None."""
     task_id = task['task_id']
+    if store is not None and task['state'] not in {'DRAFT', 'AWAITING_APPROVAL', 'CANCELLED', 'COMPLETED'}:
+        from .remote_work import next_action, task_elsewhere
+        if task_elsewhere(store, task_id):
+            return stop_next_action(store, task) if read_record(store.db, 'stop', task_id)['payload'] else next_action(task_id)
     if store is not None and task['state'] in {'AWAITING_APPROVAL', 'BLOCKED'}:
         sequence = proposal_sequence(store.db, task_id)
         for stage_id in task.get('approved_stage_ids', []):
@@ -591,6 +614,8 @@ class TaskService:
 
     def create(self, contract):
         c = validate_contract_v2(contract)
+        from .remote_work import validate_elsewhere
+        validate_elsewhere(self.store, c)
         self._pin_repository(c)
         task_id = identifier(c.pop("id", None) or uuid.uuid4().hex[:16], "task id")
         parent = None
@@ -627,10 +652,15 @@ class TaskService:
             write_record(db, "execution_plan", task_id, {"checks": c["evidence"], "plan_hash": hash_value(c["evidence"])}, expected_revision=0)
             write_record(db, "task_version", task_id + ":1", payload, expected_revision=0)
         notes = {"trace_warning": trace_warning} if trace_warning else {}
+        if parent and "intent" in c:
+            from .review.justification import shared_code_notes
+            shared = shared_code_notes(c["intent"])
+            if shared:
+                notes["tell_owner_in_plan"] = shared
         if parent and has_software(c):
             # An inherited approval is an approval: native edits after it must stay outside the baseline.
             warning = self._approval_baseline(task_id, c)
-            if warning:
+            if not self._remember_workspace(task_id, c, first=True) and warning:
                 notes["baseline_warning"] = warning
         return {**self.snapshot(task_id), **notes} if notes else self.snapshot(task_id)
 
@@ -639,8 +669,14 @@ class TaskService:
         it describes before the plan is approved. Returns a warning when that base cannot be read here."""
         if not (has_software(contract) and contract.get("change_justification") and "intent" in contract):
             return
-        from .review.justification import base_versions, require_trace, trace_problems
+        from .review.justification import base_versions, require_in_place, require_trace, trace_problems
         require_trace(contract["intent"])
+        require_in_place(contract["intent"])
+        from .remote_work import elsewhere
+        remote = elsewhere(self.store, contract, contract["evidence"])
+        if remote:
+            return ("trace not checked here: the code is on another machine (" + ", ".join(remote) + "), so its cited "
+                    "lines come from the assistant there (`ase task brief TASK --role investigate`)")
         try:
             current, base = base_versions(self.store, contract, task_id)
         except (ValueError, OSError) as error:
@@ -712,6 +748,8 @@ class TaskService:
                 if current['contract'].get(field):
                     incoming.setdefault(field, copy.deepcopy(current['contract'][field]))
         c = validate_contract_v2(incoming)
+        from .remote_work import validate_elsewhere
+        validate_elsewhere(self.store, c)
         self._pin_repository(c)
         if not current["legacy_v1"] and has_software(c):
             recorded = (read_record(self.store.db, "baseline", task_id)["payload"]
@@ -857,7 +895,12 @@ class TaskService:
         _validate_design_fields(proposal)
         from .lead_review import validate_intent_text
         validate_intent_text(proposal, "proposal", limit=200000)
-        trace_warning = self._traced(self.snapshot(task_id)["contract"], task_id)
+        contract = self.snapshot(task_id)["contract"]
+        trace_warning = self._traced(contract, task_id)
+        from .review.justification import shared_code_notes
+        shared = shared_code_notes(contract["intent"]) if "intent" in contract else []
+        notes = {**({"trace_warning": trace_warning} if trace_warning else {}),
+                 **({"tell_owner_in_plan": shared} if shared else {})}
         with transaction(self.store.db) as db:
             task = self.snapshot(task_id)
             validate_mixed_mapping(task["contract"])
@@ -879,7 +922,7 @@ class TaskService:
             if task["revision"] != expected_revision:
                 raise ValueError("Stale task revision; reload and reconcile")
             if proposal_hash == task["proposal_hash"]:
-                return {**task, "trace_warning": trace_warning} if trace_warning else task
+                return {**task, **notes}
             if task['contract'].get('lead_review'):
                 from .lead_review import archive_approved_intent
                 archive_approved_intent(self.store, task)
@@ -890,8 +933,7 @@ class TaskService:
             write_record(db, "approval", task_id, None, expected_revision=previous["revision"])
             append_event(db, task_id + ":proposal:" + str(expected_revision + 1), "proposal", task_id,
                          {"proposal_hash": payload["proposal_hash"], "stage_ids": stages})
-        task = self.snapshot(task_id)
-        return {**task, "trace_warning": trace_warning} if trace_warning else task
+        return {**self.snapshot(task_id), **notes}
 
     def approve(self, task_id, *, proposal_hash, user_message_ref, approved_stage_ids, owner_preapproved=False):
         text(user_message_ref, "approval user_message_ref", limit=2000)
@@ -1005,9 +1047,29 @@ class TaskService:
         if has_software(task["contract"]):
             # Native edits may follow approval before `task run`; they must not become baseline.
             warning = self._approval_baseline(task_id, task["contract"])
-            if warning:
+            first = not earlier and not task.get("inherited_approval")
+            early = changed_before_approval(self.store, task_id) if first and not warning else []
+            if early:
+                warning = ("Already changed before this approval, so the gate will not check these changes: "
+                           + ", ".join(early[:10]) + (f" and {len(early) - 10} more" if len(early) > 10 else "")
+                           + ". Tell the owner. Keep them out of this task's commit, or `ase task finish` puts them to the "
+                             "owner; with a base branch in the contract (`repository`: {path, base}) the gate checks those "
+                             "that Git already tracks")
+            if not self._remember_workspace(task_id, task["contract"], first=first) and warning:
                 return {**self.snapshot(task_id), "baseline_warning": warning}
         return self.snapshot(task_id)
+
+    def _remember_workspace(self, task_id, contract, *, first):
+        from .remote_work import elsewhere
+        from .workspace_state import remember
+        try:
+            if not elsewhere(self.store, contract, contract["evidence"]):
+                return False
+            if first:
+                remember(self.store, task_id)
+        except Exception:
+            return False
+        return True
 
     def _approval_baseline(self, task_id, contract):
         try:
@@ -1246,9 +1308,10 @@ class TaskService:
                 from .gates import GateService
                 gate = GateService(self.store).gate(task_id)
                 plan = self.execution_plan(task_id)
-                if (not gate or gate.get("status") != "APPROVED" or gate.get("contract_hash") != task["contract_hash"]
+                from .remote_work import COMPLETING
+                if (not gate or gate.get("status") not in COMPLETING or gate.get("contract_hash") != task["contract_hash"]
                         or gate.get("plan_hash") != plan["plan_hash"]):
-                    raise ValueError("COMPLETED requires a current APPROVED gate")
+                    raise ValueError("COMPLETED requires a current APPROVED gate (RECORDED when the code is on another machine)")
             if target in {"EXECUTING", "VALIDATING", "REVIEWING", "DIAGNOSING"}:
                 if not task["approved_stage_ids"] and not task["contract"].get("parent_task_id"):
                     raise ValueError("Execution requires approval")

@@ -35,6 +35,8 @@ prints `describe()`: `path:line: no_new_comments: <comment> (remove this comment
   the step adds to the comments that are new since the base, counted by file and text: restoring a
   comment an earlier edit removed passes, a second copy does not. The base is the merge-base in
   finish, the merge-base with the hook's `--ci-base` (else HEAD), and HEAD for candidate edits.
+  While a merge is being completed the hook counts the merged commit as part of the branch, and
+  the first commit of a repository is compared with an empty tree.
   finish and the commit guard count over every file the branch changed. The pre-write hook and
   candidate edits see one file: a comment restored while its moved copy stays in another file gets
   only the hook's move warning, and a comment restored into another file than the one the base had
@@ -64,9 +66,9 @@ prints `describe()`: `path:line: no_new_comments: <comment> (remove this comment
 | Runtime candidate edits (`ase` implementation sessions, `prepare_local_edits`) | each file a candidate would write, against the file on disk and HEAD | **prevented before the write**: the candidate is held | nothing |
 | Pre-write hook (Claude Code `PreToolUse` on Write, Edit, MultiEdit, NotebookEdit) | the proposed file against the file on disk and the base, files inside a Git repository | **prevented before the write**: the tool call is denied; a whole comment another tracked file already holds as a comment (a possible move with its code) is only warned about and left to the gate and finish | `scripts/install_agent_hooks.py --repo PROJECT` (opt-in, never installed automatically; the guard runs with `--comments`) |
 | Gate (`ase gate`, `ase task finish`, `ase publish`) | the task's working tree against its recorded baseline (or the one taken at approval), every software task; without either it lists the rule as not checked | blocks APPROVED | nothing |
-| Commit guard (same hook, `git commit` in Bash) | the index; with `-a`, `--patch`, paths (files, folders, globs) or `--pathspec-from-file`, also the working tree it commits; `cd` and `-C` are followed | **commit denied**; a commit chained after another command (`git add -A && git commit`, also inside `sh -c`) is denied with a request to run it on its own, because the hook runs before the line | the hook with `--comments` |
+| Commit guard (same hook, `git commit` in Bash or PowerShell) | the index; with `-a`, `--patch`, paths (files, folders, globs) or `--pathspec-from-file`, also the working tree it commits; `cd` and `-C` are followed | **commit denied**; a commit chained after another command (`git add -A && git commit`, also inside `sh -c`) is denied with a request to run it on its own, because the hook runs before the line | the hook with `--comments` |
 | `ase task finish` | commits `merge-base..HEAD` (via ci-check), the index, the working tree and new files, each against its own stage and the merge-base | NOT_READY, with stage labels | nothing |
-| Push guard (`git push`, `gh pr create` in Bash) | `ase ci-check` on `merge-base..HEAD` | **push denied** | the hook with `--ci-base` |
+| Push guard (`git push`, `gh pr create` in Bash or PowerShell) | `ase ci-check` on `merge-base..HEAD` | **push denied** | the hook with `--ci-base` |
 | `ase ci-check` in trusted CI (`templates/ci/ase-merge-check.yml`) | the PR's commits, rules from the base revision | **merge blocked** | a required status check in server-side branch protection |
 
 Each result is computed again from the exact content at that point; nothing reuses an earlier
@@ -93,8 +95,8 @@ diff budget, test removal, skipped tests or protected paths, never skips it.
   compare with HEAD, so they deny restoring a comment that an earlier commit of the branch
   removed; finish and ci-check accept it. Installing the hook with `--ci-base` removes this.
 - **What an update changes in installed hooks.** The commit and pre-write checks need
-  `--comments`, which only a new run of the installer adds; it updates an earlier guard entry in
-  place and keeps its `--ci-base`, also the one of a guard that an earlier install left in the
+  `--comments`, and Claude's PowerShell tool needs the matcher `Bash|PowerShell`. A
+  new run of the hook installer adds them, and an update with `setup_project.py` runs it; it updates an earlier guard entry in place and keeps its `--ci-base`, also the one of a guard that an earlier install left in the
   shared `.claude/settings.json`. A push guard installed earlier with `--ci-base` runs the current
   `ase ci-check`, so after a framework update it already denies a push that adds a comment, as
   finish and CI do.

@@ -12,7 +12,7 @@ parser.add_argument('--task', required=True)
 parser.add_argument('--home', type=Path, required=True)
 a = parser.parse_args()
 repo = a.repo.resolve(strict=True)
-hook_path = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', '--git-path', 'hooks/pre-push'], text=True).strip()
+hook_path = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', '--git-path', 'hooks/pre-push'], encoding='utf-8').strip()
 hook = Path(hook_path)
 if not hook.is_absolute():
     hook = repo / hook
@@ -20,8 +20,8 @@ if hook.exists():
     raise SystemExit('Existing pre-push hook preserved. Integrate the gate manually after reviewing it.')
 sys.path.insert(0, str(ROOT))
 from ase.project_local import is_framework_source  # noqa: E402
-top = Path(subprocess.check_output(['git', '-C', str(repo), 'rev-parse', '--show-toplevel'], text=True).strip()).resolve()
-git_dir = Path(subprocess.check_output(['git', '-C', str(repo), 'rev-parse', '--absolute-git-dir'], text=True).strip()).resolve()
+top = Path(subprocess.check_output(['git', '-C', str(repo), 'rev-parse', '--show-toplevel'], encoding='utf-8').strip()).resolve()
+git_dir = Path(subprocess.check_output(['git', '-C', str(repo), 'rev-parse', '--absolute-git-dir'], encoding='utf-8').strip()).resolve()
 if not is_framework_source(top) and hook.resolve().is_relative_to(top) and not hook.resolve().is_relative_to(git_dir):
     # core.hooksPath points into the work tree (husky, lefthook): the hook would become a project file.
     raise SystemExit('The hooks folder is part of this repository; the framework stays private here, so no hook was written.')

@@ -80,6 +80,7 @@ EVIDENCE_INSTRUCTION = (
     'lines of the base version, as in _ase_before/, callers lists those of the current version), then verdict and '
     'reason. The gate runs your queries over the whole repository, which you cannot search: a place they find that the '
     'list does not hold sends the work back.')
+IN_PLACE_CATEGORIES = ('shared_files', 'signatures')
 LEGACY_TRACE = 'intent.trace not recorded: the contract predates the requirement, so no path walk backs the analysis'
 
 
@@ -109,7 +110,7 @@ def validate_intent(value):
         raise ValueError('intent.requirements lists 1 to ' + str(MAX_REQUIREMENTS) + ' requirements')
     seen = set()
     for row in requirements:
-        if (not isinstance(row, dict) or set(row) - {'id', 'text', 'changes'} or not isinstance(row.get('id'), str)
+        if (not isinstance(row, dict) or set(row) - {'id', 'text', 'changes', 'in_place'} or not isinstance(row.get('id'), str)
                 or not REQUIREMENT_ID.fullmatch(row['id']) or row['id'] in seen):
             raise ValueError('Each intent requirement needs a unique id R1..Rn and text')
         seen.add(row['id'])
@@ -117,6 +118,10 @@ def validate_intent(value):
         changes = row.get('changes', [])
         if not isinstance(changes, list) or any(item not in CATEGORIES for item in changes):
             raise ValueError('intent requirement ' + row['id'] + ' changes may name only: ' + ', '.join(CATEGORIES))
+        if 'in_place' in row:
+            text(row['in_place'], 'intent requirement ' + row['id'] + ' in_place', limit=MAX_TEXT_CHARACTERS)
+            if not tracing.cites(row['in_place']):
+                raise ValueError('intent requirement ' + row['id'] + ' in_place cites the place it is about as path:line')
     unchanged = value.get('unchanged')
     if not isinstance(unchanged, list) or not all(isinstance(item, str) and item.strip() for item in unchanged):
         raise ValueError('intent.unchanged lists the default categories plus any project-specific items')
@@ -134,6 +139,29 @@ def require_trace(value):
         raise ValueError('intent.trace is required: walk the path before code and record it (path: each step from '
                          'entry point to consumer as path:line and what happens there; entry_points and consumers: '
                          'the searches you ran and every place they find; unverified: what you could not check)')
+
+
+def _without_in_place(value):
+    return [row for row in value['requirements'] if 'in_place' not in row
+            and any(name in IN_PLACE_CATEGORIES for name in row.get('changes', []))]
+
+
+def require_in_place(value):
+    missing = _without_in_place(value)
+    if missing:
+        raise ValueError('intent requirement ' + ', '.join(row['id'] for row in missing) + ' changes shared code '
+                         '(shared_files, signatures) without in_place: write there the smallest change at the place the '
+                         'ticket names (its own code, configuration or styles, an option the shared code already has) '
+                         'as path:line and what it leaves unmet; or, when the shared code itself gives a wrong result '
+                         '(also when only this place runs into it today), that fault as path:line: it is fixed there. '
+                         'When the requirement is itself this change of a signature or of shared code (the ticket demands '
+                         'the result, not only suggests where to write it), say so and cite that code as path:line. '
+                         'Otherwise a change at that place that touches neither is the plan')
+
+
+def shared_code_notes(value):
+    return [row['id'] + ' changes ' + ', '.join(row['changes']) + '; in place: ' + row['in_place']
+            for row in value['requirements'] if 'in_place' in row and row.get('changes')]
 
 
 def _approval_problem(store, approval):
@@ -352,9 +380,13 @@ def broad_notes(store, entries, current):
 def trace_problems(intent, before, current, changed_paths=()):
     """What the intent's trace lacks against the code it analysed (the baseline): citations that name no line, places
     its own searches find that it leaves out, and, once there is a diff, any link to the files it changes."""
+    uncited = [item for row in intent['requirements']
+               for item in tracing.missing_citations(row.get('in_place', ''), before, current)]
+    located = ['Change justification: intent in_place cites lines that do not exist: ' + ', '.join(uncited[:10])
+               ] if uncited else []
     trace = intent.get('trace')
     if trace is None:
-        return []
+        return located
     problems = []
     missing = [item for step in trace['path'] for item in tracing.missing_citations(step, before, current)]
     if missing:
@@ -368,13 +400,15 @@ def trace_problems(intent, before, current, changed_paths=()):
                         + ', '.join(sorted(changed_paths)[:5]) + ') in its path or places')
     for field in ('entry_points', 'consumers'):
         problems += tracing.enumeration_problems(trace[field], field, before, current)
-    return ['Change justification: intent.trace ' + item for item in problems]
+    return located + ['Change justification: intent.trace ' + item for item in problems]
 
 
 def unverified(intent, entries):
     """What the implementer states was not checked: the trace's list, each callers record's, or a missing trace."""
     trace = intent.get('trace')
     items = [LEGACY_TRACE] if trace is None else list(trace['unverified'])
+    items += [row['id'] + ' changes shared code with no in_place record: nothing shows whether a change at the place '
+              'the ticket names was enough' for row in _without_in_place(intent)]
     items += [field + ': ' + trace[field]['unverified'] for field in ('entry_points', 'consumers')
               if trace is not None and trace[field].get('unverified')]
     items += [hunk_id + ': ' + entry['callers']['unverified'] for hunk_id, entry in sorted(entries.items())
@@ -427,11 +461,16 @@ def evidence_file(store, contract, task_id):
     import hashlib
     from ..state import encode
     recorded = ledger(store, task_id)
+    in_place = {row['id']: row['in_place'] for row in (contract.get('intent') or {}).get('requirements', [])
+                if 'in_place' in row}
     # The claims the review judges: owner approvals and answers recorded later do not make it stale, while a list's
     # claim of an owner-approved broad impact (a marker, not the words) does, because the review should see it.
     content = encode({'note': 'The implementer\'s evidence records: claims to verify, not verdicts. Check that the '
-                              'trace and each callers list miss no entry point, caller or consumer of the changed code.',
+                              'trace and each callers list miss no entry point, caller or consumer of the changed code.'
+                              + (' in_place says why shared code changes: look yourself for a change at the place the '
+                                 'ticket names that meets the requirement.' if in_place else ''),
                       'trace': (contract.get('intent') or {}).get('trace'),
+                      **({'in_place': in_place} if in_place else {}),
                       'entries': [_claims(row) for row in recorded['entries']],
                       'held': [{name: value for name, value in row.items() if name != 'owner_answer'}
                                for row in recorded.get('held') or []]})
@@ -738,6 +777,19 @@ def current_hunks(store, contract, task_id, baseline, source):
     return sorted(hunks + opaque, key=lambda hunk: hunk['path']), files, []
 
 
+def merged_work(store, contract, baseline):
+    from ..inspection import safe_git
+    from ..repositories import repository_path
+    from ..tasks import contract_repository
+    commit = (baseline or {}).get('commit')
+    repo = repository_path(store.repo, contract_repository(store, contract)['path'])
+    if not commit or not safe_git(repo, 'rev-list', '--merges', '--max-count=1', commit + '..HEAD', check=False):
+        return None
+    return ('The branch merged other commits after this task started (' + commit[:12] + '), so hunks in files you did not '
+            'change come from that merge. To leave them out, set `repository` to {path, base} with `ase task revise`, where '
+            'base is the commit `git merge-base <the merged branch> HEAD` prints, and have the plan approved again')
+
+
 def justification_gate(store, contract, task_id, current, baseline, source):
     """(blocked, rejected, report) of all deterministic and independent justification checks at the whole-task gate."""
     if not enabled(contract):
@@ -751,6 +803,8 @@ def justification_gate(store, contract, task_id, current, baseline, source):
     hunks, files, problems = current_hunks(store, contract, task_id, baseline, source)
     versions = corpora(store, baseline, source, files) if baseline else None
     blocked = problems + ledger_gate(store, contract, task_id, hunks, versions)
+    merged = merged_work(store, contract, baseline) if blocked and hunks else None
+    blocked += ['Change justification: ' + merged] if merged else []
     entries = current_entries(store, task_id, hunks)
     stale = _review_evidence_problems(store, contract, task_id)
     blocked += stale

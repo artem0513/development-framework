@@ -33,7 +33,7 @@ def install(repo=ROOT, python=sys.executable):
     written, kept = [], []
     for name, text in hook_texts(python).items():
         path = Path(subprocess.check_output(['git', '-C', str(repo), 'rev-parse', '--git-path', 'hooks/' + name],
-                                            text=True).strip())
+                                            encoding='utf-8').strip())
         if not path.is_absolute():
             path = Path(repo) / path
         if path.exists() and MARKER not in path.read_text(encoding='utf-8', errors='replace'):

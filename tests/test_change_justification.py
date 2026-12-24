@@ -1236,6 +1236,43 @@ class EvidenceRecordTests(unittest.TestCase):
                                  'finds (src/orders.py:1): give each its effect and why (unrelated when the match is '
                                  'not a use of the traced code)'])
 
+    def test_shared_code_changes_only_after_the_change_at_the_requesting_place_is_weighed(self):
+        def intent(**row):
+            return {**INTENT, 'trace': TRACE, 'requirements': [{'id': 'R1', 'text': 'Cancel a held order.', **row}]}
+        reason = 'src/api.py:5 could cancel the held order itself, but the batch job at src/orders.py:1 would still refuse it.'
+        for category in ('shared_files', 'signatures'):
+            with self.subTest(category=category), self.assertRaisesRegex(ValueError, 'R1 changes shared code'):
+                justification.require_in_place(intent(changes=[category]))
+        for plan in (intent(), intent(changes=['messages']), intent(changes=['signatures'], in_place=reason)):
+            justification.require_in_place(justification.validate_intent(plan))
+        for value, needle in (('Nothing smaller fits.', 'citing|cites the place'), ('', 'bounded'), (['x'], 'bounded')):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, needle):
+                justification.validate_intent(intent(changes=['shared_files'], in_place=value))
+        before, current = tracing.Corpus(PROJECT), tracing.Corpus(CHANGED)
+        accepted = intent(changes=['signatures'], in_place=reason)
+        self.assertEqual(justification.trace_problems(accepted, before, current, {'src/orders.py'}), [])
+        self.assertEqual(justification.trace_problems(intent(changes=['signatures'], in_place='src/api.py:90 is enough'),
+                                                      before, current),
+                         ['Change justification: intent in_place cites lines that do not exist: src/api.py:90'])
+        self.assertEqual(justification.shared_code_notes(accepted), ['R1 changes signatures; in place: ' + reason])
+        self.assertEqual(justification.shared_code_notes(intent(changes=['messages'])), [])
+
+    def test_the_review_receives_the_in_place_record_and_an_old_contract_stays_valid_but_unverified(self):
+        old = {**INTENT, 'trace': TRACE, 'requirements': [{'id': 'R1', 'text': 'Cancel.', 'changes': ['shared_files']}]}
+        new = {**old, 'requirements': [{**old['requirements'][0], 'in_place': 'src/api.py:5 cannot reach the job.'}]}
+        justification.validate_intent(old)
+        self.assertIn('R1 changes shared code with no in_place record', justification.unverified(old, {})[1])
+        self.assertEqual(len(justification.unverified(new, {})), 1)
+        packets = []
+        for intent in (old, new):
+            contract = {**packet_contract('ev'), 'change_justification': dict(justification.POLICY), 'intent': intent}
+            with patch.object(justification, 'ledger', return_value={'version': 1, 'entries': []}):
+                packets.append(json.loads(justification.evidence_file(None, contract, 'ev')['content']))
+        self.assertNotIn('in_place', packets[0])
+        self.assertNotIn('in_place', packets[0]['note'])
+        self.assertEqual(packets[1]['in_place'], {'R1': 'src/api.py:5 cannot reach the job.'})
+        self.assertIn('look yourself for a change at the place', packets[1]['note'])
+
     def test_what_was_not_checked_is_listed_and_a_missing_trace_is_named(self):
         self.assertEqual(justification.unverified(INTENT, {}), [justification.LEGACY_TRACE])
         entries = {'src/orders.py#1': {'callers': {**CALLERS, 'unverified': 'Callers through the job registry.'}}}
@@ -1869,6 +1906,28 @@ class GateIntegrationTests(GateFixture):
         task = self.tasks.revise('nt', {**value, 'intent': {**INTENT, 'trace': stale}}, expected_revision=task['revision'])
         with self.assertRaisesRegex(ValueError, 'entry_points leaves out 2 place'):
             self.tasks.propose('nt', {'summary': 'Rename', 'stage_ids': ['change']}, expected_revision=task['revision'])
+
+    def test_a_plan_that_changes_shared_code_shows_the_smaller_change_to_the_owner(self):
+        requirement = {**INTENT['requirements'][0], 'changes': ['shared_files']}
+        value = {**packet_contract('sp'), 'change_justification': dict(justification.POLICY),
+                 'intent': {**INTENT, 'requirements': [requirement]}}
+        task = self.tasks.create(value)
+        found = self.command('find', 'sp', queries=['old_helper('], before=True)['places']
+        places = [{'at': row['at'], 'effect': 'requested', 'why': 'One of the calls.'} for row in found]
+        trace = {'path': [places[0]['at'] + ' calls the helper'], 'unverified': [],
+                 'entry_points': {'query': ['old_helper('], 'places': places},
+                 'consumers': {'query': ['old_helper('], 'places': places}}
+        value['intent'] = {**value['intent'], 'trace': trace}
+        task = self.tasks.revise('sp', value, expected_revision=task['revision'])
+        proposal = {'summary': 'Rename', 'stage_ids': ['change']}
+        with self.assertRaisesRegex(ValueError, 'without in_place'):
+            self.tasks.propose('sp', proposal, expected_revision=task['revision'])
+        reason = places[0]['at'] + ' could call the new name itself, but the other folders would keep the old one.'
+        value['intent'] = {**value['intent'], 'requirements': [{**requirement, 'in_place': reason}]}
+        task = self.tasks.revise('sp', value, expected_revision=task['revision'])
+        proposed = self.tasks.propose('sp', proposal, expected_revision=task['revision'])
+        self.assertEqual(proposed['tell_owner_in_plan'], ['R1 changes shared_files; in place: ' + reason])
+        self.assertNotIn('tell_owner_in_plan', self.tasks.snapshot('sp'))
 
     def test_contract_needs_intent_when_justification_is_on(self):
         from ase.tasks import validate_contract_v2

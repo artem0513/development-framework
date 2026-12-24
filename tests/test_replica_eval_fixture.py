@@ -138,6 +138,8 @@ class SourceFirstRoutingTests(unittest.TestCase):
                  (ROOT / "AGENTS.md").read_text(encoding="utf-8")]
         for text in texts:
             self.assertIn("callee/source already handles the same condition", text)
+            self.assertIn("Before you ask, recommend, build or say that something cannot be done, search how the project", text)
+            self.assertIn("unless neighbouring code in the same flow already answers it", text)
             self.assertIn("also as a subagent", text)
             self.assertIn("unless a requirement or documented contract prescribes it", text)
             self.assertIn("Hold a patch that depends on an unresolved owner decision", text)

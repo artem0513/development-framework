@@ -20,11 +20,33 @@ POWERSHELL_EXECUTABLES = {'pwsh', 'powershell'}
 POWERSHELL_ESCAPE = '`'
 COPILOT_POWERSHELL_TOOL = 'powershell'
 COPILOT_SHELL_TOOLS = {'bash', COPILOT_POWERSHELL_TOOL}
+CLAUDE_SHELL_TOOLS = {'Bash', 'PowerShell'}
+SHELLS = {'bash', 'sh', 'zsh', 'cmd', *POWERSHELL_EXECUTABLES}
+SHELL_CARRIERS = {'ssh', 'docker', 'podman', 'kubectl', 'wsl', 'winpty', 'sudo', 'env', 'timeout'}
+SHELL_COMMAND_FLAGS = {'-c', '-lc', '-command', '/c', '//c'}
+ENTER_AND_KEEP = {'pushd', 'push-location'}
+FOLDER_COMMANDS = {'cd', 'chdir', 'sl', 'set-location', *ENTER_AND_KEEP}
+FOLDER_BACK = {'popd', 'pop-location'}
+OPEN, CLOSE, LOOSE, SETS = '\0(', '\0)', '\0;', '\0='
+SEARCH_VERBS = {'grep', 'log', 'diff', 'show'}
+HEREDOC = re.compile(r'''(?<!<)<<(-?)[ \t]*(?:(['"])(.+?)\2|(\\?)([\w.-]+))''')
+HERE_STRING = re.compile(r'''@(['"])[ \t]*\r?\n(?:(.*?)\r?\n)??\1@''', re.DOTALL)
+SUBSTITUTED = '...'
+REDIRECT = re.compile(r'[\d*]*(?:>>?|<)&?')
+ASSIGNED = re.compile(r'\s*(?:\[[\w.]+\]\s*)*(?:\$([\w:]+)\s*\+?=\s*)?(?:\[[\w.]+\]\s*)*')
+VARIABLE = re.compile(r'\$(?:\{(\w+)\}|(\w+))')
+DECLARES = {'export', 'local', 'declare', 'typeset', 'readonly'}
+NEW_BRANCH = re.compile(r'-[bBcC]|--create|--force-create|--orphan')
+PUSH_VALUES = {'-o', '--push-option', '--receive-pack', '--exec', '--repo'}
+BEFORE_COMMENT = {'', ' ', '\t', '\n', ';', '|', '&', '('}
 DRAFT_FALSE_VALUES = {'false', 'no', 'off', '0'}
 READINESS_TIMEOUT_SECONDS = 180
 READINESS_SUMMARY_LINES = 40
+TOOLS = {'git', 'gh', 'az'}
 WRITE_TOOLS = {'Write', 'Edit', 'MultiEdit', 'NotebookEdit'}
-WRAPPERS = {'env', 'time', 'command', 'nohup', 'nice', 'exec'}
+WRAPPERS = {'env', 'sudo', 'time', 'command', 'nohup', 'nice', 'exec', 'timeout',
+            'if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', '{'}
+RUN_INSIDE = 'run git {} as its own command from inside the repository (on Windows write its folder as C:/...).'
 MOVE_SOURCES = 20
 COMMIT_VALUES = {'-m', '--message', '-F', '--file', '-C', '--reuse-message', '-c', '--reedit-message', '--author',
                  '--date', '-t', '--template', '--fixup', '--squash', '--cleanup', '--trailer', '--pathspec-from-file'}
@@ -57,41 +79,92 @@ def _split(command, powershell=False):
     command substitution inside double quotes still starts a command. PowerShell escapes with a
     backtick, so there a backtick never substitutes and a backslash is plain text.
     """
+    return _scan(command, powershell)[0]
+
+
+def _scan(command, powershell=False, i=0, nested=False):
     escape = POWERSHELL_ESCAPE if powershell else '\\'
-    parts, current, quote, i = [], [], None, 0
+    parts, current, quote, pending, inside, groups = [], [], None, [], [], []
     while i < len(command):
         ch = command[i]
+        here = HERE_STRING.match(command, i) if powershell and quote is None else None
+        heredoc = None if powershell else HEREDOC.match(command, i)
         if quote == "'":
             current.append(ch)
             quote = None if ch == "'" else quote
         elif ch == escape:
-            width = 3 if powershell and command.startswith('\r\n', i + 1) else 2
-            current.append(command[i:i + width])
-            i += width - 1
+            line_end = re.compile(r'\r?\n').match(command, i + 1)
+            current += [' '] * powershell if line_end else [command[i:i + 2]]
+            i = line_end.end() - 1 if line_end else i + 1
+        elif here:
+            if here[1] == '"':
+                inside += _split('"' + (here[2] or '').replace('"', '') + '"', True)[1:]
+            current.append('text')
+            i = here.end() - 1
+        elif heredoc:
+            pending.append(heredoc.groups())
+            i = heredoc.end() - 1
+        elif ch == '\n' and pending:
+            line = command[command.rfind('\n', 0, i) + 1:i]
+            if any(_reads_commands(words) for words in _segments(line)):
+                pending = []
+            for indent, quoted, word, escaped, bare in pending:
+                closing = re.compile('^' + ('\t*' if indent else '') + re.escape(word or bare) + '\r?$',
+                                     re.M).search(command, i + 1)
+                if closing:
+                    if not quoted and not escaped:
+                        inside += _split('"' + command[i + 1:closing.start()].replace('"', '') + '"')[1:]
+                    i = closing.end()
+            pending = []
+            continue
+        elif ch == '#' and quote is None and (current[-1] if current else command[i - 1:i]) in BEFORE_COMMENT:
+            i = (command + '\n').index('\n', i) - 1
         elif ch in '"\'' and quote is None:
             quote = ch
             current.append(ch)
         elif ch == '"' and quote == '"':
             quote = None
             current.append(ch)
-        elif ch == '`' or command.startswith('$(', i):
-            parts.append(''.join(current))
-            current = []
-            i += 1 if ch == '$' else 0
-        elif quote is None and ch in ';|&\n':
-            parts.append(''.join(current))
-            current = []
+        elif quote is None and command.startswith(('$"', "$'"), i):
+            pass
+        elif command.startswith('$(', i):
+            found, i = _scan(command, powershell, i + 2, True)
+            inside += [OPEN, *(part for part in found if part != LOOSE), CLOSE]
+            current.append('$(' + SUBSTITUTED + ')')
+        elif ch == '(' and quote is None:
+            groups.append(not powershell and not _unwrapped(''.join(current).split()))
+            if groups[-1]:
+                parts.append(OPEN)
+                current = []
+            else:
+                current.append(ch)
+        elif ch == ')' and quote is None and (nested or groups):
+            if not groups:
+                break
+            if groups.pop():
+                parts += [''.join(current), *inside, CLOSE]
+                current, inside = [], []
+            else:
+                current.append(ch)
+        elif ch == '`' or quote is None and ch in (';|&\n{}' if powershell else ';|&\n'):
+            parts += [''.join(current), *inside, *([] if command.startswith('&&', i) else [LOOSE])]
+            current, inside = [], []
             i += 1 if command.startswith(('&&', '||'), i) else 0  # a lone & (background) also separates
         else:
             current.append(ch)
         i += 1
-    parts.append(''.join(current))
-    return parts
+    return [*parts, ''.join(current), *inside], i
 
 
 def _segments(command, powershell=False):
     """Shell-like segments so `cd x && git push` and `$(git push ...)` are still seen."""
     for part in _split(command, powershell):
+        if part in (OPEN, CLOSE, LOOSE):
+            yield [part]
+            continue
+        assigned = ASSIGNED.match(part) if powershell else None
+        if assigned:
+            part = part[assigned.end():]
         lexer = shlex.shlex(part, posix=True)
         lexer.whitespace_split, lexer.commenters = True, ''
         if powershell:
@@ -100,16 +173,100 @@ def _segments(command, powershell=False):
             words = list(lexer)
         except ValueError:
             words = part.split()
+        raw = words
         # Words may keep quote or subshell residue from the fallback split; strip it.
-        words = [w.lstrip('$').strip('()"\'`' + ('\r\n\t ' if powershell else '')) for w in words]
+        words = [re.sub(r'^\$+(?![\w{])', '', w).strip('()"\'`' + ('\r\n\t ' if powershell else '')) for w in words]
+        folder = powershell and words[:1] and words[0].lower() in FOLDER_COMMANDS
+        if folder and any(word.startswith('(') for word in raw[1:]):
+            words = [words[0], SUBSTITUTED]
         words = [w for w in words if w]
+        if assigned and assigned[1]:
+            words.insert(0, SETS + assigned[1] + '=' * part.startswith(('"', "'")))
         if words:
             yield words
 
 
-def _current_branch(cwd):
-    done = subprocess.run(['git', 'symbolic-ref', '--quiet', '--short', 'HEAD'], cwd=cwd, capture_output=True, text=True)
+def _name(word):
+    return os.path.basename(word).removesuffix('.exe')
+
+
+def _reads_commands(words):
+    run = _unwrapped(words)
+    return bool(run and _name(run[0]) in SHELLS
+                or _name(words[0]) in SHELL_CARRIERS and any(_name(word) in SHELLS for word in words))
+
+
+def _remember(words, known, powershell):
+    def note(name, value):
+        known.setdefault(name.lower() if powershell else name, set()).update(_values(value or '$', known, powershell))
+    if words and words[0].startswith(SETS):
+        (name, quoted, _), words = words[0][len(SETS):].partition('='), words[1:]
+        note(name, words[0] if quoted and len(words) == 1 else '$')
+    start = 0
+    while start < len(words) and (words[start] in WRAPPERS or words[start] in DECLARES or start and words[start].startswith('-')):
+        start += 1
+    if words[start:start + 1] == ['for'] and words[start + 2:start + 3] == ['in']:
+        for value in words[start + 3:]:
+            note(words[start + 1], value)
+    for word in words[start:]:
+        if not re.match(r'\w+=', word):
+            break
+        note(*word.split('=', 1))
+    while words and re.match(r'\w+=', words[0]):
+        words = words[1:]
+    return words
+
+
+def _values(word, known, powershell):
+    found = {word}
+    for match in VARIABLE.finditer(word):
+        name = match[1] or match[2]
+        options = known.get(name.lower() if powershell else name) or {'$'}
+        if any('$' in value or SUBSTITUTED in value for value in options):
+            return {word}
+        found = {text.replace(match[0], value) for text in found for value in options}
+    return found
+
+
+def _resolved(words, known, powershell):
+    words = [next(iter(values)) if len(values) == 1 else word
+             for word in words for values in [_values(word, known, powershell)]]
+    if words:
+        names = [_name(value) for value in sorted(_values(words[0], known, powershell))]
+        words[0] = next((name for name in names if name in TOOLS), names[0])
+        words[0] = words[0].lstrip('$') if words[0].lstrip('$') in TOOLS else words[0]
+    return words
+
+
+def _push_targets(rest):
+    words, value = [], False
+    for word in rest:
+        if value:
+            value = False
+        elif word in PUSH_VALUES or REDIRECT.fullmatch(word):
+            value = True
+        elif not word.startswith('-') and not REDIRECT.match(word):
+            words.append(word)
+    return {re.sub(r'\$\{.*?\}', '$', word).split(':')[-1].removeprefix('refs/heads/') for word in words[1:]}
+
+
+def _git(folder, *args):
+    done = subprocess.run(['git', '-C', str(folder), *args], capture_output=True, encoding='utf-8', errors='replace')
     return done.stdout.strip() if done.returncode == 0 else ''
+
+
+def _current_branch(folder):
+    return _git(folder, 'symbolic-ref', '--quiet', '--short', 'HEAD')
+
+
+def _switched(where, verb, rest):
+    flag = next((index for index, word in enumerate(rest) if NEW_BRANCH.fullmatch(word)), None)
+    if flag is not None:
+        return next(iter(rest[flag + 1:]), ''), True
+    names = [word for word in rest if not re.match('-.', word) and not REDIRECT.match(word)]
+    if len(names) != 1 or names == ['-']:
+        return next(iter(names), ''), False
+    return names[0], verb == 'switch' or bool(_git(where, 'rev-parse', '--verify', '--quiet', 'refs/heads/' + names[0]))
 
 
 def _git_words(words):
@@ -153,19 +310,15 @@ def _leaves_draft(tool, verb, rest):
 
 
 def _project_root(cwd):
-    root = os.environ.get('CLAUDE_PROJECT_DIR')
-    if root:
-        return root
-    done = subprocess.run(['git', 'rev-parse', '--show-toplevel'], cwd=cwd, capture_output=True, text=True)
-    return done.stdout.strip() if done.returncode == 0 and done.stdout.strip() else cwd
+    return os.environ.get('CLAUDE_PROJECT_DIR') or _top(cwd) or cwd
 
 
 def _readiness(cwd, framework):
     env = {**os.environ, 'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8'}
     if framework:
-        env['PYTHONPATH'] = framework + os.pathsep + env.get('PYTHONPATH', '')
+        env['PYTHONPATH'] = os.pathsep.join(filter(None, [framework, *os.environ.get('PYTHONPATH', '').split(os.pathsep)]))
     try:
-        done = subprocess.run([sys.executable, '-m', 'ase', '--repo', _project_root(cwd), 'task', 'open-items'],
+        done = subprocess.run([sys.executable, '-P', '-m', 'ase', '--repo', _project_root(cwd), 'task', 'open-items'],
                               cwd=cwd, capture_output=True, env=env, timeout=READINESS_TIMEOUT_SECONDS)
     except (OSError, subprocess.SubprocessError) as error:
         return 'deny', ('ase task open-items did not finish (' + type(error).__name__ + '); a PR leaves Draft only '
@@ -188,24 +341,41 @@ def check(command, cwd, ci_base=None, framework=None, depth=0, powershell=False,
           folder=None, base=None):
     """Return ('deny'|'warn', message) or None."""
     place, warning, base = folder or cwd, None, ci_base if base is None else base
+    previous, kept, outer, branches, known = place, [], [], {}, {}
+    protected = PROTECTED_BRANCHES | ({base.split('/', 1)[-1]} if base else set())
     for words in _segments(command, powershell):
-        while words and re.fullmatch(r'\w+=.*', words[0]):
-            words = words[1:]
-        if words[:1] in (['cd'], ['pushd']) and len(words) == 2:
-            place = os.path.join(place, words[1])
+        if words == [OPEN]:
+            outer.append((place, previous, list(kept)))
+        elif words == [CLOSE] and outer:
+            place, previous, kept = outer.pop()
+        elif words == [LOOSE]:
+            branches = {repository: (name, False) for repository, (name, _) in branches.items()}
+        if words[0] in (OPEN, CLOSE, LOOSE):
             continue
-        inner = _unwrapped(words)
-        if inner and framework and comments and _commits(inner):
+        words = _resolved(_unwrapped(_remember(words, known, powershell)), known, powershell)
+        if words and words[0].lower() in FOLDER_COMMANDS:
+            kept += [place] * (words[0].lower() in ENTER_AND_KEEP)
+            target = next((word for word in words[1:] if not re.match('-.', word) and not REDIRECT.match(word)), SUBSTITUTED)
+            if target != SUBSTITUTED:
+                place, previous = previous if target == '-' else _enter(place, target), place
+            continue
+        if words and words[0].lower() in FOLDER_BACK:
+            place, previous = kept.pop() if kept else place, place
+            continue
+        where = _git_folder(place, words)
+        if framework and comments and _commits(words):
             if before:
                 return 'deny', ('Run git commit as its own command (after cd if needed), not after other commands in '
                                 'the same line: the comment check reads what is staged before the line runs.')
-            decision = _commit(_git_folder(place, inner), _git_words(inner)[2:], framework, base)
+            decision = _commit(where, _git_words(words)[2:], framework, base)
             if decision and decision[0] == 'deny':
                 return decision
             warning = warning or decision
         earlier, before = before, before or bool(words)
-        if len(words) >= 3 and words[0] in {'bash', 'sh', 'zsh', *POWERSHELL_EXECUTABLES} and words[1] in {'-c', '-lc', '-Command'} and depth < 3:
-            nested_command = ' '.join(words[2:])
+        flag = words and words[0] in SHELLS and next(
+            (index for index, word in enumerate(words) if word.lower() in SHELL_COMMAND_FLAGS), None)
+        if flag and depth < 3:
+            nested_command = ' '.join(words[flag + 1:])
             nested = check(nested_command, cwd, ci_base, framework, depth + 1, powershell and words[0] in POWERSHELL_EXECUTABLES,
                            comments, earlier, place, base)
             if not nested and not powershell and words[0] in POWERSHELL_EXECUTABLES:
@@ -219,22 +389,35 @@ def check(command, cwd, ci_base=None, framework=None, depth=0, powershell=False,
         if len(words) < 2:
             continue
         tool, verb, rest = words[0], words[1], words[2:]
-        if tool == 'git' and '--no-verify' in words:
+        options = rest[:rest.index('--')] if '--' in rest else rest
+        if tool == 'git' and verb not in SEARCH_VERBS and ('--no-verify' in options or verb == 'commit' and any(
+                re.match(r'-[^-mFCctuS\s]*n', word) for previous, word in zip(words[1:], options) if previous not in COMMIT_VALUES)):
             return 'deny', 'Hooks may not be bypassed with --no-verify.'
+        if tool == 'git' and verb in {'checkout', 'switch'} and '--' not in rest:
+            name, sure = _switched(where, verb, rest)
+            if name:
+                branches[_top(where)] = name, sure
         if tool == 'git' and verb == 'push':
-            if any(w in {'-f', '--force', '--force-with-lease', '--mirror', '--delete', '-d'} or w.startswith('+')
-                   or w.startswith('--force') for w in rest):
+            if any(w in {'--mirror', '--delete'} or w.startswith(('+', '--force')) or re.match(r'-[^-o]*[fd]', w) for w in rest):
                 return 'deny', 'Force/mirror/delete pushes need the owner; ask first.'
             if '--all' in rest or '--branches' in rest:
                 return 'deny', 'Pushing all branches includes the default branch; push the feature branch by name.'
-            positional = [w for w in rest if not w.startswith('-')]
-            refs = {w.split(':')[-1].removeprefix('refs/heads/') for w in positional[1:]}
-            if not refs or 'HEAD' in refs:
-                refs.add(_current_branch(cwd))
-            if refs & PROTECTED_BRANCHES:
-                return 'deny', 'Pushing to the default branch needs explicit owner approval.'
-            if ci_base:
-                return _ci(cwd, ci_base, framework)
+            refs = _push_targets([value for word in rest for value in sorted(_values(word, known, powershell))])
+            unnamed = not refs or 'HEAD' in refs or any(ref.startswith(('$', SUBSTITUTED)) for ref in refs)
+            repository = _top(where) if unnamed or ci_base else None
+            if (unnamed or ci_base) and repository is None:
+                return 'deny', ('Cannot tell which repository this push runs in (' + where + '), so its branch cannot be '
+                                'checked; ' + RUN_INSIDE.format('push'))
+            if unnamed:
+                name, sure = branches.get(repository, ('', False))
+                refs |= {name} if sure else {name, _current_branch(where)}
+            if refs & protected:
+                return 'deny', 'Pushing to the default branch needs explicit owner approval.' + (
+                    ' To push a feature branch or a tag instead, write its name: git push -u origin <branch>.' if unnamed else '')
+            decision = _ci(where, ci_base, framework) if ci_base else None
+            if decision and decision[0] == 'deny':
+                return decision
+            warning = warning or decision
         if _leaves_draft(tool, verb, rest):
             readiness = _readiness(cwd, framework)
             if readiness:
@@ -242,7 +425,10 @@ def check(command, cwd, ci_base=None, framework=None, depth=0, powershell=False,
         if tool == 'gh' and verb == 'pr' and rest[:1] == ['merge']:
             return 'deny', 'Merging a PR needs explicit owner approval.'
         if tool == 'gh' and verb == 'pr' and rest[:1] == ['create'] and ci_base:
-            return _ci(cwd, ci_base, framework)
+            decision = _ci(where, ci_base, framework)
+            if decision and decision[0] == 'deny':
+                return decision
+            warning = warning or decision
         if (tool == 'gh' and verb == 'api' and any('protection' in w or 'rulesets' in w for w in rest)
                 and any(w in {'-X', '--method'} for w in rest)):
             return 'deny', 'Changing branch protection is an owner action.'
@@ -253,9 +439,9 @@ def _ci(cwd, base, framework):
     """Deny on FAIL findings and on a check that cannot run or evaluate; report owner-review items."""
     env = {**os.environ, 'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8'}  # child JSON must be UTF-8
     if framework:
-        env['PYTHONPATH'] = framework + os.pathsep + env.get('PYTHONPATH', '')
+        env['PYTHONPATH'] = os.pathsep.join(filter(None, [framework, *os.environ.get('PYTHONPATH', '').split(os.pathsep)]))
     try:
-        done = subprocess.run([sys.executable, '-m', 'ase', '--repo', cwd, 'ci-check', '--base', base],
+        done = subprocess.run([sys.executable, '-P', '-m', 'ase', '--repo', cwd, 'ci-check', '--base', base],
                               cwd=cwd, capture_output=True, env=env, timeout=180)
     except (OSError, subprocess.SubprocessError) as error:
         return 'deny', 'ase ci-check did not finish (' + type(error).__name__ + '); fix the check setup or ask the owner.'
@@ -287,16 +473,13 @@ def _rules(framework):
 
 
 def _top(folder):
-    done = subprocess.run(['git', '-C', str(folder), 'rev-parse', '--show-toplevel'], capture_output=True, text=True)
-    return done.stdout.strip() if done.returncode == 0 else None
+    return _git(folder, 'rev-parse', '--show-toplevel') or None
 
 
-def _since(repo, ci_base):
-    if ci_base:
-        done = subprocess.run(['git', '-C', repo, 'merge-base', 'HEAD', ci_base], capture_output=True, text=True)
-        if done.returncode == 0 and done.stdout.strip():
-            return done.stdout.strip()
-    return 'HEAD'
+def _since(ci_check, repo, ci_base):
+    merging = _git(repo, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD').split()
+    return (ci_base and _git(repo, 'merge-base', ci_base, 'HEAD', *merging)
+            or (merging[0] if merging else ci_check._tip(repo)))
 
 
 def _verdict(comments, violations, limits, action, moving=()):
@@ -313,7 +496,7 @@ def _verdict(comments, violations, limits, action, moving=()):
 def _unwrapped(words):
     while words and words[0] in WRAPPERS:
         words = words[1:]
-        while words and (words[0].startswith('-') or re.fullmatch(r'\w+=.*', words[0])):
+        while words and (words[0].startswith('-') or re.fullmatch(r'\w+=.*|[\d.]+[smhd]?', words[0])):
             words = words[1:]
     return words
 
@@ -322,11 +505,16 @@ def _commits(words):
     return words[:1] == ['git'] and _git_words(words)[1:2] == ['commit']
 
 
+def _enter(place, path):
+    mounted = os.name == 'nt' and re.fullmatch(r'/([A-Za-z])(/.*)?', path)
+    return mounted[1] + ':' + (mounted[2] or '/') if mounted else os.path.join(place, os.path.expanduser(path))
+
+
 def _git_folder(place, words):
     folder, index = place, 1
     while index < len(words) - 1 and words[index].startswith('-'):
         if words[index] == '-C':
-            folder = os.path.join(folder, words[index + 1])
+            folder = _enter(folder, words[index + 1])
         index += 2 if words[index] in {'-C', '-c', '--git-dir', '--work-tree', '--namespace'} else 1
     return folder
 
@@ -340,8 +528,8 @@ def _commit(folder, rest, framework, ci_base=None):
         ci_check, comments = _rules(framework)
         repo = _top(folder)
         if repo is None:
-            return 'deny', ('Cannot tell which repository this commit runs in, so its comments cannot be checked; run '
-                            'git commit from inside the repository.')
+            return 'deny', ('Cannot tell which repository this commit runs in (' + folder + '), so its comments cannot be '
+                            'checked; ' + RUN_INSIDE.format('commit'))
         paths, skip, whole = [], False, False
         for word in rest:
             if skip:
@@ -350,7 +538,7 @@ def _commit(folder, rest, framework, ci_base=None):
                 skip = True
             elif word in ('-a', '--all'):
                 whole = True
-            elif word in ('-p', '--patch', '--interactive') or word.startswith(('--pathspec-from-file', ':')):
+            elif word in ('-p', '--patch', '--interactive') or word.startswith(('--pathspec-from-file', ':')) or SUBSTITUTED in word:
                 whole = True
             elif re.fullmatch(r'-[A-Za-z]+', word):
                 letters = re.split('[mFCct]', word[1:], maxsplit=1)
@@ -359,7 +547,7 @@ def _commit(folder, rest, framework, ci_base=None):
             elif not word.startswith('-'):
                 paths.append(word)
         stages = ('index', 'worktree') if whole or paths else ('index',)
-        violations, limits = ci_check.comment_violations(repo, _since(repo, ci_base), stages,
+        violations, limits = ci_check.comment_violations(repo, _since(ci_check, repo, ci_base), stages,
                                                          ci_check.comment_patterns(repo, 'HEAD'))
         if paths and not whole:
             chosen = [_norm(os.path.relpath(os.path.join(folder, path), repo)) for path in paths]
@@ -455,7 +643,7 @@ def _write(event, framework, ci_base=None):
 
         def base():
             try:
-                return [], {relative: ci_check._blob(repo, _since(repo, ci_base), relative)}
+                return [], {relative: ci_check._blob(repo, _since(ci_check, repo, ci_base), relative)}
             except ValueError:
                 return [], {}
         files, patterns = [(relative, current, text)], ci_check.comment_patterns(repo, 'HEAD')
@@ -493,13 +681,18 @@ def main(argv=None):
                 arguments = json.loads(arguments)
             except ValueError:
                 arguments = {}
-    elif event.get('tool_name') == 'Bash':
+    elif event.get('tool_name') in CLAUDE_SHELL_TOOLS:
         arguments, emit = event.get('tool_input'), _emit
     else:
         return 0
     command = (arguments if isinstance(arguments, dict) else {}).get('command') or ''
-    decision = check(command, event.get('cwd') or '.', args.ci_base, args.framework,
-                     powershell=event.get('toolName') == COPILOT_POWERSHELL_TOOL, comments=args.comments)
+    try:
+        decision = check(command, event.get('cwd') or '.', args.ci_base, args.framework,
+                         powershell=COPILOT_POWERSHELL_TOOL in (event.get('toolName'), str(event.get('tool_name')).lower()),
+                         comments=args.comments)
+    except Exception as error:
+        decision = ('deny', 'The guard could not read this command (' + type(error).__name__ + ': ' + str(error)[:300]
+                    + '); ' + RUN_INSIDE.format('push')) if re.search(r'\b(?:push|merge|commit)\b', command) else None
     return emit(decision) if decision else 0
 
 

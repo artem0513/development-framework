@@ -107,6 +107,76 @@ class LanguageSyntaxTests(unittest.TestCase):
                 self.assertEqual([row[5] for row in comments.comments(path, text)], expected)
         self.assertEqual(found('src/a.py', 'x = 1\n', 'x = 1  #! not a shebang\n'), [(1, '#! not a shebang')])
 
+    def test_code_inside_an_interpolated_string_is_read_as_code(self):
+        for path, text, expected in (
+                ('src/A.cs', 'return $"{(s ? "https://" : "http://")}{h}"; // after\n', ['// after']),
+                ('src/A.cs', 'var a = $"{string.Join("//", h)}{h.Replace("/", "//")}";\nint b; // after\n', ['// after']),
+                ('src/A.cs', 'var a = $"{{ // {{{b}}} // }}"; // after\n', ['// after']),
+                ('src/A.cs', 'var a = $"{t:HH:mm} // {d:dd//MM} {d:yyyy\\"-\\"MM} {n,5:N0}"; // after\n', ['// after']),
+                ('src/A.cs', 'var a = $"{(b ? c : d)}{e switch { 1 => "}//", _ => "{" }}{f(\'"\', \':\')} // t"; // after\n',
+                 ['// after']),
+                ('src/A.cs', 'var a = $"{$"{b["//"]} // t"} // t"; // after\n', ['// after']),
+                ('src/A.cs', 'var a = $"{b /* inside */} // t"; // after\n', ['/* inside */', '// after']),
+                ('src/A.cs', 'var a = $"{b} // t\\" // t"; // after\n', ['// after']),
+                ('src/A.cs', 'var a = $@"c:\\{b["//"]}\\"; // after\n', ['// after']),
+                ('src/A.cs', 'var a = @$"""// t"" {b("//")}\n// t {{\n"; // after\n', ['// after']),
+                ('src/A.cs', 'var a = $"""{b("//")} "// t" {c:HH:mm}"""; // after\n', ['// after']),
+                ('src/A.cs', 'var a = $$"""\n{ "u": "{{{b("}//")}}}" } // t\n""";\nint c; // after\n', ['// after']),
+                ('src/A.cs', 'var a = $$$""""\n{{ """ // t {{{b(@"\\")}}}\n""""; // after\n', ['// after']),
+                ('src/A.cs', 'var a = $"open {b}\n// next\n', ['// next']),
+                ('src/A.cs', 'var a = $"open {b\n// next\n', ['// next']),
+                ('src/A.cs', 'var a = $@"open {b}\n// t\n', []),
+                ('Views/A.cshtml', '@{ var a = $"{(s ? "https://" : "//")}"; // after\n}\n', ['// after']),
+                ('src/a.kt', 'val a = "${if (s) "https://" else "http://"}x" // after\n', ['// after']),
+                ('src/a.kts', 'val a = "\\${ // t $b // t" // after\n', ['// after']),
+                ('src/a.kt', 'val a = "${run { b("}//") }} // t ${\'"\'} $" // after\n', ['// after']),
+                ('src/a.kt', 'val a = "${b /* inside */} // t" // after\n', ['/* inside */', '// after']),
+                ('Jenkinsfile', 'sh "curl ${p.TLS ? "https://" : "http://"}${host}" // after\n', ['// after']),
+                ('build.gradle', "a = '${ // t' // after\n", ['// after']),
+                ('src/a.scala', 'val a = s"${if (b) "https://" else "http://"}$c" // after\n', ['// after']),
+                ('src/a.kt', 'val a = """\n// t ${b("""//""", "//")} \\""" // after\n', ['// after']),
+                ('src/a.kt', 'val a = """say "// t"""" // after\n', ['// after']),
+                ('src/a.kt', 'val a = $$"""{"$ref": "${ // t", $${b("//")}}""" // after\n', ['// after']),
+                ('src/a.kt', 'val a = "open ${b}\n// next\n', ['// next']),
+                ('src/A.java', 'var a = "${"; // after\n', ['// after'])):
+            with self.subTest(path=path, text=text):
+                self.assertEqual([row[5] for row in comments.comments(path, text)], expected)
+
+    def test_shell_escapes_and_command_substitutions_are_read_as_the_shell_reads_them(self):
+        for path, text, expected in (
+                ('scripts/a.sh', 'msg="$(git log -1 --format="%h # %s")" # after\n', ['# after']),
+                ('scripts/a.sh', 'BODY="$(printf "Closes #%s" "$1")"\ntitle="$(echo "Fix #12 now")"\n', []),
+                ('scripts/a.sh', 'a="$(b "$(c "d # t" \')\' \\))" "e # t") # t" # after\n', ['# after']),
+                ('scripts/a.sh', 'a="$(\n  # inside )"\n  b "c # t"\n) # t" # after\n', ['# inside )"', '# after']),
+                ('scripts/a.sh', 'a="$( (b; c) | d "e # t") # t \\$( # t" # after\n', ['# after']),
+                ('scripts/a.sh', 'a="$(cat <<\'EOF\'\nit\'s "b ) # t\nEOF\n) # t" # after\n', ['# after']),
+                ('scripts/a.sh', 'a="$((1 << n)) # t"\n# after\n', ['# after']),
+                ('scripts/a.sh', 'a="$(echo ${b%%(*} "c # t")" # after\n', ['# after']),
+                ('scripts/a.sh', "a=\"$(echo $'b\\'c' \"d # t\")\" # after\n", ['# after']),
+                ('scripts/a.sh', "echo it\\'s fine\n# after\necho ok\n", ['# after']),
+                ('scripts/a.sh', 'echo \\" # after\n', ['# after']),
+                ('scripts/a.sh', "echo $'it\\'s # t' # after\n", ['# after']),
+                ('scripts/a.sh', "echo 'a\\' # after\n", ['# after']),
+                ('scripts/a.sh', 'echo a\\ #t \\;#t \\\\ # after\n', ['# after']),
+                ('scripts/a.sh', 'echo a \\\n# after\n', ['# after']),
+                ('scripts/a.sh', 'a="open $(b\n# inside\n', ['# inside']),
+                ('scripts/a.sh', 'a="open\n# t\n', []),
+                ('Dockerfile', 'RUN a="$(b "c # t")" && echo it\\\'s\n# after\n', ['# after']),
+                ('scripts/a.ps1', '$x = "$(Get-Item "a # b")" # after\n', ['# after']),
+                ('scripts/a.ps1', '$x = "$(f "$(g "a # t")" <# inside #>) # t `$( # t" # after\n', ['<# inside #>', '# after']),
+                ('scripts/a.ps1', 'f `"a # after\nf a`;#t\nf "\\$(g "# t")\\" # last\n', ['# after', '# last']),
+                ('scripts/a.ps1', 'f a ` # after\n', ['# after']),
+                ('scripts/a.ps1', 'if ($a) {# one\n  $b = @{# two\n  }\n}#end if\n', ['# one', '# two', '#end if']),
+                ('scripts/a.ps1', 'f --color=#fff "a{0}#b"\n', []),
+                ('scripts/a.sh', 'cat <<\\EOF\n# text\nEOF\n# after\n', ['# after']),
+                ('Makefile', 'all:\n\t@echo "$(if $(CI),it\'s CI,local)"\n# after\nb:\n\t@echo it\\\'s\n', ['# after']),
+                ('Makefile', 'OUT = C:\\build\\ # after\nA = \\# t\n', ['# after']),
+                ('Makefile', 'v:\n\t@v="$$(awk -F\'"\' \'/v/\' setup.py)"; echo $$v\n# after\nb:\n\t@echo it\\\'s\n', ['# after']),
+                ('Makefile', 'd:\n\t@echo "$$(date "+%Y # %m")"\n', []),
+                ('lib/a.pl', 'my $r = \\"a # t"; # after\n', ['# after'])):
+            with self.subTest(path=path, text=text):
+                self.assertEqual([row[5] for row in comments.comments(path, text)], expected)
+
     def test_a_file_that_cannot_be_parsed_is_reported_never_passed(self):
         violations, limits = comments.added([('src/run.lua', 'a = 1\n', 'a = 1 -- note\n'),
                                              ('src/broken.py', 'x = 1\n', 'x = (\n# note\n')], PATTERNS)
@@ -119,12 +189,19 @@ class LanguageSyntaxTests(unittest.TestCase):
         _, limits = comments.added([('res/layout.xml', '<a/>\n', '<a/><!-- b -->\n'), ('api/a.graphql', 'a\n', 'a # b\n'),
                                     ('nb/a.ipynb', '{}\n', '{"cells": []}\n')], PATTERNS)
         self.assertEqual([row.split(':')[0] for row in limits], ['api/a.graphql', 'nb/a.ipynb', 'res/layout.xml'])
+        for path, opening in (('src/a.cs', '$"{'), ('src/a.kt', '"${'), ('scripts/a.sh', '"$('), ('web/a.ts', '`${')):
+            with self.subTest(path=path):
+                self.assertEqual(comments.added([(path, None, opening * 5000)], PATTERNS),
+                                 ([], [path + ': comments not checked (strings nested too deeply)']))
 
     def test_a_large_file_is_read_in_linear_time(self):
         import time
         started = time.monotonic()
         for path, text in (('web/big.ts', 'const a = b / c; const r = /x/g; ' * 10000 + '\n// last\n'),
                            ('scripts/big.sh', 'x=$((a << b))\n' * 20000 + '// last\n# last\n'),
+                           ('scripts/wide.sh', 'x="$((a << b)) $(c "d")"\n' * 20000 + '# last\n'),
+                           ('src/big.cs', 'var a = $"{b:c}{{"; ' * 10000 + '$' * 200000 + '\n// last\n'),
+                           ('src/big.kt', 'val a = "${b}$"; ' * 10000 + '$' * 200000 + '\n// last\n'),
                            ('views/big.blade.php', '@php\n$a = 1;\n@endphp\n' * 20000 + '{{-- last --}}\n')):
             self.assertIn('last', comments.comments(path, text)[-1][5])
         self.assertLess(time.monotonic() - started, 20)
@@ -624,17 +701,78 @@ class HookTests(unittest.TestCase):
         earlier = install_agent_hooks.commands(self.repo.path, 'origin/main')[0].replace(' --comments', '')
         settings.write_text(json.dumps({'hooks': {'PreToolUse': [{'matcher': 'Bash', 'hooks': [
             {'type': 'command', 'command': earlier, 'timeout': 200}]}]}}), encoding='utf-8')
-        install_agent_hooks.install(self.repo.path, prompts=False, readiness=False)
+        install_agent_hooks.install(self.repo.path, prompts=False, readiness=False, second_look=False)
         capture = install_agent_hooks.commands(self.repo.path)[1]
         data = json.loads(settings.read_text(encoding='utf-8'))
         data['hooks']['UserPromptSubmit'] = [{'matcher': '', 'hooks': [{'type': 'command', 'command': capture}]}]
         settings.write_text(json.dumps(data), encoding='utf-8')
-        install_agent_hooks.install(self.repo.path, readiness=False)
+        install_agent_hooks.install(self.repo.path, readiness=False, second_look=False)
         self.assertEqual(len(json.loads(settings.read_text(encoding='utf-8'))['hooks']['UserPromptSubmit']), 1)
         entries = json.loads(settings.read_text(encoding='utf-8'))['hooks']['PreToolUse']
-        self.assertEqual([entry['matcher'] for entry in entries], ['Bash', 'Write|Edit|MultiEdit|NotebookEdit'])
+        self.assertEqual([entry['matcher'] for entry in entries], ['Bash|PowerShell', 'Write|Edit|MultiEdit|NotebookEdit'])
         self.assertTrue(all('--comments' in entry['hooks'][0]['command'] for entry in entries))
         self.assertIn('--ci-base "origin/main"', entries[0]['hooks'][0]['command'])
+
+    def test_the_first_commit_of_a_repository_is_checked_like_any_other(self):
+        fresh = self.repo.root / 'fresh'
+        self.repo.git('init', '-q', '-b', 'work', str(fresh), cwd=self.repo.root)
+        (fresh / 'app.py').write_text("print('hello')\n", encoding='utf-8')
+        self.repo.git('add', 'app.py', cwd=fresh)
+        commit = {'tool_name': 'Bash', 'cwd': str(fresh), 'tool_input': {'command': 'git commit -m First'}}
+        for flags in (('--comments',), ('--comments', '--ci-base', 'origin/main')):
+            with self.subTest(flags=flags):
+                self.assertEqual(guard(commit, *flags), (None, ''))
+        (fresh / 'app.py').write_text("print('hello')  # greets\n", encoding='utf-8')
+        self.assertEqual(guard({**commit, 'tool_input': {'command': 'git commit -am First'}})[0], 'deny')
+        self.repo.git('add', 'app.py', cwd=fresh)
+        decision, reason = guard(commit)
+        self.assertEqual(decision, 'deny')
+        self.assertIn('app.py:1: no_new_comments: # greets', reason)
+
+    def test_completing_a_merge_keeps_the_comments_of_the_merged_branch(self):
+        self.repo.write('app.py', 'def add(a, b):\n    # adds two numbers\n    return b + a\n')
+        self.repo.commit('feature side')
+        self.repo.git('checkout', '-q', 'main')
+        self.repo.write('rates.py', 'RATE = 2\n# agreed with the finance team\n')
+        self.repo.write('app.py', 'def add(a, b):\n    # adds two numbers\n    return sum((a, b))\n')
+        self.repo.commit('main side')
+        self.repo.git('push', '-q', 'origin', 'main')
+        self.repo.git('checkout', '-q', 'feature')
+        with self.assertRaises(AssertionError):
+            self.repo.git('merge', 'origin/main')
+        commit = {'tool_name': 'Bash', 'cwd': str(self.repo.path), 'tool_input': {'command': 'git commit --no-edit'}}
+        for text, expected in (('    return sum((b, a))\n', None), ('    return sum((b, a))  # both\n', 'deny')):
+            self.repo.write('app.py', 'def add(a, b):\n    # adds two numbers\n' + text)
+            self.repo.git('add', 'app.py')
+            for flags in (('--comments',), ('--comments', '--ci-base', 'origin/main')):
+                with self.subTest(expected=expected, flags=flags):
+                    decision, reason = guard(commit, *flags)
+                    self.assertEqual(decision, expected, reason)
+                    self.assertNotIn('finance', reason)
+
+    @unittest.skipUnless(os.name == 'nt', 'Git Bash paths exist on Windows')
+    def test_a_commit_in_a_git_bash_folder_is_checked(self):
+        drive, rest = self.repo.path.resolve().as_posix().split(':', 1)
+        folder = f'/{drive.lower()}{rest}'
+        outside = {'tool_name': 'Bash', 'cwd': str(self.repo.root)}
+        self.repo.write('app.py', 'def add(a, b):\n    # adds two numbers\n    return b + a\n')
+        for text, expected in (('', None), ('ZERO = 0  # nothing\n', 'deny')):
+            self.repo.write('zero.py', text)
+            self.repo.git('add', '-A')
+            for command in (f'cd "{folder}" && git commit -m x', f'git -C "{folder}" commit -m x'):
+                with self.subTest(command=command, expected=expected):
+                    self.assertEqual(guard({**outside, 'tool_input': {'command': command}})[0], expected)
+        decision, reason = guard({**outside, 'tool_input': {'command': 'cd /gone/shop && git commit -m x'}})
+        self.assertEqual(decision, 'deny')
+        self.assertIn('/gone/shop', reason)
+        self.assertIn('C:/...', reason)
+
+    def test_the_push_check_does_not_import_the_modules_of_the_project(self):
+        self.repo.write('email/__init__.py', 'X = 1\n')
+        self.repo.write('tests/test_app.py', 'def test_add():\n    assert 1 + 1 == 2\n')
+        self.repo.commit('own package')
+        push = {'tool_name': 'Bash', 'cwd': str(self.repo.path), 'tool_input': {'command': 'git push origin feature'}}
+        self.assertEqual(guard(push, '--ci-base', 'origin/main'), (None, ''))
 
     def test_a_commit_in_a_nested_shell_after_cd_is_checked_where_it_runs(self):
         other = self.repo.root / 'other'

@@ -1204,6 +1204,8 @@ class WorkflowController:
         return runner
 
     def verify(self, task_id, stage_id=None):
+        from .remote_work import refuse_local_run
+        refuse_local_run(self.store, task_id)
         with self._ownership(task_id):
             result = self._verify(task_id, stage_id)
         if stage_id is None and result.get('status') == 'APPROVED' and not result.get('next_action'):
@@ -1222,6 +1224,11 @@ class WorkflowController:
             raise ValueError("Legacy tasks require a reviewed v2 contract")
         if task["state"] == "COMPLETED":
             return GateService(self.store).gate(task_id)
+        from .remote_work import refuse_local_run, resume as resume_elsewhere
+        resumed = resume_elsewhere(self.store, task_id) if resume else None
+        if resumed is not None:
+            return resumed
+        refuse_local_run(self.store, task_id)
         root_id = self._root_task(task_id)
         with self._ownership(task_id):
             active = read_record(self.store.db, "active_call", root_id)

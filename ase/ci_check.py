@@ -8,6 +8,7 @@ passed by the protected workflow) or INFO (reported only).
 import fnmatch
 import re
 import subprocess
+from pathlib import Path
 
 from .core import PROTECTED, PROJECT_PROTECTED_FILE, parse_protected_paths
 
@@ -98,21 +99,26 @@ def _text(data):
     return data.decode('utf-8-sig')
 
 
+def _tip(repo):
+    born = subprocess.run(['git', '-C', str(repo), 'rev-parse', '--verify', '--quiet', 'HEAD'], capture_output=True, timeout=60)
+    return 'HEAD' if born.returncode == 0 else _git(repo, 'hash-object', '-t', 'tree', '/dev/null').strip()
+
+
 def _names(repo, *args):
     return [path for path in _git(repo, *args).split('\0') if path]
 
 
 def comment_violations(repo, merge_base, stages, patterns, head='HEAD'):
-    from pathlib import Path
     from .review import comments
+    tip = _tip(repo)
     stage_paths = {'commit': lambda: _names(repo, 'diff', '--name-only', '--no-renames', '-z', merge_base, head),
-                   'index': lambda: _names(repo, 'diff', '--cached', '--name-only', '--no-renames', '-z', 'HEAD'),
+                   'index': lambda: _names(repo, 'diff', '--cached', '--name-only', '--no-renames', '-z', tip),
                    'worktree': lambda: _names(repo, 'diff', '--name-only', '--no-renames', '-z'),
                    'untracked': lambda: _names(repo, 'ls-files', '--others', '--exclude-standard', '-z')}
-    branch_paths = {'index': lambda: _names(repo, 'diff', '--name-only', '--no-renames', '-z', merge_base, 'HEAD'),
+    branch_paths = {'index': lambda: _names(repo, 'diff', '--name-only', '--no-renames', '-z', merge_base, tip),
                     'worktree': lambda: _names(repo, 'diff', '--cached', '--name-only', '--no-renames', '-z', merge_base),
                     'untracked': lambda: _names(repo, 'diff', '--name-only', '--no-renames', '-z', merge_base)}
-    sides = {'commit': (merge_base, head), 'index': ('HEAD', ''), 'worktree': ('', None), 'untracked': (None, None)}
+    sides = {'commit': (merge_base, head), 'index': (tip, ''), 'worktree': ('', None), 'untracked': (None, None)}
 
     def read(revision, path):
         if revision is not None:
@@ -180,6 +186,7 @@ def comment_finding(violations, limits):
 def run(repo, base, head='HEAD', *, max_lines=DEFAULT_MAX_LINES, max_files=DEFAULT_MAX_FILES,
         allow_protected=False, allow_large=False, allow_test_removal=False, allow_test_skip=False):
     from .review.comments import rules_version
+    repo = Path(repo) / _git(repo, 'rev-parse', '--show-cdup').strip()
     _git(repo, 'rev-parse', '--verify', base + '^{commit}')
     merge_base = _git(repo, 'merge-base', base, head).strip()
     findings, rules = [], None

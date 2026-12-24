@@ -239,7 +239,7 @@ class UniversalCLITests(unittest.TestCase):
         approved = self.cli("task", "approve", "q", "--proposal-hash", quick["proposal_hash"], "--stage", "implement",
                             "--user-message-ref", "chat:owner-plan-ok")
         self.assertEqual(approved["state"], "READY")
-        self.assertIn("Safe Git", approved["next"][0])
+        self.assertIn("This folder is no Git repository", approved["next"][0])
         self.assertEqual(approved["next"][1:], quick["next"][2:])
 
     def test_packaging_contains_adapter_and_timezone_assets(self):

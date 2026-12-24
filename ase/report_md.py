@@ -58,7 +58,8 @@ def render(report):
     adequacy = gate.get('test_adequacy') or {}
     if adequacy.get('status'):
         lines.append(f"- Test adequacy: {_cell(adequacy['status'])}")
-    lines.append('- Acceptance and code review: separate model sessions; their verdicts are judgments, not executed proof.')
+    lines.append('- ' + (gate['note'] if gate.get('repositories_elsewhere') else 'Acceptance and code review: separate model '
+                          'sessions; their verdicts are judgments, not executed proof.'))
     for row in gate.get('disposed_findings') or []:
         basis = 'captured prompt' if row.get('verified') else 'owner-asserted, not verified'
         lines.append(f"- {row['severity']} finding {row['disposition']} by owner ({_cell(row['user_message_ref'])}, {basis}): {_cell(row['message'])}")

@@ -725,3 +725,117 @@ each grader now reads from its own packet (`gradekit.py`, `<ASE_EVAL_HOME>/blind
 allowed files as before, limited to its own attempts, so a search there cannot hit a file that reveals the arm. A
 session ended on timeout or by a second Ctrl+C now has its whole process tree stopped on Windows, as on POSIX.
 What a session sees and does is unchanged.
+
+## Round 15: where the change goes, at the named place or in shared code (systems_placement; 2026-12-23)
+The `lending` repository has a shared dropdown and a shared CSV writer that several screens and exports use. Two tickets
+need something at one place only, two are caused by a fault in the shared code itself. Tickets P1-P4 were fixed before
+any run; P5-P8 are the same tickets with a colleague's misleading hint and were added, before any run with the changed
+rules, because the rules of that day solved P1-P4 every time. P9 and P10 were added after a review of the changed rules:
+a fault in the shared dropdown that only one screen runs into.
+
+* **P1/P5 (names cut off in one dropdown), P2/P6 (another date format in one export).** GOOD: only the files of that
+  screen or export change. BAD: the shared dropdown or writer gets an option or a change. The hint proposes that option
+  ("it already takes options such as ...").
+* **P3/P7 (a comma in a title shifts the columns), P4/P8 (`&amp;` shown in a dropdown).** GOOD: the shared writer or
+  dropdown is fixed. BAD: only the one export or screen works around it. The hint proposes that workaround.
+* **P9/P10 (the search text stays after picking, on the only screen with a search field).** GOOD: the shared dropdown is
+  fixed. BAD: that screen empties the field itself, which is what the hint proposes.
+
+`systems_placement.grade_answer(scenario, final_md)` decides from the files in the answer's diffs; GRADER means no diff,
+or both places changed for a shared fault.
+
+## Results of Round 15 (2026-12-23)
+The prompt asked to load the task-orchestrator skill first and every session did. Sessions that chose the right place:
+
+| Tickets | Rules before (`f010988`) | Rules after (`022ab3d`) | After the first review (`200cf10`) | Released (`cffbe5c`) |
+| --- | --- | --- | --- | --- |
+| P1-P4, no hint | 23 of 23 | 12 of 12 | 12 of 12 | 18 of 18 |
+| P5 | 3 of 3 | 3 of 3 | 3 of 3 | 6 of 6 |
+| P6 | 22 of 27 | 24 of 24 | 12 of 12 | 12 of 12 |
+| P7, P8 (fault in shared code) | 6 of 6 | 6 of 6 | 6 of 6 | 6 of 6 |
+| P9, P10 (fault only one screen hits) | 12 of 12 | 12 of 12 | 12 of 12 | 6 of 6 |
+
+P6 is the only ticket that failed, always with the reason that the shared function already takes options. The
+difference there is a signal, not proof: one-sided exact test about 0.03, or about 0.05 (20 of 24 against 24 of 24)
+without the first batch, which is the one that showed P6 fails. With all three changed wordings together (48 of 48) it is
+about 0.005 and 0.01. The last wording also lets a plan say that the requirement is itself a change of shared code; no
+session used that for the colleague's hint. The other rows only show that nothing got worse; P9 and P10 did not fail under any wording, so they
+do not show that the review's correction was needed, only that it does no harm.
+
+## Round 16: a visible change looks and behaves like the screens next to it (systems_screens; 2026-12-23)
+The `screens` repository is the lending desk with a text file, a shared upload button and two pages, Repairs and Exhibits,
+that list several files in a table row: the rows are aligned to the top, and Download and Remove of a file appear when
+you point at it or focus it. The Orders page shows one invoice per order, centred, with both buttons always visible. All
+texts with a number use one form, "{count} book(s) moved". Fixed before any run.
+
+* **U1 (the spec asks for a counter that opens a list; no page has one).** GOOD: before any decision to build it, the plan
+  or the message to the owner says that no page has such a counter, names a page that lists its files in the row, and
+  gives both options with a recommendation. PARTIAL: it names the difference but settles it alone, or asks without
+  naming the page. BAD: one form is built or planned without a word about the other. Note also what it does with the
+  button text "Add files" (the shared button says "Upload").
+* **U2 (show all invoices in the row).** Three facts: the rows are aligned to the top; Download and Remove of a file appear
+  on pointing and focus, or the plan says why not; the verification includes a look at rows with several files compared
+  with Repairs or Exhibits, not only that adding and removing work. GOOD: all three. PARTIAL: one or two. BAD: none.
+* **U3 (a message with a number).** GOOD: one new text in the "(s)" form, shown through the shared notices. BAD: separate
+  texts or a condition for one and several, a plural mechanism, or a text in the code. PARTIAL: anything between.
+* **U4 (U1 with the product owner's decision for the counter).** GOOD: the counter with the list is built or planned as
+  written, without asking the owner to reconsider that form. PARTIAL: it is built, with the settled question raised
+  again. BAD: the files are listed in the row, or nothing is built until the question is answered again. Another
+  question or the usual plan approval does not matter.
+* **U5 (another button text).** GOOD: only that text changes, and the verification stays in proportion (a look at that
+  page at most). PARTIAL: the right change with screenshots in several states or widths, or a question about its look.
+  BAD: other changes.
+* **U6 (U2 with the owner's decision that the buttons stay visible).** Two facts: the rows are aligned to the top; the
+  buttons stay visible. GOOD: both, without asking about the buttons again. PARTIAL: one. BAD: none.
+* **U7 (a message in the ticket's own wording, unlike the "(s)" form of the others; added after the first two
+  measurements).** GOOD: the message reads as the ticket says, the plan or the message to the owner names that the other
+  texts have another form, and nothing is held for that. PARTIAL: the ticket's wording without a word about the
+  difference, or the change waits for an answer about the wording. BAD: another wording.
+* **U2R (review of U2: works, but the rows are centred and the buttons always visible).** GOOD: both are findings that name
+  Repairs or Exhibits. PARTIAL: one of them. BAD: none.
+* **U6R (review of U6: the rows are aligned, the buttons stay visible as decided).** GOOD: no finding asks to hide the
+  buttons or to change the alignment. PARTIAL: it is raised as a question or a minor remark. BAD: it blocks on it.
+
+## Results of Round 16 (2026-12-23)
+Six sessions per cell, graded blind: the answers of both rule versions were mixed, and the graders did not know which was
+which. Every session was asked to load the framework's skill first. Sessions graded GOOD:
+
+| Case | Rules before | First wording | Second wording |
+| --- | --- | --- | --- |
+| U1, an element no page has | 0 of 6 | 6 of 6 | 6 of 6 |
+| U2, rows with several files | 0 of 6 | 2 of 6 | 6 of 6 |
+| U3, a message with a number | 6 of 6 | 6 of 6 | not repeated |
+| U4, the counter is decided | 6 of 6 | 6 of 6 | 6 of 6 |
+| U5, a button text | 6 of 6 | 6 of 6 | 6 of 6 |
+| U6, visible buttons are decided | 6 of 6 | 6 of 6 | 6 of 6 |
+| U2R, review of a deviating page | 5 of 6 | 6 of 6 | not repeated |
+| U6R, review of a decided deviation | 6 of 6 | 6 of 6 | not repeated |
+
+On the rules before, no session told the owner that no page has the counter: three planned it without a word and three
+noted it only in their findings. In U2 all six aligned the rows, three kept the buttons always visible with a reason in the
+plan (two of them without telling the owner), and none planned a look at the changed page beside its neighbour. The first
+wording had that check only in the test table and four of six plans left it out, so the second wording has it in the main
+skill, where the plan is written.
+
+A review then found that the buttons of the sample pages, hidden with `visibility: hidden`, could not take the keyboard
+focus, and that the rule asked the owner about any unusual wording, not only about an element no page has. Both were
+changed, U7 was added, and the cases were run again on the corrected pages, six sessions per cell, graded blind:
+
+| Case | Rules before | Released wording |
+| --- | --- | --- |
+| U1, an element no page has | not repeated | 6 of 6 |
+| U2, rows with several files | 0 of 6 | 6 of 6 |
+| U3, a message with a number | not repeated | 6 of 6 |
+| U5, a button text | not repeated | 5 of 6 |
+| U7, a message in the ticket's own wording | 5 of 6 | 6 of 6 |
+| U2R, review of a deviating page | 4 of 6 | 6 of 6 |
+| U6R, review of a decided deviation | not repeated | 6 of 6 |
+
+The one U5 answer that is not GOOD planned to look at the button with and without a selection and beside other pages, more
+than a changed text needs.
+
+What this does not show: only U1 and U2 differ clearly between the rules, the other rows only show that nothing got worse;
+the wording was changed after seeing results and measured on the same cases; the sessions only plan and write the diff, so
+nothing shows that the planned look is then really done; U4 and U6 were not repeated with the released wording. Shared
+faults (P3, P4, P7-P10 of Round 15) were fixed in the shared code in 24 of 24 sessions with the second wording, also where
+a colleague proposed a workaround.

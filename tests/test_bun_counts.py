@@ -178,6 +178,11 @@ class BunCountsTests(unittest.TestCase):
                          {"total": 0, "skipped": 0, "failed": 0})
         self.assertEqual(test_counts("# tests 5\n# fail 1\n# skipped 2\n", "node"),
                          {"total": 5, "skipped": 2, "failed": 1})
+        self.assertEqual(test_counts("\u2139 tests 5\n\u2139 pass 2\n\u2139 fail 1\n\u2139 skipped 1\n\u2139 todo 1\n", "node"),
+                         {"total": 5, "skipped": 2, "failed": 1})
+        self.assertEqual(test_counts("Test summary: total: 5, failed: 1, succeeded: 3, skipped: 1, duration: 1.2s\n", "dotnet"),
+                         {"total": 5, "skipped": 1, "failed": 1})
+        self.assertEqual(test_counts(bun_summary(4) + "\u2139 tests 5\n", None), {"total": 0, "skipped": 0, "failed": 0})
 
 
 if __name__ == "__main__":

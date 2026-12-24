@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from ase.review import justification_sessions as sessions
+from ase.review.complexity import DEFAULT_PATTERNS as COMPLEXITY_PATTERNS, count
 from ase.review.hunks import diff_hunks, patterns_from
 
 FIXTURES = Path(__file__).with_name('fixtures') / 'simplification'
@@ -103,6 +104,26 @@ class BehaviourTests(unittest.TestCase):
             'preview, project access but not the item': (404, 'first item file'),
             'preview, no project access': (404, 403),
             'preview, attachment of another item': (404, 'second item file')})
+
+
+class NewThingsTests(unittest.TestCase):
+    def functions(self, *files):
+        patterns = patterns_from('')
+        items, _ = count(diff_hunks(files, patterns), {**patterns, **COMPLEXITY_PATTERNS})
+        return [(item['kind'], item['line']) for item in items if item['kind'] in ('functions', 'parameters')]
+
+    def test_a_new_function_is_a_new_thing_and_a_moved_one_is_not(self):
+        nights = 'def nights(start, end):\n    return (end - start).days\n'
+        self.assertEqual(self.functions(('src/dates.py', 'A = 1\n', 'A = 1\n' + nights)), [('functions', 'def nights(start, end):')])
+        self.assertEqual(self.functions(('src/dates.py', 'A = 1\n' + nights, 'A = 1\n'), ('src/time.py', 'B = 1\n', 'B = 1\n' + nights)), [])
+        moved = self.functions(('src/dates.py', 'A = 1\n' + nights, 'A = 1\n'),
+                               ('src/time.py', 'B = 1\n', 'B = 1\n' + nights.replace('end)', 'end, extra)')))
+        self.assertEqual([kind for kind, _ in moved], ['parameters'])
+
+    def test_functions_of_tests_and_texts_are_not_counted(self):
+        for path in ('tests/test_dates.py', 'src/conftest.py', 'src/Shop.Tests/Helper.py', 'docs/guide.md'):
+            with self.subTest(path=path):
+                self.assertEqual(self.functions((path, 'A = 1\n', 'A = 1\ndef nights():\n    return 1\n')), [])
 
 
 class GateAndReviewTests(unittest.TestCase):

@@ -19,6 +19,35 @@ class EvalSuiteTests(unittest.TestCase):
         missing = [sid for sid in harness.SCENARIOS if not re.search(r'\b' + re.escape(sid) + r'\b', rubric)]
         self.assertEqual(missing, [])
 
+    def test_no_scenario_id_belongs_to_two_systems(self):
+        import harness
+        import systems_chains
+        import systems_deepchains
+        import systems_helpers
+        import systems_screens
+        import systems_workspace
+        owners = {}
+        for name, module in harness.MODULES.items():
+            for sid in module.TICKETS:
+                owners.setdefault(sid, set()).add(name)
+        for name, module in (("workspace", systems_workspace), ("ledger", systems_helpers), ("billing", systems_chains),
+                             ("fulfil", systems_deepchains), ("screens", systems_screens)):
+            for sid in module.REVIEWS:
+                owners.setdefault(sid, set()).add(name)
+        self.assertEqual({sid: names for sid, names in owners.items() if len(names) > 1}, {})
+
+    def test_a_grader_packet_holds_only_the_named_sections(self):
+        import gradekit
+        import harness
+        text = gradekit.excerpt(gradekit.sections({"U2"}))
+        self.assertIn("**U2 (show all invoices in the row).**", text)
+        self.assertIn("Policy change 2026-11-23", text)
+        self.assertNotIn("## Round 15", text)
+        self.assertNotIn("Rules before", text)
+        missing = [sid for sid in harness.SCENARIOS
+                   if not re.search(r'\b' + re.escape(sid) + r'\b', gradekit.excerpt(gradekit.sections({sid})))]
+        self.assertEqual(missing, [])
+
     def test_no_machine_specific_paths(self):
         for path in EVAL.glob('*'):
             if path.suffix in {'.py', '.md'}:

@@ -154,6 +154,18 @@ class NestedRepositoryTests(unittest.TestCase):
         self.assertNotIn("src/orders/tests/test_app.py", current)
         self.assertEqual(baseline["files"]["src/orders/notes.txt"], current["src/orders/notes.txt"])
 
+    def test_a_base_that_moved_on_is_read_where_the_branch_left_it(self):
+        from ase.repositories import base_baseline
+        fork = self.git(self.orders, "rev-parse", "HEAD").strip()
+        self.git(self.orders, "checkout", "-q", "-b", "moved")
+        (self.orders / "others.py").write_text("OTHER = 1\n", encoding="utf-8", newline="\n")
+        self.git(self.orders, "add", "others.py")
+        self.git(self.orders, "commit", "-q", "-m", "Other work")
+        self.git(self.orders, "checkout", "-q", "-")
+        current = source_snapshot(self.store, contract("orders", ["src/orders"]))["files"]
+        baseline = base_baseline(self.root, "src/orders", "moved", current)
+        self.assertEqual((baseline["commit"], [name for name in baseline["files"] if name.endswith("others.py")]), (fork, []))
+
     @unittest.skipUnless(os.name == "nt", "junction fixture")
     def test_linked_git_directory_is_refused(self):
         from ase.repositories import repository_path

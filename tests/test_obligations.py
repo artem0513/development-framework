@@ -249,7 +249,8 @@ class ReviewScenarioTests(ObligationTestCase):
             self.log.write_text(output, encoding="utf-8")
             obligations.record(self.store, "orders", "unit", result=result, sha=REMOTE_SHA, log=self.log, observed="x")
             return [item["problem"] for item in self.items() if item["id"] == "unit"]
-        self.assertEqual(unit("OK"), ["PASS recorded, but its log shows no executed test count"])
+        self.assertEqual(unit("OK"), ["PASS recorded, but its log shows no executed test count: the evidence names its "
+                                      "`parser` and the excerpt keeps the runner's own result lines"])
         self.assertEqual(unit("Ran 3 tests in 0.1s\n\nFAILED (failures=1)"),
                          ["PASS recorded, but its log shows failed or skipped tests"])
         self.assertEqual(unit("Ran 3 tests in 0.1s\n\nOK"), [])
@@ -432,6 +433,14 @@ class PlanStepTests(ObligationTestCase):
                          user_message_ref=self.prompt("Drop the write-up"))
         self.assertFalse([item for item in self.items() if item["kind"] == "step"])
 
+    def test_a_plan_the_owner_never_approved_is_shown_and_blocks_nothing(self):
+        task = self.tasks.create(contract())
+        self.tasks.propose("orders", {"summary": "Order flow", "stage_ids": ["draft"]}, expected_revision=task["revision"])
+        report = obligations.report(self.store, run_gate=False)
+        self.assertEqual((report["status"], report["tasks"], report["waiting"]), ("READY", [], ["orders"]))
+        self.assertIn("has not approved the plan of orders", report["summary"][-1])
+        self.assertNotIn("waiting", obligations.report(self.store, "orders", run_gate=False))
+
     def test_a_new_proposal_reopens_its_steps(self):
         self.approved()
         obligations.step(self.store, "orders", "S1", "done", note="Commit")
@@ -441,7 +450,8 @@ class PlanStepTests(ObligationTestCase):
         kinds = [item["kind"] for item in obligations.open_items(self.store, "orders", run_gate=False)["items"]]
         self.assertIn("approval", kinds)
         self.assertNotIn("step", kinds)
-        self.assertEqual(obligations.active_task_ids(self.store), [])
+        self.assertEqual(obligations.active_task_ids(self.store), ["orders"])
+        self.assertEqual(obligations.report(self.store, run_gate=False)["status"], "NOT_READY")
         self.tasks.approve("orders", proposal_hash=task["proposal_hash"], user_message_ref=self.prompt("Approved again"),
                            approved_stage_ids=["draft"])
         steps = [(item["id"], item["status"]) for item in self.items() if item["kind"] == "step"]

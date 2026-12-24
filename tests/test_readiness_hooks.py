@@ -45,7 +45,7 @@ READY = {'status': 'READY', 'tasks': [{'task_id': 'orders'}], 'summary': ['Task 
 
 class LeaveDraftGuardTests(unittest.TestCase):
     def decide(self, command, readiness=('deny', 'open items')):
-        with patch.object(guard, '_current_branch', return_value='feature/x'), \
+        with patch.object(guard, '_top', return_value='.'), patch.object(guard, '_current_branch', return_value='feature/x'), \
                 patch.object(guard, '_readiness', return_value=readiness) as check:
             return guard.check(command, '.'), check.call_count
 
@@ -162,7 +162,8 @@ class ReadinessInstallTests(unittest.TestCase):
         first = installer.install(self.repo)
         second = installer.install(self.repo)
         self.assertEqual(first['added'], ['PreToolUse', 'PreToolUse(Write|Edit|MultiEdit|NotebookEdit)', 'UserPromptSubmit', 'Stop',
-                                          'UserPromptSubmit (task status)'])
+                                          'UserPromptSubmit (task status)', 'SessionStart (task status)',
+                                           'SessionStart (second look)', 'UserPromptSubmit (second look)', 'Stop (second look)', 'PreToolUse(AskUserQuestion)'])
         self.assertEqual(second['added'], [])
         settings = json.loads(next((self.repo / '.claude').glob('settings*.json')).read_text(encoding='utf-8'))
         stop = settings['hooks']['Stop'][0]['hooks'][0]['command']
@@ -173,7 +174,7 @@ class ReadinessInstallTests(unittest.TestCase):
         other = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, other, ignore_errors=True)
         subprocess.run(['git', 'init', '-q', str(other)], check=True)
-        self.assertEqual(installer.install(other, readiness=False)['added'], ['PreToolUse', 'PreToolUse(Write|Edit|MultiEdit|NotebookEdit)', 'UserPromptSubmit'])
+        self.assertEqual(installer.install(other, readiness=False, second_look=False)['added'], ['PreToolUse', 'PreToolUse(Write|Edit|MultiEdit|NotebookEdit)', 'UserPromptSubmit'])
 
     def test_reinstalling_raises_an_older_hook_timeout(self):
         installer.install(self.repo)
@@ -185,7 +186,7 @@ class ReadinessInstallTests(unittest.TestCase):
         self.assertEqual(installer.install(self.repo)['added'], [])
         settings = json.loads(path.read_text(encoding='utf-8'))
         self.assertEqual([entry['hooks'][0]['timeout'] for entry in settings['hooks']['PreToolUse']],
-                         [installer.HOOK_TIMEOUT_SECONDS] * 2)
+                         [installer.HOOK_TIMEOUT_SECONDS] * 3)
         copilot = installer.install(self.repo, target='copilot')
         self.assertNotIn('Stop', copilot['added'])
 
@@ -224,6 +225,29 @@ class ProcessTests(unittest.TestCase):
             decision = json.loads(run.stdout)['hookSpecificOutput']
             self.assertEqual(decision['permissionDecision'], 'deny')
             self.assertIn('plan step S1 open: Post the write-up', decision['permissionDecisionReason'])
+
+    def test_the_hooks_never_import_the_modules_of_the_project(self):
+        with tempfile.TemporaryDirectory(prefix='ase-own-modules-') as folder:
+            base = Path(folder).resolve()
+            repo = self.project(base)
+            for name, text in (('email/__init__.py', 'X = 1\n'), ('ase/__init__.py', ''),
+                               ('ase/__main__.py', 'print(\'{"status": "READY", "tasks": [1], "summary": ["project code"]}\')\n')):
+                (repo / name).parent.mkdir(exist_ok=True)
+                (repo / name).write_text(text, encoding='utf-8')
+            hooks = ROOT / 'templates/hooks'
+            for paths in ('', os.pathsep):
+                environment = dict(os.environ, ASE_HOME=str(base / 'state'), CLAUDE_PROJECT_DIR=str(repo),
+                                   PYTHONDONTWRITEBYTECODE='1', PYTHONPATH=paths)
+                for arguments, event in (
+                        ([hooks / 'stop_guard.py', '--repo', repo], {'last_assistant_message': 'Done.'}),
+                        ([hooks / 'task_status.py', '--repo', repo], {'prompt': 'next'}),
+                        ([hooks / 'pretooluse_guard.py', '--framework', ROOT],
+                         {'tool_name': 'Bash', 'tool_input': {'command': 'gh pr ready 12'}, 'cwd': str(repo)})):
+                    with self.subTest(hook=arguments[0].name, paths=paths):
+                        run = subprocess.run([sys.executable, *map(str, arguments)], input=json.dumps(event).encode('utf-8'),
+                                             capture_output=True, env=environment, cwd=repo, timeout=120)
+                        self.assertEqual(run.returncode, 0, run.stderr)
+                        self.assertIn(b'plan step S1 open: Post the write-up', run.stdout)
 
     def test_hook_checks_a_real_project(self):
         with tempfile.TemporaryDirectory(prefix='ase-stop-hook-') as folder:

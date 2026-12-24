@@ -192,6 +192,19 @@ class InspectionTests(unittest.TestCase):
         self.assertEqual(sorted(entry.strip() for entry in status().split('\0')),
                          ['D pkg/__pycache__/helper.py', 'M pkg/__pycache__/mod.cpython-315.pyc'])
 
+    def test_a_folder_without_git_is_named_as_the_reason(self):
+        with tempfile.TemporaryDirectory(prefix="ase-plain-") as folder, \
+                self.assertRaisesRegex(ValueError, "This folder is no Git repository.*run the framework setup again"):
+            inspection.safe_snapshot(folder)
+        with tempfile.TemporaryDirectory(prefix="ase-plain-") as folder:
+            for name in ("src/orders", "src/billing", "framework"):
+                (Path(folder) / name / ".git").mkdir(parents=True)
+            (Path(folder) / ".meta").write_text('{"projects": {"src/billing": ""}}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"changes one of its clones \(src/orders\), add that clone to "
+                                                    "`repositories` .* otherwise ask the owner to allow `git init`"), \
+                    mock.patch("ase.project_local.FRAMEWORK_SOURCE", (Path(folder) / "framework").resolve()):
+                inspection.safe_snapshot(folder)
+
     def test_task_baseline_dirty_ignores_only_untracked_bytecode(self):
         from contextlib import closing
         from ase.state import read_record

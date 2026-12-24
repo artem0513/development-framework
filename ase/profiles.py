@@ -8,7 +8,8 @@ from .native_paths import state_io
 
 
 COMMAND_KINDS = {"command", "test", "build", "lint", "security", "smoke", "probe"}
-RECORDED_KINDS = {"e2e"}
+RECORDED_KINDS = {"e2e", "verdict"}
+VERDICT_ROLES = ("ac", "review")
 EVIDENCE_KINDS = COMMAND_KINDS | RECORDED_KINDS | {"artifact", "manual"}
 E2E_CLAUSE_LIMIT = 100
 DOMAIN_PROFILES = {"software", "infrastructure", "document", "research"}
@@ -44,17 +45,19 @@ def _validate_recorded(spec):
     if type(spec.get("recorded", True)) is not bool:
         raise ValueError("Evidence recorded must be boolean")
     if spec["kind"] in RECORDED_KINDS and spec.get("recorded") is False:
-        raise ValueError("E2E evidence is always recorded clause by clause")
+        raise ValueError("E2E evidence is always recorded clause by clause, a verdict from the session that judged")
+    if (spec["kind"] == "verdict") != ("role" in spec) or spec.get("role", VERDICT_ROLES[0]) not in VERDICT_ROLES:
+        raise ValueError("Verdict evidence, and only it, names its role (" + " or ".join(VERDICT_ROLES) + "): " + spec["id"])
     if not is_recorded(spec):
         if "repository" in spec or "clauses" in spec:
-            raise ValueError("Only recorded or e2e evidence names a repository or clauses: " + spec["id"])
+            raise ValueError("Only recorded, e2e or verdict evidence names a repository or clauses: " + spec["id"])
         return
     if spec["kind"] not in COMMAND_KINDS | RECORDED_KINDS or spec["kind"] == "probe":
-        raise ValueError("Only executable (not probe) or e2e evidence can be recorded: " + spec["id"])
+        raise ValueError("Only executable (not probe), e2e or verdict evidence can be recorded: " + spec["id"])
     if "argv" in spec or "access" in spec:
         raise ValueError("Recorded evidence runs where its repository is, so it has no argv or access here: " + spec["id"])
     text(spec.get("repository"), "recorded evidence repository", limit=200)
-    if spec["kind"] in RECORDED_KINDS:
+    if spec["kind"] == "e2e":
         clauses = spec.get("clauses")
         if not isinstance(clauses, list) or not clauses or len(clauses) > E2E_CLAUSE_LIMIT:
             raise ValueError("E2E evidence lists its acceptance clauses: " + spec["id"])

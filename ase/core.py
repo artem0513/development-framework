@@ -118,7 +118,7 @@ def test_counts(output, parser):
             r"\bcollected \d+ items?\b|"
             r"(?i:\bno tests? (?:ran|collected|found)\b|"
             r"\bno test files found\b|\bno test is available\b)|"
-            r"# (?:tests|fail|skipped|todo)\s+\d+\b|"
+            r"[#\u2139] (?:tests|fail|skipped|todo)\s+\d+\b|"
             r"Tests\s*:|Tests\s+\d|TOTAL:"
         )
         if foreign_summary.search(output):
@@ -167,13 +167,15 @@ def test_counts(output, parser):
         total = sum(map(int, re.findall(r"Total:\s*(\d+)", output)))
         skipped = sum(map(int, re.findall(r"Skipped:\s*(\d+)", output)))
         failed = sum(map(int, re.findall(r"Failed:\s*(\d+)", output)))
+        for row in re.findall(r"Test summary: total: (\d+), failed: (\d+), succeeded: \d+, skipped: (\d+)", output):
+            total, failed, skipped = total + int(row[0]), failed + int(row[1]), skipped + int(row[2])
     elif parser == "node":
         # Node test runner, Jest/Vitest, and Jasmine/Angular summaries.
-        match = re.search(r"# tests (\d+)", output)
+        match = re.search(r"[#\u2139] tests (\d+)", output)
         if match:
             total = int(match[1])
-            skipped = sum(map(int, re.findall(r"# (?:skipped|todo) (\d+)", output)))
-            failed = sum(map(int, re.findall(r"# fail (\d+)", output)))
+            skipped = sum(map(int, re.findall(r"[#\u2139] (?:skipped|todo) (\d+)", output)))
+            failed = sum(map(int, re.findall(r"[#\u2139] fail (\d+)", output)))
         else:
             lines = [line for line in output.splitlines() if re.search(r"Tests\s*:|Tests\s+\d|TOTAL:", line)]
             for line in lines:

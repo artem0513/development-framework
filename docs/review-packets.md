@@ -18,6 +18,11 @@ ref". An unchanged repository/base keeps its baseline as before. If recording th
 approval failed (reported as `baseline_warning`), the gate blocks while the recorded baseline
 belongs to another repository/base; the next `task run` recomputes it.
 
+Files already changed at the first approval are part of the baseline, so the gate does not check
+those changes. `baseline_warning` names them at the approval, and `ase task finish` puts those
+that are in the commit to the owner. With a base ref the tracked ones are changes of the task and
+only new files that Git did not track yet are named. `task quick --base` records the base ref.
+
 Limit: a file created natively after the first approval and never committed is indistinguishable
 from a pre-existing untracked file at the new base and is treated as present before the task.
 

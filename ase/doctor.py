@@ -311,6 +311,27 @@ def check_project_state(project, state_home, current, package_root):
     return _check(name, UNAVAILABLE if problem else PASS, details), stale, notes
 
 
+def check_hooks(project, state_home=None):
+    from .hook_status import missing_programs, report
+    from .prompts import recent
+    folder = Path(project).expanduser()
+    if not folder.is_dir():
+        return None, []
+    try:
+        store, _ = open_project_store(project, state_home)
+        try:
+            prompts = recent(store, 1) if store else []
+        finally:
+            if store:
+                store.close()
+    except Exception:
+        prompts = []
+    missing = missing_programs(folder)
+    check = _check('agent hooks can run', FAIL if missing else PASS,
+                   ['missing: ' + path + '; run install_agent_hooks.py again' for path in missing])
+    return check, report(folder, prompts)
+
+
 def run(*, home=None, package_root=None, source_root=None, project=None, previous_commit=None, run_tests=True,
         state_home=None, source_note=None):
     """Check one installation (home) or a framework source checkout and report the update status."""
@@ -342,15 +363,18 @@ def run(*, home=None, package_root=None, source_root=None, project=None, previou
     elif run_tests:
         checks.extend(cached_source_checks(source_root, [('fixtures', check_fixtures),
                                                          ('public content', check_public_content)]))
-    project_check, stale, notes = check_project_state(project or (record or {}).get('project'), state_home, current,
-                                                      package_root)
+    selected = project or (record or {}).get('project')
+    hook_check, hooks = check_hooks(selected, state_home) if selected else (None, [])
+    if hook_check:
+        checks.append(hook_check)
+    project_check, stale, notes = check_project_state(selected, state_home, current, package_root)
     checks.append(project_check)
     failing = [row['name'] for row in checks if row['status'] == FAIL]
     unavailable = [row['name'] for row in checks if row['status'] == UNAVAILABLE]
     report = {'status': 'INCOMPLETE' if failing else 'UNVERIFIED' if unavailable else 'COMPLETE',
               'old_commit': previous_commit or UNKNOWN, 'new_commit': current['framework_commit'],
               'policy_file_sha256': current['policy_file_sha256'], 'checks': checks,
-              'failing': failing, 'unavailable': unavailable, 'stale_tasks': stale, 'memory_reverify': notes}
+              'failing': failing, 'unavailable': unavailable, 'stale_tasks': stale, 'memory_reverify': notes, 'hooks': hooks}
     return report
 
 
@@ -361,6 +385,7 @@ def text(report):
         lines.extend('      ' + detail for detail in (row['details'] if row['status'] != PASS else []))
     if report['status'] != 'COMPLETE':
         lines.append('  The update is not complete: ' + ', '.join(report['failing'] + report['unavailable']))
+    lines.extend('  Agent hooks: ' + line for line in report.get('hooks', []))
     for task in report['stale_tasks']:
         lines.append(f"  Open task {task['task_id']} ({task['state']}) has stale verdicts:")
         lines.extend('      ' + row['reason'] for row in task['stale'])

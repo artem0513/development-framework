@@ -2,6 +2,7 @@
 import importlib.util
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -11,7 +12,9 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from ase import hook_status
 from scripts import install_agent_hooks as installer
+from test_ci_check import working_bash
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -28,7 +31,8 @@ guard = _load('pretooluse_guard', ROOT / 'templates/hooks/pretooluse_guard.py')
 
 class GuardTests(unittest.TestCase):
     def decide(self, command, branch='feature/x', ci_base=None):
-        with patch.object(guard, '_current_branch', return_value=branch), patch.object(guard, '_readiness', return_value=None):
+        with patch.object(guard, '_top', return_value='.'), \
+                patch.object(guard, '_current_branch', return_value=branch), patch.object(guard, '_readiness', return_value=None):
             return guard.check(command, '.', ci_base)
 
     def test_denies_default_branch_force_and_bypass(self):
@@ -54,6 +58,181 @@ class GuardTests(unittest.TestCase):
                         'git commit -m "notes: a && b; c | d"'):
             with self.subTest(command=command):
                 self.assertIsNone(self.decide(command))
+
+    def test_combined_short_flags_count_as_force_or_delete(self):
+        for command in ('git push -uf origin feature/x', 'git push -fu origin feature/x', 'git push -ud origin feature/x'):
+            with self.subTest(command=command):
+                self.assertEqual((self.decide(command) or ('none',))[0], 'deny')
+        for command in ('git push -u origin feature/x', 'git push -n origin feature/x', 'git push -o draft.fast origin feature/x',
+                        'git push -uofast origin feature/x'):
+            with self.subTest(command=command):
+                self.assertIsNone(self.decide(command))
+
+    def test_the_short_form_of_no_verify_is_refused_for_commits_only(self):
+        for command in ('git commit -n -m "x"', 'git commit -nm "x"', 'git commit -anm x', 'git commit -m x -n'):
+            with self.subTest(command=command):
+                self.assertIn('--no-verify', (self.decide(command) or ('none', ''))[1])
+        for command in ('git commit -uno -m x', 'git commit -mnew', 'git commit -m "-n skips the hooks"', 'git commit --no-edit',
+                        'git push -n origin feature/x'):
+            with self.subTest(command=command):
+                self.assertIsNone(self.decide(command))
+
+    def test_an_apostrophe_in_a_comment_or_heredoc_does_not_hide_a_later_push(self):
+        for command in ("# don't wait for CI\ngit push origin main", "ls  # it's here\ngit push origin main",
+                        "cat > notes.txt <<'EOF'\nIt's ready\nEOF\ngit push origin main",
+                        "cat > notes.txt <<EOF\nIt's ready\nEOF\ngit push origin main",
+                        "cat > notes.txt <<-EOF\n\tIt's ready\n\tEOF\ngit push origin main",
+                        "git commit -m \"$(cat <<'EOF'\nIt's ready\nEOF\n)\" && git push origin main",
+                        'echo `date`#a; git push origin main', 'echo a\\ #b; git push origin main', "cat <<<'x'\ngit push origin main"):
+            with self.subTest(command=command):
+                self.assertEqual((self.decide(command) or ('none',))[0], 'deny')
+        with patch.object(guard, '_current_branch', return_value='feature/x'):
+            self.assertEqual(guard.check("# don't wait for CI\ngit push origin main", '.', powershell=True)[0], 'deny')
+
+    def test_the_text_of_a_heredoc_is_not_a_command_unless_a_shell_runs_it(self):
+        for command in ("gh pr create --draft --body \"$(cat <<'EOF'\nnever run `git push --force origin main`\nEOF\n)\"",
+                        "git commit --allow-empty -m \"$(cat <<'EOF'\nexplain `git push origin main`\nEOF\n)\"",
+                        "git commit -F - <<'EOF'\ngit push origin main\nEOF", "cat > guide.md <<'EOF'\ngit push origin main\nEOF",
+                        'cat > guide.md <<EOF\ngit push origin main\nEOF'):
+            with self.subTest(command=command):
+                self.assertIsNone(self.decide(command))
+        for command in ("bash <<'EOF'\ngit push origin main\nEOF", "cat <<'EOF' | /bin/sh\ngit push origin main\nEOF",
+                        'cat <<EOF\n$(git push origin main)\nEOF', 'cat <<EOF\ngit push origin main'):
+            with self.subTest(command=command):
+                self.assertEqual((self.decide(command) or ('none',))[0], 'deny')
+
+    def test_what_follows_a_substitution_belongs_to_the_same_command(self):
+        message = "\"$(cat <<'EOF'\nIt's (almost) ready\nEOF\n)\""
+        for command in ('git commit -m ' + message + ' --no-verify', 'git commit -m ' + message + ' -n',
+                        'git commit -m "Fix $(date) now" --no-verify', 'git push origin feature/x $(echo -u) --force',
+                        'git push origin "$(echo main)" && git push origin main', 'echo "$(git push origin main)"',
+                        'echo "$(echo "$(git push origin main)")"', 'x=$(git push origin main)'):
+            with self.subTest(command=command):
+                self.assertEqual((self.decide(command) or ('none',))[0], 'deny')
+        for command in ('git commit -m ' + message + ' -- notes.txt', 'git commit -m "never use $(echo it) --no-verify"',
+                        'gh pr create --title "$(git log -1 --format=%s)" --body ' + message + ' --draft'):
+            with self.subTest(command=command):
+                self.assertIsNone(self.decide(command))
+        with patch.object(guard, '_current_branch', return_value='main'):
+            self.assertEqual(guard.check('git push origin $(git branch --show-current)', '.')[0], 'deny')
+
+    def test_a_redirection_or_an_option_value_is_not_the_branch(self):
+        for branch, expected in (('main', 'deny'), ('feature/x', None)):
+            for command in ('git push origin 2>&1 | tail -5', 'git push origin > push.log 2>&1', 'git push origin 2>/dev/null',
+                            'git push -o ci.skip origin', 'sudo git push origin', '/usr/bin/git push origin'):
+                with self.subTest(command=command, branch=branch), patch.object(guard, '_current_branch', return_value=branch):
+                    self.assertEqual((guard.check(command, '.') or (None,))[0], expected)
+
+    def test_a_line_continued_after_a_separator_is_one_command(self):
+        for command in ('git status --short && \\\n  git push origin main', 'git status && \\\r\n  git push --force',
+                        'git push \\\n  origin \\\n  main', 'cd lib; \\\n gh pr merge 3 --squash'):
+            with self.subTest(command=command):
+                self.assertEqual((self.decide(command) or ('none',))[0], 'deny')
+
+    def test_a_powershell_result_kept_in_a_variable_is_still_a_command(self):
+        for command in ('$out = git push origin main 2>&1; $out', '$null = git push --force origin feature/x',
+                        '$r = gh pr merge 3 --squash', '[void](git push origin main)', '[string]$r=git push origin main'):
+            with self.subTest(command=command):
+                self.assertEqual((guard.check(command, '.', powershell=True) or (None,))[0], 'deny')
+        self.assertIsNone(guard.check("$text = 'git push origin main'; $text", '.', powershell=True))
+
+    def test_a_branch_named_by_a_variable_is_the_current_one(self):
+        for branch, expected in (('main', 'deny'), ('feature/x', None)):
+            for command, powershell in (('BRANCH=$(git branch --show-current)\ngit push -u origin "$BRANCH"', False),
+                                        ('git push origin "HEAD:${BRANCH:-x}"', False), ('git push -u origin $b', True)):
+                with self.subTest(command=command, branch=branch), patch.object(guard, '_current_branch', return_value=branch), \
+                        patch.object(guard, '_top', return_value='.'):
+                    self.assertEqual((guard.check(command, '.', powershell=powershell) or (None,))[0], expected)
+        self.assertIsNone(self.decide('git push origin "feature/$NAME"', 'main'))
+
+    def test_a_literal_value_of_a_variable_is_what_the_command_gets(self):
+        gh, git = '"C:\\Program Files\\GitHub CLI\\gh.exe"', '"C:\\Program Files\\Git\\cmd\\git.exe"'
+        bash = {'BRANCH=feature/n\ngit checkout -b "$BRANCH"\ngit push -u origin "$BRANCH"': None,
+                'for b in feature/a feature/b; do git push origin "$b"; done': None,
+                'TAG=v1.2.0; git tag "$TAG" && git push origin "$TAG"': None, 'export B=feature/n; git push origin ${B}': None,
+                'for b in feature/a main; do git push origin "$b"; done': 'deny',
+                'B=feature/n; if test -f x; then B=main; fi; git push origin "$B"': 'deny',
+                'export B=main; git push origin "HEAD:$B"': 'deny', 'B=`git branch --show-current`; git push origin $B': 'deny',
+                'gh="/c/Program Files/GitHub CLI/gh.exe"; "$gh" pr merge 3 --squash': 'deny', '$git push origin main': 'deny'}
+        powershell = {"$branch = 'feature/n'; git checkout -b $branch; git push -u origin $Branch": None,
+                      '$gh = ' + gh + '\n& $gh pr merge 3 --squash': 'deny', '& $git push origin main': 'deny',
+                      '$g = ' + git + '; & $g push --force origin feature/n': 'deny',
+                      '$g = ' + git + '; & $g push origin feature/n': None, '$b = Get-Branch; git push origin $b': 'deny'}
+        for commands, in_powershell in ((bash, False), (powershell, True)):
+            for command, expected in commands.items():
+                with self.subTest(command=command), patch.object(guard, '_top', return_value='.'), \
+                        patch.object(guard, '_current_branch', return_value='main'):
+                    self.assertEqual((guard.check(command, '.', powershell=in_powershell) or (None,))[0], expected)
+        self.assertEqual(guard.check('git add -A; & $git commit -m x', '.', framework='f', powershell=True, comments=True)[0], 'deny')
+
+    def test_text_for_a_command_is_not_read_as_commands_because_of_a_shell_name_in_the_line(self):
+        text = "<<'EOF'\nDon't round `git push --force` twice\nEOF\n"
+        self.assertEqual(self.decide('git add cmd go.mod && git commit -m "$(cat ' + text + ')" && git push', 'main')[0], 'deny')
+        self.assertEqual(self.decide('gh pr create --draft --title "Fix bash hook" --body "$(cat ' + text + ')" && gh pr merge 3')[0],
+                         'deny')
+        self.assertIsNone(self.decide('gh pr create --draft --title "Fix bash hook" --body "$(cat ' + text + ')"'))
+        for command in ('bash', 'ssh host bash', 'sudo -u x bash', 'cat - | sh', 'if true; then bash'):
+            with self.subTest(command=command):
+                self.assertEqual(self.decide(command.replace('cat - |', 'cat <<EOF |') + (' <<EOF' if '|' not in command else '')
+                                             + '\ngit push origin main\nEOF\n')[0], 'deny')
+
+    def test_a_guard_fault_stops_a_push_only(self):
+        def run(command):
+            event, out = {'tool_name': 'Bash', 'tool_input': {'command': command}, 'cwd': '.'}, io.StringIO()
+            with patch('sys.stdin', io.TextIOWrapper(io.BytesIO(json.dumps(event).encode('utf-8')))), redirect_stdout(out), \
+                    patch.object(guard, 'check', side_effect=AttributeError('strip')):
+                self.assertEqual(guard.main([]), 0)
+            return out.getvalue()
+        self.assertIn('could not read this command', json.loads(run('git push'))['hookSpecificOutput']['permissionDecisionReason'])
+        self.assertEqual(run('ls'), '')
+
+    def test_a_powershell_here_string_is_text(self):
+        commands = {"git commit -m @'\nIt's ready\n'@; git push origin main": 'deny',
+                    'git commit -m @"\n$(git push origin main)\n"@': 'deny', "git commit -m @'\nx\n'@ --no-verify": 'deny',
+                    "git commit -m @'\nDon't run git push; git push origin main\n'@": None, "git commit -m @'\n'@": None}
+        for command, expected in commands.items():
+            with self.subTest(command=command):
+                self.assertEqual((guard.check(command, '.', powershell=True) or (None,))[0], expected)
+
+    def test_every_push_of_the_line_is_checked_against_the_base(self):
+        with patch.object(guard, '_ci', return_value=('warn', 'look')) as ci:
+            self.assertEqual(guard.check('git push origin feature/x && git push origin feature/y', '.', ci_base='origin/main'),
+                             ('warn', 'look'))
+            self.assertEqual(ci.call_count, 2)
+            self.assertEqual(guard.check('git push origin feature/x && git push origin main', '.', ci_base='origin/main')[0], 'deny')
+            self.assertEqual(guard.check('gh pr create --draft --fill && gh pr merge 1', '.', ci_base='origin/main')[0], 'deny')
+
+    def test_a_search_for_no_verify_is_not_a_bypass(self):
+        for command in ('git grep -n -- "--no-verify"', 'git grep -n -e --no-verify', 'git log -S "--no-verify" --oneline',
+                        'git commit -m x -- --no-verify'):
+            with self.subTest(command=command):
+                self.assertIsNone(self.decide(command))
+        for command in ('git merge --no-verify topic', 'git push --no-verify origin feature/x', 'git ci --no-verify -m x'):
+            with self.subTest(command=command):
+                self.assertEqual((self.decide(command) or ('none',))[0], 'deny')
+
+    def test_a_push_inside_a_shell_construction_is_seen(self):
+        for command in ('if git push origin main; then echo ok; fi', 'git fetch && { git push origin main; }',
+                        'for b in a; do git push origin main; done', 'time git push origin main', 'env A=1 git push origin main',
+                        'timeout 60 git push origin main', 'timeout -k 5s 1m git push origin main', 'git.exe push origin main',
+                        'powershell -NoProfile -Command "git push origin main"', 'powershell.exe -Command "git push origin main"',
+                        'cmd /c "git push origin main"', 'cmd //c "git push origin main"'):
+            with self.subTest(command=command):
+                self.assertEqual((self.decide(command) or ('none',))[0], 'deny')
+        for command, branch in (('git status; if ($?) { git push origin main }', 'feature/x'),
+                                ('if ($LASTEXITCODE -eq 0) { git push --force origin feature/x }', 'feature/x'),
+                                ('git status; if ($?) { git push origin }', 'main')):
+            with self.subTest(command=command), patch.object(guard, '_current_branch', return_value=branch):
+                self.assertEqual((guard.check(command, '.', powershell=True) or ('none',))[0], 'deny')
+        self.assertIsNone(self.decide('if git push origin feature/x; then echo ok; fi'))
+
+    def test_the_branch_named_by_ci_base_is_protected(self):
+        with patch.object(guard, '_ci', return_value=None):
+            for command, branch in (('git push', 'develop'), ('git push origin develop', 'feature/x'),
+                                    ('bash -c "git push origin develop"', 'feature/x'), ('git push origin main', 'feature/x')):
+                with self.subTest(command=command):
+                    self.assertEqual((self.decide(command, branch, 'origin/develop') or ('none',))[0], 'deny')
+            self.assertIsNone(self.decide('git push origin feature/x', ci_base='origin/develop'))
 
     def test_ci_base_runs_ci_check_before_push_and_pr(self):
         with patch.object(guard, '_ci', return_value=('deny', 'ci failed')) as ci:
@@ -113,6 +292,18 @@ class GuardTests(unittest.TestCase):
             guard.main([])
         self.assertEqual(out.getvalue(), '')
 
+    def test_the_claude_powershell_tool_is_guarded_with_powershell_rules(self):
+        def run(command):
+            event, out = {'tool_name': 'PowerShell', 'tool_input': {'command': command}, 'cwd': '.'}, io.StringIO()
+            with patch('sys.stdin', io.TextIOWrapper(io.BytesIO(json.dumps(event).encode('utf-8')))), redirect_stdout(out):
+                self.assertEqual(guard.main([]), 0)
+            return out.getvalue()
+        for command in ('git push origin main', 'git push `\n  origin main', 'git status; if ($?) { git push origin main }'):
+            with self.subTest(command=command):
+                self.assertEqual(json.loads(run(command) or '{"hookSpecificOutput": {}}')['hookSpecificOutput'].get('permissionDecision'),
+                                 'deny')
+        self.assertEqual(run('git push origin feature/x'), '')
+
     def test_copilot_shell_tools_get_a_top_level_decision(self):
         def run(event):
             out = io.StringIO()
@@ -130,6 +321,111 @@ class GuardTests(unittest.TestCase):
         with patch.object(guard, 'check', return_value=('warn', 'owner review needed')):
             output = json.loads(run({'toolName': 'bash', 'toolArgs': {'command': 'git push'}, 'cwd': '.'}))
         self.assertEqual(output, {'type': 'progress', 'message': 'owner review needed'})
+
+
+@unittest.skipUnless(shutil.which('git'), 'git required')
+class PushFolderTests(unittest.TestCase):
+    def setUp(self):
+        self.workspace = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.workspace, ignore_errors=True)
+        for name, branch in (('orders', 'main'), ('billing', 'feature/x')):
+            subprocess.run(['git', 'init', '-q', '-b', branch, str(self.workspace / name)], check=True)
+
+    def decide(self, command, folder='.', **options):
+        decision = guard.check(command, str(self.workspace / folder), **options)
+        return decision[0] if decision else None
+
+    def test_the_branch_is_read_where_the_command_pushes(self):
+        for command in ('cd orders && git push', 'git -C orders push', 'cd orders && git push -u origin HEAD', 'cd orders; git push',
+                        'bash -c "cd orders && git push"'):
+            with self.subTest(command=command):
+                self.assertEqual(self.decide(command), 'deny')
+        self.assertEqual(self.decide('Set-Location orders; git push', powershell=True), 'deny')
+        for command, folder in (('cd billing && git push', '.'), ('git -C billing push -u origin HEAD', '.'),
+                                ('cd ../billing && git push', 'orders')):
+            with self.subTest(command=command):
+                self.assertIsNone(self.decide(command, folder))
+
+    def test_a_push_whose_branch_cannot_be_told_is_refused(self):
+        reason = guard.check('cd missing && git push', str(self.workspace))[1]
+        self.assertIn('Cannot tell which repository this push runs in', reason)
+        self.assertIn('missing', reason)
+        self.assertIsNone(self.decide('cd missing && git push origin feature/x'))
+        for command in ('(cd ../billing && ls) && git push', 'pushd ../billing && ls && popd && git push',
+                        'cd ../billing && cd - && git push', 'x=$(cd ../billing && ls) && git push'):
+            with self.subTest(command=command):
+                self.assertEqual(self.decide(command, 'orders'), 'deny')
+
+    def test_the_folder_is_restored_where_the_shell_restores_it(self):
+        for name in ('lib', 'tests'):
+            (self.workspace / 'billing' / name).mkdir()
+        for command, folder in (('(cd lib && ls) && (cd tests && ls) && git push -u origin HEAD', 'billing'),
+                                ('for d in lib tests; do (cd $d && ls); done; git push', 'billing'),
+                                ('cd lib && ls && cd - && git push', 'billing'), ('(cd ../orders && git pull) && git push', 'billing'),
+                                ('pushd ../orders && git pull && popd && git push', 'billing'),
+                                ('(cd orders && git status); (cd billing && git push)', '.')):
+            with self.subTest(command=command):
+                self.assertIsNone(self.decide(command, folder))
+
+    def test_a_push_from_another_folder_does_not_take_the_branch_of_the_session(self):
+        for command in ('cd ../billing && git push -u origin HEAD && gh pr create --draft --title "Fix total (part 1)" --body "x"',
+                        'cd ../billing && git push && gh pr create --draft --title x --body "$(cat <<\'EOF\'\nIt\'s (done)\nEOF\n)"',
+                        'git -C ../billing push -u origin "$(git -C ../billing branch --show-current)"'):
+            with self.subTest(command=command):
+                self.assertIsNone(self.decide(command, 'orders'))
+
+    def test_powershell_folder_commands_are_followed(self):
+        for command, folder, expected in (
+                ('Push-Location ../orders; git push; Pop-Location', 'billing', 'deny'),
+                ('Set-Location -Path ../orders; git push', 'billing', 'deny'), ('sl ../orders; git push', 'billing', 'deny'),
+                ('Push-Location ../orders; git pull; Pop-Location; git push', 'billing', None),
+                ('Push-Location billing; git push; Pop-Location', '.', None),
+                ('Set-Location -LiteralPath "billing"; git push', '.', None),
+                ('Set-Location (git rev-parse --show-toplevel); git push', 'billing', None),
+                ('cd (Join-Path $PWD "lib"); git push', 'billing', None),
+                ('Set-Location (git rev-parse --show-toplevel); git push', 'orders', 'deny')):
+            with self.subTest(command=command):
+                self.assertEqual(self.decide(command, folder, powershell=True), expected)
+        self.assertEqual(self.decide('cd ../orders 2>/dev/null && git push', 'billing'), 'deny')
+
+    def test_the_branch_of_a_folder_with_a_cyrillic_name_is_read(self):
+        done = subprocess.CompletedProcess([], 0, 'C:/work/Сервис заявок\n'.encode('utf-8').decode('utf-8'), '')
+        with patch.object(guard.subprocess, 'run', return_value=done) as run:
+            self.assertEqual(guard._top('.'), 'C:/work/Сервис заявок')
+        self.assertEqual(run.call_args.kwargs['encoding'], 'utf-8')
+
+    def test_a_branch_switched_to_in_the_same_line_counts(self):
+        for command in ('git checkout main && git merge --no-edit feature/x && git push', 'git switch main; git push origin HEAD',
+                        'BASE=main; git switch "$BASE" && git pull && git merge feature/x && git push'):
+            with self.subTest(command=command):
+                self.assertEqual(self.decide(command, 'billing'), 'deny')
+        for command in ('git checkout main && git pull && git checkout feature/x && git push',
+                        'git checkout main && git pull && git checkout - && git push', 'git checkout main -- notes.txt && git push',
+                        'git checkout -b feature/y main && git push -u origin HEAD'):
+            with self.subTest(command=command):
+                self.assertIsNone(self.decide(command, 'billing'))
+        for command in ('git checkout -b feature/n && git push -u origin HEAD', 'git switch -c feature/n && git push',
+                        'git checkout -b feature/n && git add -A && echo "$(date; ls)" && git push'):
+            with self.subTest(command=command):
+                self.assertIsNone(self.decide(command, 'orders'))
+        for command in ('git checkout -b feature/n; git push', 'git checkout notes.txt && git push',
+                        'git checkout feature/x notes.txt && git push', 'git switch -c feature/n && git switch main && git push'):
+            with self.subTest(command=command):
+                self.assertEqual(self.decide(command, 'orders'), 'deny')
+
+    def test_ci_check_runs_in_the_folder_of_the_command(self):
+        for command in ('cd billing && git push origin feature/x', 'git -C billing push origin feature/x',
+                        'cd billing && gh pr create --draft --fill'):
+            with self.subTest(command=command), patch.object(guard, '_ci', return_value=None) as ci:
+                self.assertIsNone(self.decide(command, ci_base='origin/main'))
+                self.assertEqual(Path(ci.call_args[0][0]).resolve(), (self.workspace / 'billing').resolve())
+
+    @unittest.skipUnless(os.name == 'nt', 'Git Bash paths exist on Windows')
+    def test_a_git_bash_path_is_the_same_folder(self):
+        drive, rest = (self.workspace / 'orders').resolve().as_posix().split(':', 1)
+        for command in (f'cd "/{drive.lower()}{rest}" && git push', f'git -C "/{drive.lower()}{rest}" push'):
+            with self.subTest(command=command):
+                self.assertIn('default branch', guard.check(command, str(self.workspace / 'billing'))[1])
 
 
 @unittest.skipUnless(shutil.which('git'), 'git required')
@@ -156,17 +452,18 @@ class InstallerTests(unittest.TestCase):
         second = installer.install(self.repo, ci_base='origin/main')
         self.assertEqual((first['added'], second['added']),
                          (['PreToolUse', 'PreToolUse(Write|Edit|MultiEdit|NotebookEdit)', 'UserPromptSubmit', 'Stop',
-                           'UserPromptSubmit (task status)'], []))
+                           'UserPromptSubmit (task status)', 'SessionStart (task status)',
+                                           'SessionStart (second look)', 'UserPromptSubmit (second look)', 'Stop (second look)', 'PreToolUse(AskUserQuestion)'], []))
         self.assertEqual((first['warnings'], second['warnings']), ([], []))
         self.assertTrue(Path(first['settings']).samefile(local))
         self.assertEqual(shared.read_bytes(), b'{"permissions": {"deny": ["Bash(rm:*)"]}}\n')
         data = json.loads(local.read_text(encoding='utf-8'))
         self.assertEqual((data['permissions'], data['env']), (existing['permissions'], existing['env']))
         self.assertEqual(data['hooks']['Stop'][0], existing['hooks']['Stop'][0])
-        self.assertEqual(len(data['hooks']['Stop']), 2)
+        self.assertEqual(len(data['hooks']['Stop']), 3)
         self.assertIn('stop_guard.py', data['hooks']['Stop'][1]['hooks'][0]['command'])
         self.assertEqual([entry['matcher'] for entry in data['hooks']['PreToolUse']],
-                         ['Edit', 'Bash', 'Write|Edit|MultiEdit|NotebookEdit'])
+                         ['Edit', 'Bash|PowerShell', 'Write|Edit|MultiEdit|NotebookEdit', 'AskUserQuestion'])
         self.assertEqual(data['hooks']['PreToolUse'][0], existing['hooks']['PreToolUse'][0])
         self.assertIn('--ci-base', data['hooks']['PreToolUse'][1]['hooks'][0]['command'])
         self.assertIn('--framework', data['hooks']['PreToolUse'][2]['hooks'][0]['command'])
@@ -195,7 +492,8 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn('task_status.py', result['warnings'][0])
         self.assertEqual(shared.read_bytes(), before)
         self.assertEqual(result['added'], ['PreToolUse', 'PreToolUse(Write|Edit|MultiEdit|NotebookEdit)', 'UserPromptSubmit',
-                                           'Stop', 'UserPromptSubmit (task status)'])
+                                           'Stop', 'UserPromptSubmit (task status)', 'SessionStart (task status)',
+                                           'SessionStart (second look)', 'UserPromptSubmit (second look)', 'Stop (second look)', 'PreToolUse(AskUserQuestion)'])
 
     def test_reinstall_keeps_the_ci_base_of_a_guard_left_in_the_shared_settings(self):
         shared = self.repo / '.claude' / 'settings.json'
@@ -205,7 +503,7 @@ class InstallerTests(unittest.TestCase):
                                            '--framework "/opt/example" --ci-base "origin/trunk"'}]}]}}
         shared.write_text(json.dumps(earlier), encoding='utf-8')
         before = shared.read_bytes()
-        result = installer.install(self.repo, prompts=False, readiness=False)
+        result = installer.install(self.repo, prompts=False, readiness=False, second_look=False)
         data = json.loads((self.repo / '.claude' / 'settings.local.json').read_text(encoding='utf-8'))
         guards = [entry['hooks'][0]['command'] for entry in data['hooks']['PreToolUse']]
         self.assertEqual(len(guards), 2)
@@ -214,19 +512,65 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(shared.read_bytes(), before)
 
     def test_reinstall_prefers_the_local_guard_base_to_the_shared_one(self):
-        installer.install(self.repo, ci_base='origin/main', prompts=False, readiness=False)
+        installer.install(self.repo, ci_base='origin/main', prompts=False, readiness=False, second_look=False)
         shared = self.repo / '.claude' / 'settings.json'
         shared.write_text(json.dumps({'hooks': {'PreToolUse': [{'matcher': 'Bash', 'hooks': [
             {'type': 'command', 'command': '"python" "/opt/example/templates/hooks/pretooluse_guard.py" '
                                            '--ci-base "origin/trunk"'}]}]}}), encoding='utf-8')
-        installer.install(self.repo, prompts=False, readiness=False)
+        installer.install(self.repo, prompts=False, readiness=False, second_look=False)
         data = json.loads((self.repo / '.claude' / 'settings.local.json').read_text(encoding='utf-8'))
         guards = [entry['hooks'][0]['command'] for entry in data['hooks']['PreToolUse']]
         self.assertEqual(len(guards), 2)
         self.assertTrue(all('--ci-base "origin/main"' in command for command in guards), guards)
 
+    def test_a_reinstall_widens_an_earlier_bash_entry_and_leaves_foreign_hooks_alone(self):
+        settings = self.repo / '.claude' / 'settings.local.json'
+        settings.parent.mkdir()
+        earlier = [command.removesuffix(installer.NOT_BLOCKING) for command in (
+            *installer.commands(self.repo.resolve()), *installer.readiness_commands(self.repo.resolve()))]
+        guard_hook, capture, stop, status = [{'type': 'command', 'command': command, 'timeout': 400} for command in earlier]
+        lint = {'type': 'command', 'command': 'lint'}
+        foreign = {'matcher': 'Bash', 'hooks': [lint]}
+        for shared in ([guard_hook], [guard_hook, lint]):
+            with self.subTest(hooks=len(shared)):
+                settings.write_text(json.dumps({'hooks': {
+                    'PreToolUse': [foreign, {'matcher': 'Bash', 'hooks': shared}], 'Stop': [{'hooks': [stop]}],
+                    'UserPromptSubmit': [{'hooks': [capture]}, {'hooks': [status]}]}}), encoding='utf-8')
+                self.assertIn('PreToolUse', installer.install(self.repo, second_look=False)['added'])
+                hooks = json.loads(settings.read_text(encoding='utf-8'))['hooks']
+                rows = [(entry['matcher'], len(entry['hooks']), hook_status.command_script(hook['command']))
+                        for entry in hooks['PreToolUse'] for hook in entry['hooks']]
+                self.assertEqual(sorted(rows, key=str), sorted([('Bash', 1, None)] * len(shared) + [
+                    ('Bash|PowerShell', 1, 'pretooluse_guard.py'),
+                    ('Write|Edit|MultiEdit|NotebookEdit', 1, 'pretooluse_guard.py')], key=str))
+                self.assertEqual((len(hooks['Stop']), len(hooks['UserPromptSubmit'])), (1, 2))
+                self.assertEqual(installer.install(self.repo, second_look=False)['added'], [])
+
+    def test_a_missing_hook_script_does_not_block_and_a_denial_still_arrives(self):
+        folder = self.repo / 'my \u043f\u0440\u043e\u0435\u043a\u0442' / 'templates' / 'hooks'
+        folder.mkdir(parents=True)
+        event = json.dumps({'tool_name': 'Bash', 'tool_input': {'command': 'git push origin main'}, 'cwd': '.'}).encode('utf-8')
+        bash = working_bash()
+        shells = [lambda command: subprocess.run(command, shell=True, input=event, capture_output=True)]
+        shells += [lambda command: subprocess.run([bash, '-c', command], input=event, capture_output=True)] if bash else []
+        names = {name: folder / getattr(installer, name).name for name in ('GUARD', 'CAPTURE', 'STOP_GUARD', 'TASK_STATUS')}
+        shutil.copy(installer.GUARD, names['GUARD'])
+        with patch.multiple(installer, **names):
+            commands = [*installer.commands(self.repo), *installer.readiness_commands(self.repo)]
+        for run in shells:
+            done = run(commands[0])
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(json.loads(done.stdout)['hookSpecificOutput']['permissionDecision'], 'deny')
+        names['GUARD'].unlink()
+        for run in shells:
+            for command in commands:
+                with self.subTest(command=command):
+                    done = run(command)
+                    self.assertEqual((done.returncode, done.stdout), (1, b''))
+                    self.assertIn(b'No such file', done.stderr)
+
     def test_creates_local_settings_when_absent(self):
-        result = installer.install(self.repo, prompts=False, readiness=False)
+        result = installer.install(self.repo, prompts=False, readiness=False, second_look=False)
         local = self.repo / '.claude' / 'settings.local.json'
         self.assertEqual(result['added'], ['PreToolUse', 'PreToolUse(Write|Edit|MultiEdit|NotebookEdit)'])
         self.assertEqual(list(json.loads(local.read_text(encoding='utf-8'))['hooks']), ['PreToolUse'])
@@ -263,7 +607,8 @@ class InstallerTests(unittest.TestCase):
 
     def test_runs_as_a_script(self):
         done = subprocess.run([sys.executable, '-B', str(ROOT / 'scripts' / 'install_agent_hooks.py'),
-                               '--repo', str(self.repo), '--no-prompt-capture', '--no-readiness-hooks'],
+                               '--repo', str(self.repo), '--no-prompt-capture', '--no-readiness-hooks',
+                                '--no-second-look'],
                               capture_output=True, text=True, cwd=self.repo)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(json.loads(done.stdout)['added'], ['PreToolUse', 'PreToolUse(Write|Edit|MultiEdit|NotebookEdit)'])
@@ -285,6 +630,57 @@ class InstallerTests(unittest.TestCase):
         self.assertIsNone(result['git_exclude'])
         self.assertEqual(exclude.read_bytes() if exclude.exists() else None, before)
         self.assertTrue((self.repo / '.claude' / 'settings.local.json').is_file())
+
+    def test_a_workspace_folder_without_git_gets_the_claude_hooks(self):
+        workspace = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
+        result = installer.install(workspace)
+        self.assertEqual((len(result["added"]), result["git_exclude"], result["warnings"]), (10, None, []))
+        self.assertTrue((workspace / '.claude' / 'settings.local.json').is_file())
+        with self.assertRaisesRegex(SystemExit, 'need a Git repository'):
+            installer.install(workspace, target='copilot')
+
+    def test_warns_that_a_session_opened_in_the_workspace_above_does_not_run_them(self):
+        workspace = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
+        (workspace / '.devframework').mkdir()
+        (workspace / '.devframework' / 'config.toml').write_text('', encoding='utf-8')
+        clone = workspace / 'orders'
+        subprocess.run(['git', 'init', '-q', str(clone)], check=True)
+        warning, = installer.install(clone)['warnings']
+        self.assertIn('a session opened there does not run them', warning)
+        self.assertIn('--repo "' + str(workspace.resolve()) + '"', warning)
+        self.assertEqual(hook_status.report(workspace),
+                         ['none in this folder, only in orders: they do not run in a session opened here'])
+        installer.install(workspace)
+        self.assertIn('claude: command guard, prompt capture, completion guard, task status, second look', hook_status.report(workspace))
+        (clone / '.devframework').mkdir()
+        self.assertEqual(installer.install(clone)['warnings'], [])
+
+    def test_the_self_check_shows_whether_the_hooks_run(self):
+        from ase import doctor, prompts
+        from ase.store import Store
+        state = self.repo.parent / (self.repo.name + '-state')
+        self.addCleanup(shutil.rmtree, state, ignore_errors=True)
+        self.assertEqual(doctor.check_hooks(self.repo, state), (
+            {'name': 'agent hooks can run', 'status': 'PASS', 'details': []}, ['none in this folder (they are optional)']))
+        installer.install(self.repo)
+        check, lines = doctor.check_hooks(self.repo, state)
+        self.assertEqual(check['status'], 'PASS')
+        self.assertIn('no prompt captured yet', lines[-1])
+        store = Store(self.repo, state)
+        captured = prompts.capture(store, {'prompt': 'Approved', 'session_id': 's'})['captured']
+        store.close()
+        self.assertEqual(doctor.check_hooks(self.repo, state)[1][-1], 'last prompt captured ' + captured)
+        installer.install(self.repo, python=str(self.repo / 'removed' / 'python.exe'), prompts=False, readiness=False, second_look=False)
+        check, _ = doctor.check_hooks(self.repo, state)
+        self.assertEqual(check['status'], 'FAIL')
+        self.assertIn('python.exe; run install_agent_hooks.py again', check['details'][0])
+
+    def test_the_self_check_reads_copilot_entries(self):
+        installer.install(self.repo, target='copilot')
+        self.assertEqual(hook_status.report(self.repo)[0], 'copilot: command guard, prompt capture')
+        self.assertEqual(hook_status.missing_programs(self.repo), [])
 
     def test_copilot_target_writes_shell_free_local_settings_once(self):
         settings = self.repo / '.github' / 'copilot' / 'settings.local.json'
@@ -314,7 +710,41 @@ class InstallerTests(unittest.TestCase):
         self.assertIn('.claude/settings.local.json and .claude/settings.json',
                       installer.install(self.repo, target='copilot')['warnings'][0])
         (self.repo / '.gitignore').unlink()
-        self.assertIn('not ignored', installer.install(self.repo, target='copilot')['warnings'][-1])
+        installer.install(self.repo, target='copilot')
+        ignored = subprocess.run(['git', '-C', str(self.repo), 'check-ignore', '-q', '.github/copilot/settings.local.json'])
+        self.assertEqual(ignored.returncode, 0)
+
+    def test_a_reinstall_replaces_its_own_entries_whose_programs_are_gone(self):
+        removed = str(self.repo / 'removed' / 'python.exe')
+        for target, name in (('claude', '.claude/settings.local.json'), ('copilot', '.github/copilot/settings.local.json')):
+            with self.subTest(target=target):
+                installer.install(self.repo, ci_base='origin/main', target=target, python=removed)
+                self.assertEqual(hook_status.missing_programs(self.repo), [removed])
+                installer.install(self.repo, target=target)
+                text = (self.repo / name).read_text(encoding='utf-8')
+                self.assertEqual(hook_status.missing_programs(self.repo), [])
+                self.assertNotIn('removed', text)
+                self.assertIn('origin/main', text)
+                expected = {'claude': 10, 'copilot': 2}[target]
+                self.assertEqual(len(hook_status.installed(self.repo)[target]), expected)
+                self.assertEqual(installer.install(self.repo, target=target)['added'], [])
+
+    def test_only_framework_entries_of_this_machine_can_fail_the_self_check(self):
+        folder = self.repo / '.claude'
+        folder.mkdir()
+        elsewhere = str(self.repo / 'colleague' / 'templates' / 'hooks' / 'prompt_capture.py')
+        (folder / 'settings.json').write_text(json.dumps({'hooks': {'UserPromptSubmit': [{'hooks': [
+            {'type': 'command', 'command': 'python3 "' + elsewhere + '" --repo "x"'}]}]}}), encoding='utf-8')
+        own = {'hooks': {'Stop': [{'hooks': [{'type': 'command', 'command': '"python3" "$CLAUDE_PROJECT_DIR/stop_guard.py"'}]}],
+                         'Other': 1, 'PreToolUse': [{'hooks': 1}, 'text']}}
+        (folder / 'settings.local.json').write_text(json.dumps(own), encoding='utf-8')
+        self.assertEqual(hook_status.missing_programs(self.repo), [])
+        self.assertEqual([script for _, script in hook_status.installed(self.repo)['claude']], [elsewhere])
+        self.assertIn('runs hooks that are not on this machine', hook_status.report(self.repo)[-1])
+        own['hooks'] = {'Stop': own['hooks']['Stop']}
+        (folder / 'settings.local.json').write_text(json.dumps(own), encoding='utf-8')
+        installer.install(self.repo)
+        self.assertIn('$CLAUDE_PROJECT_DIR/stop_guard.py', (folder / 'settings.local.json').read_text(encoding='utf-8'))
 
     def test_prompt_capture_script_is_silent_even_on_failure(self):
         capture = _load('prompt_capture', ROOT / 'templates/hooks/prompt_capture.py')

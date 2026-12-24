@@ -1,0 +1,409 @@
+from pathlib import Path
+import subprocess
+
+from . import workspace_state
+from .core import redact
+from .framework import short
+from .inspection import safe_git
+from .obligations import (HEADS_KIND, _evaluate_recorded, describe, elsewhere, is_local, only_elsewhere, open_items, open_results,
+                          _step_items, plan_steps)
+from .profiles import VERDICT_ROLES, is_recorded
+from .repositories import _resources, declared_repositories
+from .review.hunks import CATEGORIES
+from .state import append_event, hash_value, read_record, transaction, write_record
+from .store import now
+from .tasks import TaskService, finish_command
+from .workspace_state import WORKSPACE_REPOSITORY, git_top, in_git
+
+RECORDED = "RECORDED"
+COMPLETING = ("APPROVED", RECORDED)
+ROLES = ("investigate", "implement", *VERDICT_ROLES)
+BRIEF_EVENT = "remote_brief"
+RECORDED_NOTE = ("The code is on another machine, so nothing was verified here: this status rests on the results and "
+                 "separate verdicts the lead recorded at the repository's current commit. The change ledger, the lead "
+                 "passes and the test-adequacy session of a local task are not part of it.")
+BUGFIX_NOTE = (" The cause of the bug and a test that failed before the fix were not checked here either: they are only as "
+               "good as the reports from there.")
+NO_GIT_NOTE = "This workspace is no Git repository, so files changed here were not looked for."
+MERGE_CHECK_NOTE = ("The repository is on another machine: branch, diff size, added comments and protected files were "
+                    "not checked here. The review there covers them; server-side enforcement is not assumed.")
+
+IMPLEMENT_RULES = (
+    "Make the smallest complete change, the way this project already does it: read two or three similar places first and "
+    "name them (file:line).",
+    "Shared code that does what it promises stays: change the place the task names through its own code, configuration "
+    "or styles, or an option the shared code already has. Shared code that gives a wrong result is fixed there, also when "
+    "only this place runs into it, not worked around.",
+    "Keep access checks, validation, messages, order of actions and signatures unless a requirement above changes them.",
+    "No refactoring, no fix of other defects, no new code comments, no new dependency: report what you notice, one line "
+    "each.",
+    "Do not hide a fault behind a retry, timer, fallback, swallowed error or skipped test.",
+    "If the plan does not fit the code or a requirement is unclear, stop and ask.",
+    "Commit on a task branch. No push unless told, never to the default branch, no force push, merge or skipped hook.",
+)
+REVIEW_POINTS = (
+    "a wrong result, or a caller or user of the result the change breaks (search for them yourself)",
+    "changed access, messages, order or signatures nobody asked for",
+    "anything neither the requirements nor the acceptance need; repeated code; an added code comment; a hidden fault",
+    "shared code changed for one place when a change at that place would do; a workaround at one place for a fault in "
+    "shared code",
+    "a new test that would still pass without the change",
+)
+BUGFIX_RULE = ("This is a bug fix. Confirm the cause first (file:line) and write the test that shows it; report the result line "
+               "of that test before the fix, where it fails, and after it.")
+BUGFIX_POINT = ("the cause named for this bug is not the real one, the fix leaves it in place, or no test fails without the fix "
+                "(read the test and the code, do not take it from the report)")
+VERDICT_LINE = ("first line only the word VERDICT, a colon and one of PASS, FAIL, BLOCKED; second line the full commit id you "
+                "judged; then ")
+INVESTIGATE_POINTS = (
+    "the path from the entry point to the result, one step per line, and where it goes wrong or where the new behaviour "
+    "belongs",
+    "every caller of the code to change and every user of its result: the search you ran and each place it finds",
+    "two or three places where the project already handles this kind of thing",
+    "the smallest change at the place the task names and what it leaves unmet; whether shared code on the path itself "
+    "gives a wrong result",
+    "the commands that build and test this code, and what you could not check",
+)
+
+
+def task_elsewhere(store, task_id):
+    tasks = TaskService(store)
+    contract = tasks.snapshot(task_id)["contract"]
+    if contract.get("profile") != "software" or not elsewhere(store, contract, contract.get("evidence", [])):
+        return []
+    return elsewhere(store, contract, tasks.execution_plan(task_id)["checks"])
+
+
+def next_action(task_id):
+    return ("the code of this task is on another machine: `ase task brief " + task_id + " --role implement`, then ac and "
+            "review; record what comes back (`ase task evidence`), see what is missing with `ase task gate " + task_id
+            + "`, and when it answers " + RECORDED + ": " + finish_command(task_id))
+
+
+def _clone_here(root, path):
+    try:
+        path = (root / path).resolve()
+        workspace = (root, *root.parents) if path.is_relative_to(root) else ()
+        return next((folder for folder in (path, *path.parents)
+                     if folder not in workspace and (folder / ".git").exists()), None)
+    except (OSError, ValueError):
+        return None
+
+
+def _clones(store, contract):
+    root = Path(store.repo).resolve()
+    found = {root / name for name in declared_repositories(root)}
+    for resource in _resources(contract):
+        try:
+            found |= {git.parent for pattern in ("*/.git", "*/*/.git") for git in (root / resource).resolve().glob(pattern)}
+        except (OSError, ValueError):
+            continue
+    return sorted(found)
+
+
+def _commits_here(store, task, names):
+    heads = read_record(store.db, HEADS_KIND, task["task_id"])["payload"] or {}
+    top = git_top(store)
+    for name in names:
+        for folder in [*([top] if top else []), *_clones(store, task["contract"])] if name in heads else []:
+            sha = heads[name]["sha"]
+            try:
+                known = safe_git(folder, "rev-parse", "--verify", "--end-of-options", sha + "^{commit}", check=False) == sha
+            except (OSError, ValueError, subprocess.SubprocessError):
+                continue
+            if known:
+                yield ("The recorded commit " + short(sha) + " of " + name + " is in the Git repository " + str(folder)
+                       + " on this machine, so the code can be checked here: revise the task to evidence that runs here")
+
+
+def code_here(store, contract, names):
+    if not names:
+        return []
+    root = Path(store.repo).resolve()
+    paths = [*names, *_resources(contract), *filter(None, [(contract.get("repository") or {}).get("path")])]
+    clones = sorted({str(clone) for clone in (_clone_here(root, path) for path in paths) if clone})
+    return ["The task names code on this machine (" + clone + ", a Git clone) while all its evidence is recorded in a "
+            "repository elsewhere: work on it here, with the clone declared in .devframework/config.toml and evidence that "
+            "runs here; or, if the code really is elsewhere, use a repository name and a scope that are no clone here"
+            for clone in clones]
+
+
+def refuse_local_run(store, task_id):
+    names = task_elsewhere(store, task_id)
+    if names:
+        here = code_here(store, TaskService(store).snapshot(task_id)["contract"], names)
+        raise ValueError("; ".join(here) or "Nothing of this task runs here: " + next_action(task_id))
+
+
+def resume(store, task_id):
+    stopped = read_record(store.db, "stop", task_id)
+    if not stopped["payload"] or not task_elsewhere(store, task_id):
+        return None
+    with transaction(store.db) as db:
+        write_record(db, "stop", task_id, None, expected_revision=stopped["revision"])
+    return {**TaskService(store).snapshot(task_id), "next_action": next_action(task_id)}
+
+
+def problems(store, contract, checks):
+    names = only_elsewhere(store, contract, checks)
+    present = {(spec["repository"], spec["role"]) for spec in checks
+               if spec["kind"] == "verdict" and spec.get("required", True)}
+    missing = [(name, role) for name in names for role in VERDICT_ROLES if (name, role) not in present]
+    found = code_here(store, contract, names)
+    if missing:
+        found.append("Code changed in a repository on another machine needs separate verdicts recorded from there: "
+                     "add evidence " + ", ".join('{"id": "' + role + '", "kind": "verdict", "role": "' + role
+                                                 + '", "repository": "' + name + '"}' for name, role in missing)
+                     + " (ac: every acceptance criterion judged; review: independent code review), and link it to a "
+                       "criterion. If the code is in this workspace, add a check that runs here instead (evidence without "
+                       "\"recorded\")")
+    if names and not any(spec["kind"] == "test" and spec.get("required", True) for spec in checks):
+        found.append("Code on another machine needs a required test recorded from there (kind test, \"recorded\": true)")
+    return found
+
+
+def validate_elsewhere(store, contract):
+    found = problems(store, contract, contract["evidence"])
+    if found:
+        raise ValueError("; ".join(found))
+
+
+def judged_commits(store, task_id, names):
+    heads = read_record(store.db, HEADS_KIND, task_id)["payload"] or {}
+    unknown = [name for name in names if name not in heads]
+    if unknown:
+        raise ValueError("Record the commit first: `ase task evidence head " + task_id + " --repository " + unknown[0]
+                         + " --sha <full commit>`")
+    return hash_value({name: heads[name]["sha"] for name in names})
+
+
+def _open_criteria(store, task, plan):
+    results = _evaluate_recorded(store, task, [spec for spec in plan["checks"] if is_recorded(spec)])["results"]
+    required = {spec["id"] for spec in plan["checks"] if spec.get("required", True)}
+    for criterion in task["contract"]["acceptance"]:
+        for evidence_id in criterion["evidence_ids"] if criterion.get("mandatory", True) else []:
+            result = results.get(evidence_id) or {"status": "MISSING", "reason": "not recorded"}
+            if evidence_id not in required and result["status"] != "PASS":
+                yield result["status"], "criterion " + criterion["id"] + " rests on " + evidence_id + ": " + result["reason"]
+
+
+def _high_risk_open(store, task, names):
+    if task["contract"].get("risk") != "HIGH":
+        return False
+    approval = read_record(store.db, "high_risk_approval", task["task_id"])["payload"] or {}
+    try:
+        judged = judged_commits(store, task["task_id"], names)
+    except ValueError:
+        return True
+    return approval.get("fingerprint") != judged or approval.get("contract_hash") != task["contract_hash"]
+
+
+def _limits(store, task, accepted, unread):
+    root = Path(store.repo).resolve()
+    clones = [clone.relative_to(root).as_posix() if clone.is_relative_to(root) else str(clone)
+              for clone in _clones(store, task["contract"]) if not workspace_state.compared(store, task["task_id"], clone)]
+    return ("" if in_git(store) else " " + NO_GIT_NOTE) + (
+        " Changes in these clones here were not looked for: " + ", ".join(clones) + "." if clones else "") + (
+        " Could not be read here, so not compared: " + workspace_state.listed(unread) + "." if unread else "") + (
+        " The owner accepted without a PASS: " + ", ".join(dict.fromkeys(
+            "changes in this workspace" if row["id"] == WORKSPACE_REPOSITORY else row["id"] for row in accepted)) + "."
+        if accepted else "")
+
+
+def recorded_gate(service, task, plan):
+    store, contract = service.store, task["contract"]
+    names = elsewhere(store, contract, plan["checks"])
+    if not names:
+        return None
+    listed = open_items(store, task["task_id"], run_gate=False)
+    accepted = list(listed["accepted_blocked"])
+    found = [(item.get("status"), describe(item)) for item in listed["items"]] + list(_open_criteria(store, task, plan))
+    accepted += workspace_state.accepted(store, task["task_id"])
+    here = workspace_state.compare(store, task)
+    if "sha256" in here:
+        workspace_state.show(store, task["task_id"], here["sha256"])
+        found.append(("BLOCKED", here["problem"] + ". If it has nothing to do with this task, show it to the owner and "
+                      "record the answer: `ase task evidence dispose " + task["task_id"] + " --id . --user-message-ref "
+                      "prompt:<id> --reason ...`"))
+    elif here["problem"]:
+        found.append(("BLOCKED", here["problem"]))
+    found += [("BLOCKED", reason) for reason in (
+        *problems(store, contract, plan["checks"]), *_commits_here(store, task, names),
+        *("Stage not approved: " + stage["id"] for stage in contract["stages"]
+          if stage["id"] not in task["approved_stage_ids"]),
+        *service._authority_blockers(task, None),
+        *service._operation_blockers(task, None, service._access_checker()),
+        *("Unresolved unknown: " + row["id"] for row in contract.get("unknowns", [])
+          if row.get("status", "UNRESOLVED") == "UNRESOLVED"),
+        *(["HIGH risk requires the owner's approval of the recorded commit (`ase task approve-high-risk`)"]
+          if _high_risk_open(store, task, names) else []))]
+    rejected = [reason for status, reason in found if status == "FAIL"]
+    blocked = [reason for status, reason in found if status != "FAIL"]
+    return {"status": "REJECTED" if rejected else "BLOCKED" if blocked else RECORDED,
+            "task_id": task["task_id"], "contract_hash": task["contract_hash"], "proposal_hash": task["proposal_hash"],
+            "plan_hash": plan["plan_hash"], "repositories_elsewhere": names,
+            "accepted_blocked": accepted,
+            "note": RECORDED_NOTE + (BUGFIX_NOTE if contract.get("bugfix_evidence") else "") + _limits(store, task, accepted, here["unread"]),
+            "rejected_reasons": rejected, "blocked_reasons": blocked, "reasons": rejected + blocked}
+
+
+def finish(store, task_id, names, body_file=None):
+    from .finish import _mentions, plain_body
+    from .gates import GateService
+    task = TaskService(store).snapshot(task_id)
+    gate = recorded_gate(GateService(store), task, TaskService(store).execution_plan(task_id))
+    supplied = Path(body_file).read_text(encoding="utf-8") if body_file and Path(body_file).is_file() else None
+    body = plain_body(task, gate) if supplied is None else supplied
+    reasons = [] if gate["status"] == RECORDED else ["Gate is " + gate["status"] + ": " + "; ".join(gate["reasons"][:8])]
+    said = _mentions(body)
+    if said:
+        reasons.append("The PR description would mention the framework (" + ", ".join(said) + "); reword it")
+    heads = read_record(store.db, HEADS_KIND, task_id)["payload"] or {}
+    return {"status": "READY" if not reasons else "BLOCKED" if gate["status"] == "BLOCKED" else "NOT_READY",
+            "gate_status": gate["status"], "repositories_elsewhere": names,
+            "heads": {name: heads[name]["sha"] for name in names if name in heads},
+            "accepted_blocked": gate["accepted_blocked"],
+            "reasons": reasons, "pr_body": body, "write_body_file": supplied is None,
+            "note": gate["note"], "enforcement": MERGE_CHECK_NOTE}
+
+
+def _numbered(rows):
+    return [str(number) + ". " + row for number, row in enumerate(rows, 1)]
+
+
+def _checks(checks, repository):
+    rows = []
+    for spec in checks:
+        if spec.get("repository") != repository or spec["kind"] == "verdict":
+            continue
+        for clause in spec.get("clauses") or [None]:
+            rows.append("- " + spec["id"] + (": this project's own " + spec["kind"] + " command for the change" if clause is None
+                                             else "/" + clause["id"] + ": " + clause["scenario"] + " -> " + clause["expected"]))
+    return rows
+
+
+def _requirements(task):
+    contract, proposal = task["contract"], task.get("proposal") or {}
+    outside = ["Not part of it: " + "; ".join(proposal["non_goals"])] if proposal.get("non_goals") else []
+    unchanged = proposal.get("unchanged_behavior") or []
+    intent = contract.get("intent")
+    if not intent:
+        return (["Stays unchanged: " + "; ".join(unchanged)] if unchanged else []) + outside
+    lines = ["REQUIREMENTS"]
+    for row in intent["requirements"]:
+        lines.append(row["id"] + ": " + row["text"])
+        if row.get("changes"):
+            lines.append("   may change " + ", ".join(CATEGORIES[name] for name in row["changes"])
+                         + (". Weighed: " + row["in_place"] if "in_place" in row else ""))
+    changed = {name for row in intent["requirements"] for name in row.get("changes", [])}
+    kept = [CATEGORIES.get(name, name) for name in intent["unchanged"] if name not in changed or name not in CATEGORIES]
+    kept += [name for name in unchanged if name not in kept]
+    return lines + (["Stays unchanged: " + "; ".join(kept)] if kept else []) + outside
+
+
+def _waiting(contract, approved):
+    named = lambda wanted: {name for stage in contract["stages"] if (stage["id"] in approved) is wanted
+                            for name in stage["acceptance_ids"]}
+    return named(False) - named(True)
+
+
+def _acceptance(contract, checks, repository, waiting=()):
+    here = {spec["id"] for spec in checks if spec.get("repository") == repository}
+    rows = [row for row in contract["acceptance"] if row["id"] not in waiting]
+    other = [row["id"] for row in rows if not here & set(row["evidence_ids"])]
+    return ["ACCEPTANCE", *(row["id"] + ": " + row["expected"] for row in rows if row["id"] not in other),
+            *(["Not in this repository, leave it out: " + ", ".join(other)] if other else [])]
+
+
+def _to_fix(store, task, plan, repository):
+    rows = list(open_results(store, task, [spec for spec in plan["checks"]
+                                           if is_recorded(spec) and spec["repository"] == repository]))
+    steps = ", ".join(item["id"] for item in _step_items(store, task))
+    return ["FIX THIS, found at " + _commit(store, task["task_id"], repository) + (
+        "; still to do from the plan: " + steps if steps else "; the rest of the plan is done"),
+            *("- " + row["id"] + " " + row["result"] + ": " + row["text"] for row in rows)] if rows else []
+
+
+def _accepted(store, task, plan):
+    rows = _evaluate_recorded(store, task, [spec for spec in plan["checks"] if is_recorded(spec)
+                                                       and spec["kind"] != "verdict"])["accepted"]
+    return ["ACCEPTED BY THE OWNER WITHOUT A PASS (name it, it does not keep the verdict from PASS)",
+            *("- " + row["id"] + ": " + row["observed"] for row in rows)] if rows else []
+
+
+def _commit(store, task_id, repository):
+    entry = (read_record(store.db, HEADS_KIND, task_id)["payload"] or {}).get(repository)
+    return "commit " + entry["sha"] if entry else "the current commit of the task branch"
+
+
+def _text(store, task, plan, role, repository, others):
+    contract, task_id, checks = task["contract"], task["task_id"], plan["checks"]
+    goal = ["GOAL", contract["request"].strip(),
+            *(["The task also covers " + ", ".join(others) + ", with a brief of its own: what the text below says about it is not "
+               "yours to change or judge."] if others else [])]
+    bugfix = bool(contract.get("bugfix_evidence"))
+    report = "REPORT here in the chat, plain text, at most 25 lines: "
+    if role == "investigate":
+        return [f"Read only, change nothing. Task {task_id}, repository {repository}.", *goal, *_requirements(task),
+                "FIND, each with file:line", *_numbered(INVESTIGATE_POINTS), report + "one block per point."]
+    if role == "implement":
+        waiting = _waiting(contract, task["approved_stage_ids"])
+        linked = lambda held: {name for row in contract["acceptance"] if (row["id"] in waiting) is held
+                               for name in row["evidence_ids"]}
+        later = linked(True) - linked(False)
+        steps = [step["id"] + ": " + step["text"] for step in plan_steps(task)]
+        technical = (task.get("proposal") or {}).get("technical")
+        pattern = (contract.get("intent") or {}).get("pattern")
+        return [f"Task {task_id}, repository {repository}. You change and run the code; the plan below is approved.", *goal,
+                *_requirements(task), *_acceptance(contract, checks, repository, waiting), "PLAN",
+                *([str(technical).strip()] if technical else []),
+                *(["How the project does it: " + pattern] if pattern else []), *steps,
+                *_to_fix(store, task, plan, repository),
+                "RULES", *_numbered([*([BUGFIX_RULE] if bugfix else []), *IMPLEMENT_RULES]), "RUN AFTER THE COMMIT",
+                *_checks([spec for spec in checks if spec["id"] not in later], repository),
+                report + "branch and full commit id; each changed file with its reason; for each check the command, its "
+                         "own result line and what you saw; what you did not check; questions. A check that could not "
+                         "reach its expected result is BLOCKED, not passed."]
+    opening = f"Read only, change nothing. Judge {_commit(store, task_id, repository)} of {repository} for task {task_id}. "
+    if role == "ac":
+        return [opening + "You did not write it: trust nothing in its description.", *goal, *_requirements(task),
+                *_acceptance(contract, checks, repository), *_accepted(store, task, plan),
+                "For each criterion look at the code and run or read the check yourself. A claim you could not confirm is "
+                "BLOCKED.",
+                report + VERDICT_LINE + "one line per criterion: its id, PASS, FAIL or BLOCKED, then file:line or the result "
+                                        "you saw."]
+    return [opening + "You did not write it: compare it with the branch it will merge into, the whole diff.", *goal,
+            *_requirements(task), *_acceptance(contract, checks, repository), *_accepted(store, task, plan),
+            "LOOK FOR", *_numbered([*([BUGFIX_POINT] if bugfix else []), *REVIEW_POINTS]),
+            report + VERDICT_LINE + "each finding with severity, file:line, what goes wrong and the fix. PASS means that "
+                                    "nothing must be fixed."]
+
+
+def brief(store, task_id, role, repository=None):
+    if role not in ROLES:
+        raise ValueError("--role must be one of " + ", ".join(ROLES))
+    tasks = TaskService(store)
+    task, plan = tasks.snapshot(task_id), tasks.execution_plan(task_id)
+    here = code_here(store, task["contract"], elsewhere(store, task["contract"], plan["checks"]))
+    if here:
+        raise ValueError("; ".join(here))
+    names = sorted({spec["repository"] for spec in plan["checks"]
+                    if is_recorded(spec) and not is_local(store, spec["repository"])})
+    if not names:
+        raise ValueError("Every repository of this task is on this machine: work on it here, no brief is needed")
+    if repository is None and len(names) > 1:
+        raise ValueError("Name the repository: --repository " + " | ".join(names))
+    repository = repository or names[0]
+    if repository not in names:
+        raise ValueError("Unknown repository " + repository + "; on another machine: " + ", ".join(names))
+    waiting = [stage for stage in (task.get("proposal") or {}).get("stage_ids", []) if stage not in task["approved_stage_ids"]]
+    if role == "implement" and (waiting or not task["approved_stage_ids"]):
+        raise ValueError("The implementation brief follows the owner's approval of the plan (`ase task approve`)"
+                         + ("; not approved: " + ", ".join(waiting) if waiting else ""))
+    content = redact("\n".join(_text(store, task, plan, role, repository, [name for name in names if name != repository])))
+    entry = {"role": role, "repository": repository, "text": content, "issued": now()}
+    with transaction(store.db) as db:
+        append_event(db, task_id + ":" + BRIEF_EVENT + ":" + hash_value(entry), BRIEF_EVENT, task_id, entry)
+    return {**entry, "task_id": task_id, "characters": len(content), "ascii": content.isascii(),
+            "chat": "the chat that will write the code" if role == "implement" else
+                    "any chat" if role == "investigate" else "a new chat that did not write the code"}

@@ -61,9 +61,9 @@ def last_assistant_message(event):
 
 def open_items(repo):
     env = {**os.environ, 'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8',
-           'PYTHONPATH': str(FRAMEWORK) + os.pathsep + os.environ.get('PYTHONPATH', '')}
+           'PYTHONPATH': os.pathsep.join(filter(None, [str(FRAMEWORK), *os.environ.get('PYTHONPATH', '').split(os.pathsep)]))}
     try:
-        done = subprocess.run([sys.executable, '-m', 'ase', '--repo', repo, 'task', 'open-items'], cwd=repo,
+        done = subprocess.run([sys.executable, '-P', '-m', 'ase', '--repo', repo, 'task', 'open-items'], cwd=repo,
                               capture_output=True, env=env, timeout=CHECK_TIMEOUT_SECONDS)
         result = json.loads(done.stdout.decode('utf-8'))
     except (OSError, subprocess.SubprocessError, ValueError) as error:

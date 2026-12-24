@@ -627,7 +627,8 @@ class DeepChainFixtureTests(unittest.TestCase):
             mine = json.loads((folder / "scenarios.json").read_text(encoding="utf-8"))
             self.assertEqual(sorted(mine), sorted(re.findall(r"(r[0-9a-f]{8}) D\d", prompt)))
             seen += mine
-            self.assertEqual((folder / "rubric.md").read_bytes(), kit.RUBRIC.read_bytes())
+            rubric = (folder / "rubric.md").read_text(encoding="utf-8")
+            self.assertEqual([line for line in rubric.splitlines() if line.startswith("## ")], kit.sections({"D1", "D2"}))
             rows = (folder / "auto-grades.md").read_text(encoding="utf-8").splitlines()
             self.assertEqual(rows[:2], ["| rid | scenario | deterministic |", "|---|---|---|"])
             self.assertEqual(sorted(row.split("|")[1].strip() for row in rows[2:]), sorted(mine))
@@ -643,7 +644,7 @@ class DeepChainFixtureTests(unittest.TestCase):
             kit.write("p1", 2)
         self.assertEqual(sorted(p.name for p in (evals / "blind").iterdir()), ["p1-1", "p1-2", "p10-1"])
         with mock.patch.object(self.harness, "EVALS", evals), self.assertRaises(SystemExit):
-            kit.packet("../p1", 1, [])
+            kit.packet("../p1", 1, [], [])
 
     def test_a_session_runs_in_its_own_process_group_and_leaves_full_tool_inputs(self):
         harness = self.harness

@@ -341,7 +341,8 @@ def parser():
     project = commands.add_parser("project").add_subparsers(dest="action", required=True)
     registration = project.add_parser("register")
     registration.add_argument("--root")
-    registration.add_argument("--kind", required=True)
+    registration.add_argument("--kind", help="Default: software for a Git repository, else workspace; a registered project "
+                              "keeps its kind")
     registration.add_argument("--timezone", help="Reporting timezone: local (default) or an IANA name; project-local config may override")
     project.add_parser("list")
     attach = project.add_parser("attach")
@@ -414,7 +415,8 @@ def parser():
     pushed.add_argument("--sha", required=True)
     accepting = evidence_commands.add_parser("dispose", help="Record the owner's acceptance of the current BLOCKED result")
     accepting.add_argument("task_id")
-    accepting.add_argument("--id", required=True, dest="evidence_id")
+    accepting.add_argument("--id", required=True, dest="evidence_id",
+                           help="Evidence id; `.` for unrelated files changed in this workspace while the task's code is elsewhere")
     accepting.add_argument("--clause", dest="clause_id")
     accepting.add_argument("--user-message-ref", required=True, help="The owner's captured prompt:<id> after the BLOCKED record")
     accepting.add_argument("--reason", required=True)
@@ -424,6 +426,11 @@ def parser():
     plan_step.add_argument("--status", required=True, choices=("open", "done", "awaiting-owner", "dropped-by-owner"))
     plan_step.add_argument("--note", help="What was done and where, or what the owner must decide; required unless open")
     plan_step.add_argument("--user-message-ref", help="dropped-by-owner only: the owner's captured prompt:<id>")
+    brief = task.add_parser("brief", help="Work on another machine: the text to hand the assistant there, by role "
+                            "(investigate, implement, or a separate ac or review verdict)")
+    brief.add_argument("task_id")
+    brief.add_argument("--role", required=True, choices=("investigate", "implement", "ac", "review"))
+    brief.add_argument("--repository", help="Needed when the task has several repositories on another machine")
     items = task.add_parser("open-items", help="What keeps managed tasks from being done: recorded evidence and e2e clauses, "
                             "BLOCKED results, plan steps and, when the repositories are here, the gate")
     items.add_argument("task_id", nargs="?", help="Default: every approved task that is not finished")
@@ -537,6 +544,9 @@ def _task_command(store, action, args):
             return obligations.head(store, args.task_id, args.repository, args.sha)
         return obligations.dispose(store, args.task_id, args.evidence_id, clause_id=args.clause_id,
                                    user_message_ref=args.user_message_ref, reason=args.reason)
+    if action == "brief":
+        from .remote_work import brief
+        return brief(store, args.task_id, args.role, args.repository)
     if action == "status":
         from .usage import task_usage
         return {**task, "readiness": tasks.readiness(args.task_id, include_progress=True), "usage": task_usage(store, args.task_id)}
@@ -597,8 +607,13 @@ def _task_command(store, action, args):
     if action in {"authorize-protected", "approve-high-risk"}:
         text(args.user_message_ref, "user_message_ref", limit=2000)
         text(args.reason, "reason", limit=4000)
-        source = source_snapshot(store, task["contract"], task_id=args.task_id)
-        payload = {"fingerprint": source["fingerprint"], "contract_hash": task["contract_hash"],
+        from .remote_work import judged_commits, task_elsewhere
+        remote = task_elsewhere(store, args.task_id)
+        if remote and action == "authorize-protected":
+            raise ValueError("The code is on another machine: its protected files are not checked here")
+        fingerprint = (judged_commits(store, args.task_id, remote) if remote
+                       else source_snapshot(store, task["contract"], task_id=args.task_id)["fingerprint"])
+        payload = {"fingerprint": fingerprint, "contract_hash": task["contract_hash"],
                    "reason": args.reason, "user_message_ref": args.user_message_ref}
         kind = "high_risk_approval"
         if action == "authorize-protected":
@@ -700,7 +715,9 @@ def _justification_command(store, tasks, task, action, args):
     stale = sorted({row["hunk"] for row in justification.ledger(store, task_id)["entries"]} - set(entries))
     if versions is not None and "intent" in task["contract"]:
         problems = problems + justification.trace_problems(intent, versions[1], versions[0], {hunk["path"] for hunk in hunks})
-    return {"task_id": task_id, "hunks": rows, "problems": problems, "stale_ledger_entries": stale,
+    merged = justification.merged_work(store, task["contract"], baseline) if hunks else None
+    return {"task_id": task_id, "hunks": rows, "problems": problems, **({"merged": merged} if merged else {}),
+            "stale_ledger_entries": stale,
             "held": justification.held(store, task_id)}
 
 
@@ -955,7 +972,7 @@ def main(argv=None):
             elif cmd == "source-record": result = Continuity(store).source_record(args.task_id, load(args.file), args.expected_sequence)
             elif cmd == "coverage": result = Continuity(store).coverage(args.task_id)
             elif cmd == "knowledge-record": result = Knowledge(store).record(load(args.file))
-            elif cmd == "knowledge-query": result = Knowledge(store).query(args.topic)
+            elif cmd == "knowledge-query": result = Knowledge(store).search(args.topic)
             elif cmd == "knowledge-lint": result = Knowledge(store).lint()
             elif cmd == "knowledge":
                 payload = load(args.file)

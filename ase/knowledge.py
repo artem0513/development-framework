@@ -14,6 +14,9 @@ from .store import now
 from .state import append_event, read_record, text, transaction, write_record
 
 
+SIMILAR_CLAIMS = 5
+
+
 def _date(value, name):
     text(value, name, limit=80)
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -569,6 +572,17 @@ class Knowledge:
             claims.append(claim)
         return {"repository": str(self.store.repo), "claims": claims,
                 "authority": "Historical recorded claims only; verify current code and user authority before acting"}
+
+    def search(self, topic=None):
+        found = self.query(topic)
+        if topic is None or found["claims"]:
+            return found
+        words = set(re.findall(r"\w{3,}", topic.casefold()))
+        current = [claim for claim in self.query()["claims"] if claim["superseded_by"] is None]
+        ranked = sorted(((sum(word in (claim["topic"] + " " + claim["statement"]).casefold() for word in words), claim)
+                         for claim in current), key=lambda row: (-row[0], -row[1]["id"]))
+        return {**found, "searched": len(current), "similar": [claim for hits, claim in ranked if hits][:SIMILAR_CLAIMS],
+                "note": "No claim has exactly this topic; `similar` holds current claims that share words with it"}
 
     def lint(self):
         claims = self.query()["claims"]

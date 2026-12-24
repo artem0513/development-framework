@@ -45,7 +45,7 @@ You have judgment and are held accountable for the result. You may:
 
 Risks and failure modes are considerations limited to what the change itself introduces, not
 triggers to build handling. A new edge case the ticket did not mention goes to the owner as a
-question. A defect outside the ticket is reported, never fixed without the owner's explicit permission. Reuse an existing query or
+question, unless neighbouring code in the same flow already answers it: follow that and report it. A defect outside the ticket is reported, never fixed without the owner's explicit permission. Reuse an existing query or
 component; expose it to another area through a thin endpoint in the controller of the area that
 owns the required role, never by widening another area's endpoint; give a reused view a generic
 display option (read-only, active only), not one tied to a business rule.
@@ -103,6 +103,16 @@ on (`change_justification: {"version": 1}`); the quick lane takes `--intent FILE
 - `requirements` hold only the behaviour changes the ticket asks for. A requirement that itself
   changes an unchanged category names it in `changes` (`"changes": ["messages"]` for "show this
   text instead"); the confirmed contract is then that category's approval for its own hunks.
+  With `shared_files` or `signatures` it also records `in_place`, citing `path:line`: the smallest
+  change at the place the ticket names and what it leaves unmet (having to copy what the shared code
+  does counts), or, when the shared code itself gives a wrong result, that fault; it is fixed there
+  also when only this place runs into it today. When the requirement is itself this change of a signature or of shared
+  code, because the ticket demands that result and does not only suggest where to write it, say so and cite that code.
+  `task propose` refuses the plan without it and returns it in
+  `tell_owner_in_plan`, because the plan the owner reads names the shared change and this reason. If
+  a change at that place that touches neither shared files nor signatures meets the requirement, plan it and drop the
+  category. A contract from
+  before this requirement is reported as unverified.
 - `unchanged` keeps the six default categories (access, roles and authorization; visibility; order
   of existing checks; user-visible messages and status codes; public signatures and parameters,
   including new exception types; shared or global files); add more as text.
@@ -187,7 +197,8 @@ outside the repository or in an ignored folder (it is not part of the diff):
   is refused.
 - Rejected: "cleanup", "consistency", "while here", "improve", and anything that exists only to
   support another unrequested change.
-- A finding the ticket did not name (a new edge case, a defect, a broader mechanism) is held, not
+- A finding the ticket did not name (a new edge case that no neighbouring code in the same flow
+  answers, a defect, a broader mechanism) is held, not
   implemented: a `finding:` reason is refused, the hunk is reverted and the finding goes into the
   ledger's `"held"` list as `{"finding", "evidence" (path:line), "question", "recommendation"}`.
   `ase task finish` puts it to the owner; record their reply as `owner_answer`, and a yes returns
@@ -251,8 +262,8 @@ outside the repository or in an ignored folder (it is not part of the diff):
    own `Rk` or an owner approval; `evidence`: the `path:line` lines that settle it). An answer
    without grounds or with no existing cited line blocks; the questions and answers go into the
    final report.
-5. **Complexity and workarounds**: a script counts what is new (types, exceptions, parameters,
-   flags, conditions, endpoints, extension points); a session cites an existing mechanism that
+5. **Complexity and workarounds**: a script counts what is new (types, exceptions, functions,
+   parameters, flags, conditions, endpoints, extension points); a session cites an existing mechanism that
    could replace each, and flags workarounds (a consumer compensating for a source fault, a flag
    that compensates for the change's own side effect, a symptom patched instead of its cause). It
    also flags pattern gaps, each citing the existing pattern as `path:line`: a value hardcoded or

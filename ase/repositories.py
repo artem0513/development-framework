@@ -220,6 +220,7 @@ def base_baseline(root, relative, ref, current):
     commit = safe_git(path, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
         raise ValueError("Task base ref does not name a commit: " + ref)
+    commit = safe_git(path, "merge-base", commit, "HEAD", check=False) or commit
     prefix = "" if relative is None else relative + "/"
     changed = {name for name in safe_git_bytes(path, "diff", "--name-only", "-z", "--no-renames", commit)
                .decode("utf-8", "strict").split("\0") if name}

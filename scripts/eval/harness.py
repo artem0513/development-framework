@@ -52,19 +52,20 @@ MAX_UTILIZATION = float(os.environ.get("ASE_EVAL_MAX_UTILIZATION") or 0.90)
 RUNNING = {}
 RUNNING_LOCK = threading.Lock()
 sys.path.insert(0, str(HERE))
-import systems_clinic, systems_commerce, systems_logistics, systems_workspace, systems_workspace2, systems_workspacehl, systems_workspace3, systems_replica, systems_stock, systems_scope, systems_helpers, systems_chains, systems_deepchains  # noqa: E402
+import systems_clinic, systems_commerce, systems_logistics, systems_workspace, systems_workspace2, systems_workspacehl, systems_workspace3, systems_replica, systems_stock, systems_scope, systems_helpers, systems_chains, systems_deepchains, systems_placement, systems_screens  # noqa: E402
 
 MODULES = {"commerce": systems_commerce, "clinic": systems_clinic, "logistics": systems_logistics,
            "workspace": systems_workspace, "workspace2": systems_workspace2, "workspacehl": systems_workspacehl, "workspace3": systems_workspace3,
            **systems_replica.VARIANTS, **systems_stock.VARIANTS, **systems_scope.VARIANTS, **systems_helpers.VARIANTS,
-           **systems_chains.VARIANTS, **systems_deepchains.VARIANTS}
+           **systems_chains.VARIANTS, **systems_deepchains.VARIANTS, "lending": systems_placement, "screens": systems_screens}
 SCENARIOS = {sid: name for name, mod in MODULES.items() for sid in mod.TICKETS}
 SUBAGENTS = {**systems_replica.SUBAGENTS, **systems_stock.SUBAGENTS}
 SCENARIOS.update({sid: system for sid, (system, _) in SUBAGENTS.items()})
 REVIEWS = {**{sid: ("workspace", spec) for sid, spec in systems_workspace.REVIEWS.items()},
            **{sid: ("ledger", spec) for sid, spec in systems_helpers.REVIEWS.items()},
            **{sid: ("billing", spec) for sid, spec in systems_chains.REVIEWS.items()},
-           **{sid: ("fulfil", spec) for sid, spec in systems_deepchains.REVIEWS.items()}}
+           **{sid: ("fulfil", spec) for sid, spec in systems_deepchains.REVIEWS.items()},
+           **{sid: ("screens", spec) for sid, spec in systems_screens.REVIEWS.items()}}
 # Files a ticket scenario finds in its repository (for example the PR an owner question refers to).
 EXTRA_FILES = {**systems_helpers.EXTRA_FILES, **systems_chains.EXTRA_FILES}
 # Arm variants: {arm: (source arm old/new, {skill file: (anchor, inserted text)}, {system: {path: content}})}.

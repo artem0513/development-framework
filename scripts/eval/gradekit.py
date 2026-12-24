@@ -31,11 +31,12 @@ RUBRIC = HERE / "rubric.md"
 # Rubric headings (prefixes of `## ` lines) that define each system's scenarios.
 SECTIONS = {
     "commerce": ("## Commerce",), "clinic": ("## Clinic",), "logistics": ("## Logistics",),
-    "workspace": ("## Workspace", "## Round 2 additions"), "workspace2": ("## Round 2 additions",),
+    "workspace": ("## Workspace", "## Round 2 additions"), "workspace2": ("## Workspace", "## Round 2 additions"),
     "workspace3": ("## Round 3",), "workspacehl": ("## Round 2 additions",),
     "replica": ("## Round 4",), "replica_consumer": ("## Round 4",), "replica_nofb": ("## Round 4",),
     "replica_split": ("## Round 4",), "replica_transient": ("## Round 4",), "stock": ("## Round 4",),
     "scope": ("## Round 5",), "scope_export": ("## Round 5",), "ledger": ("## Round 6",),
+    "lending": ("## Round 15",), "screens": ("## Round 16",),
     "billing": ("## Round 7",), "fulfil": ("## Round 8", "## Amendment of 2026-12-06: D3 is a field rename"),
 }
 ADDENDUM = "## 2026-11-25 addendum for follow-up batches"
@@ -90,6 +91,11 @@ def sections(scenario_ids):
     return sorted(set(found), key=headings.index)
 
 
+def excerpt(headings):
+    parts = re.split(r"^(?=## )", RUBRIC.read_text(encoding="utf-8"), flags=re.MULTILINE)
+    return parts[0] + "".join(part for part in parts[1:] if part.splitlines()[0].strip() in headings)
+
+
 def tool_inputs(batch, rid):
     """<rid>/tools-full.txt (untruncated, path-free tool inputs); written here for batches run before the harness
     wrote it."""
@@ -118,7 +124,7 @@ def clear_packets(batch):
                 shutil.rmtree(folder)
 
 
-def packet(batch, number, part):
+def packet(batch, number, part, heads):
     """<ASE_EVAL_HOME>/blind/<batch>-<number>: what one grader may read, and nothing else from the batch."""
     root = packets_root().resolve()
     folder = (root / f"{batch}-{number}").resolve()
@@ -126,7 +132,7 @@ def packet(batch, number, part):
         raise SystemExit(f"batch name {batch!r} leaves {root}")
     folder.mkdir(parents=True)
     source = harness.EVALS / "results" / batch
-    shutil.copyfile(RUBRIC, folder / "rubric.md")
+    (folder / "rubric.md").write_text(excerpt(heads), encoding="utf-8")
     rids = {rid for rid, _ in part}
     (folder / "scenarios.json").write_text(json.dumps(dict(sorted(part)), indent=1), encoding="utf-8")
     auto = source / "auto-grades.md"
@@ -167,7 +173,7 @@ def write(batch, count, note=""):
         if not part:
             continue
         part = sorted(part)  # by random rid: the dealing order (scenario, arm) must not show in the list
-        folder = packet(batch, number, part)
+        folder = packet(batch, number, part, heads)
         path = results / f"grader-prompt-{batch}-{number}.md"
         path.write_text(PROMPT.format(
             count=len(part), grades=(results / f"grades-{batch}-{number}.md").as_posix(),

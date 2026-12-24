@@ -54,7 +54,7 @@ def validate_lane(contract):
         raise ValueError('A task with required test adequacy is on the full path; remove lane')
 
 
-def contract(*, task_id, request, resources, test_command, source, backend, intent=None):
+def contract(*, task_id, request, resources, test_command, source, backend, intent=None, repository=None):
     """A v2 software contract for one LOW-risk implementation stage; with intent, change justification is on."""
     from .lead_review import policy_for_risk
     from .review.blind import POLICY as BLIND_REVIEW
@@ -72,6 +72,7 @@ def contract(*, task_id, request, resources, test_command, source, backend, inte
             'lead_review': policy_for_risk('LOW'), 'review_format': {'version': 2}, 'blind_review': dict(BLIND_REVIEW),
             'execution_policy': {'backend': backend, 'recovery_mode': 'progress', 'max_task_cycles': 6, 'max_diagnostic_passes': 3},
             'reporting': {'timezone': 'local'},
+            **({'repository': repository} if repository is not None else {}),
             **({'intent': intent, 'change_justification': {'version': 1}} if intent is not None else {})}
 
 
@@ -86,10 +87,15 @@ def start(store, *, task_id, request, resources, test_command, summary, user_mes
     text(summary, 'summary', limit=4000)
     text(user_message_ref, 'user_message_ref', limit=2000)
     captured = resolve(store, user_message_ref)
+    repository, earlier = None, []
     if base:
         from . import ci_check
+        from .finish import committed_before
+        from .inspection import require_repository, safe_git
         from .repositories import repository_path, task_repository
-        repo = repository_path(store.repo, task_repository(store.repo, {'scope': {'resources': list(resources or [])}})['path'])
+        path = task_repository(store.repo, {'scope': {'resources': list(resources or [])}})['path']
+        repo = repository_path(store.repo, path)
+        require_repository(repo)
         size = ci_check.run(repo, base)
         failed = [f['message'] for f in size['findings'] if f['check'] == 'ci_check']
         if failed:
@@ -97,18 +103,23 @@ def start(store, *, task_id, request, resources, test_command, summary, user_mes
         if size['files'] > QUICK_MAX_FILES or size['lines'] > QUICK_MAX_LINES:
             raise ValueError(f"The branch already differs from {base} by {size['files']} files / {size['lines']} lines; "
                              'the quick lane cannot finish here, use the full path')
+        head = safe_git(repo, 'rev-parse', 'HEAD')
+        repository = {'path': path or '.', 'base': head} if (repo / '.git').exists() else None
+        earlier = committed_before(store.repo, repo, size['checked']['merge_base'], head,
+                                   {'scope': {'resources': list(resources or [])}})
     if not resources:
         raise ValueError('Quick lane needs at least one --resource')
     if intent is not None:
         # The plan rests on the traced path; the task does not exist yet, so it is written from a plain text search of
         # the repository (what `ase task find` runs), and propose checks it against the tree.
-        from .review.justification import require_trace
+        from .review.justification import require_in_place, require_trace, validate_intent
         try:
             require_trace(intent)
         except ValueError as error:
             raise ValueError(str(error) + '. In the quick lane write it before `task quick`, from a text search of the '
                              "repository's files (literal text or a regular expression, every line it matches as "
                              'path:line, as `git grep -n` prints them)') from None
+        require_in_place(validate_intent(intent))
     # AC judges against the request; with a captured prompt the owner's own words travel with it.
     source = user_message_ref
     if captured:
@@ -119,18 +130,23 @@ def start(store, *, task_id, request, resources, test_command, summary, user_mes
                    + words[:1500] + ')')
     tasks = TaskService(store)
     task = tasks.create(contract(task_id=task_id, request=request, resources=resources, test_command=test_command,
-                                 source=source, backend=backend, intent=intent))
+                                 source=source, backend=backend, intent=intent, repository=repository))
     task_id = task['task_id']
     try:
         record_discovery(store, task_id, discover_capabilities(store.project, scope=discovery_refresh_scope(store, task_id),
                                                                backend_config={}), expected_revision=0)
         task = tasks.propose(task_id, {'summary': summary, 'stage_ids': ['implement']}, expected_revision=task['revision'])
     except Exception as error:
-        hint = (' (correct the trace with `ase task find` and `ase task revise` first)'
-                if 'intent.trace' in str(error) else '')
+        hint = (' (correct the intent with `ase task find` and `ase task revise` first)'
+                if 'intent.trace' in str(error) or 'intent in_place' in str(error) else '')
         raise ValueError(f'Quick task {task_id} was created but setup stopped: {error}. Continue it with '
                          f'`ase task discover/propose/approve` instead of creating it again{hint}') from error
+    tell = list(task.get('tell_owner_in_plan') or [])
+    if earlier:
+        tell.append('Committed on this branch before the task, so its checks do not cover it: ' + ', '.join(earlier[:10])
+                    + (f' and {len(earlier) - 10} more' if len(earlier) > 10 else ''))
     return {**({'trace_warning': task['trace_warning']} if task.get('trace_warning') else {}),
+            **({'tell_owner_in_plan': tell} if tell else {}),
             'task_id': task_id, 'state': task['state'], 'lane': 'quick', 'proposal_hash': task['proposal_hash'],
             'next': ['show the owner the short implementation plan and wait for their reply',
                      f'ase task approve {task_id} --proposal-hash {task["proposal_hash"]} --stage implement '

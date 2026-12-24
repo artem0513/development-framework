@@ -35,6 +35,17 @@ class KnowledgeTests(unittest.TestCase):
         self.assertIsNone(rows[1]["superseded_by"])
         self.assertIn("historical", self.api.query()["authority"].lower())
 
+    def test_a_topic_nobody_used_returns_claims_that_share_its_words(self):
+        old = self.api.record(dict(self.claim, topic="export-separator", statement="Files use a comma"))
+        new = self.api.record(dict(self.claim, topic="export-separator", statement="Files use a semicolon",
+                                   observed_at="2026-01-02T12:00:00+00:00", supersedes=old["id"]))
+        self.api.record(self.claim)
+        found = self.api.search("Separator of the EXPORT")
+        self.assertEqual((found["claims"], found["searched"], [claim["id"] for claim in found["similar"]]), ([], 2, [new["id"]]))
+        self.assertEqual(self.api.search("invoice numbers")["similar"], [])
+        self.assertNotIn("similar", self.api.search("storage"))
+        self.assertEqual(len(self.api.search()["claims"]), 3)
+
     def test_supersession_rejects_stale_wrong_topic_unknown_and_older_date(self):
         first = self.api.record(self.claim)
         for change in ({"topic": "other"}, {"observed_at": "2025-01-01T12:00:00Z"}, {"supersedes": 999}):

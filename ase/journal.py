@@ -259,9 +259,10 @@ class Journal:
             plan = self.tasks.execution_plan(task_id)
             if reason == "completed":
                 gate = self._current_gate(task_id)
-                if (not gate or gate.get("status") != "APPROVED" or gate.get("contract_hash") != task["contract_hash"]
+                from .remote_work import COMPLETING
+                if (not gate or gate.get("status") not in COMPLETING or gate.get("contract_hash") != task["contract_hash"]
                         or gate.get("plan_hash") != plan["plan_hash"]):
-                    raise ValueError("COMPLETED requires a current APPROVED gate")
+                    raise ValueError("COMPLETED requires a current APPROVED gate (RECORDED when the code is on another machine)")
             else:
                 gate = {"status": "BLOCKED", "current_verification": "NOT_RECOMPUTED",
                         "contract_hash": task["contract_hash"], "proposal_hash": task["proposal_hash"],

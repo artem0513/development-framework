@@ -28,7 +28,7 @@ PUBLIC_BRANCH = 'main'
 EXCLUDED = ('outputs',)
 NOREPLY_SUFFIX = '@users.noreply.github.com'
 CHECK = Path('scripts') / 'check_public_content.py'
-TESTS = [str(Path('scripts') / 'run_tests.py'), 'discover', '-s', 'tests']
+TESTS = str(Path('scripts') / 'run_tests.py')
 
 
 def content_check(tree, repo, *scope):
@@ -111,6 +111,7 @@ def main(argv=None):
     parser.add_argument('--url', default=PUBLIC_URL, help='public repository URL (default: %(default)s)')
     parser.add_argument('--dry-run', action='store_true', help='prepare and verify the release commit, do not push')
     parser.add_argument('--keep', action='store_true', help='keep the temporary folder for inspection')
+    parser.add_argument('--parallel', type=int, metavar='N', help='run the test suite in N parallel groups (default: one by one)')
     a = parser.parse_args(argv)
 
     identity = require_noreply(ROOT)
@@ -130,7 +131,7 @@ def main(argv=None):
         git(tree, 'init', '-q')
         git(tree, 'add', '-A')
         git(tree, 'commit', '-q', '--no-verify', '-m', 'export', env=identity)
-        run('test suite', [sys.executable, *TESTS], tree)
+        run('test suite', [sys.executable, TESTS, *(['--parallel', str(a.parallel)] if a.parallel else ['discover', '-s', 'tests'])], tree)
 
         clone = work / 'public'
         print('==> fresh clone of ' + a.url, flush=True)

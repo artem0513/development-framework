@@ -6,7 +6,7 @@ Keep the framework checkout anywhere available, or place its files in a folder a
 python scripts/install.py --project D:/Work/MyProject --project-local --target codex --target claude --target copilot
 ```
 
-Python3.11+ and the selected bot are required. Remove unwanted targets; descriptors do not install a CLI or provide a subscription. Initialization is scoped to that directory. No global skills, provider permissions or account credentials are installed/migrated. For a read-only review first, add `--preview`, save the JSON (UTF-8 or BOM-marked UTF-16, so PowerShell 5.1 `>` redirection works), then apply with `python scripts/install.py --apply-manifest MANIFEST.json`. Existing instructions/settings/comments remain; changed owned files have private backups. Known conflicts and stale previews fail before writes. This is local reliability, not an IO transaction or isolation from another hostile process with the same OS identity.
+`scripts/setup_project.py --project PATH --target BOT` does the same, registers the project and reports in a few lines; it is what a bot runs when its user sends the repository link. Python3.11+ and the selected bot are required. Remove unwanted targets; descriptors do not install a CLI or provide a subscription. Initialization is scoped to that directory. No global skills, provider permissions or account credentials are installed/migrated. For a read-only review first, add `--preview`, save the JSON (UTF-8 or BOM-marked UTF-16, so PowerShell 5.1 `>` redirection works), then apply with `python scripts/install.py --apply-manifest MANIFEST.json`. Existing instructions/settings/comments remain; changed owned files have private backups. Known conflicts and stale previews fail before writes. This is local reliability, not an IO transaction or isolation from another hostile process with the same OS identity.
 
 ## Layout
 
@@ -35,7 +35,7 @@ Native instruction files select project skills and the same local launcher. Nons
 
 ```powershell
 .\.devframework\bin\ase.ps1 status
-.\.devframework\bin\ase.ps1 project register --root . --kind software
+.\.devframework\bin\ase.ps1 project register --root .
 .\.devframework\bin\ase.ps1 worklog --from 2026-11-12 --until 2026-11-13
 .\.devframework\bin\ase.ps1 meeting-report --from 2026-11-12 --until 2026-11-13
 ```

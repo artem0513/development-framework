@@ -621,6 +621,98 @@ class GateService:
                 blocked.append("Required child evidence is not currently approved: " + child_id)
         return blocked
 
+    def _authority_blockers(self, task, stage_id):
+        from .delegations import DelegationRegistry
+        tasks, task_id = TaskService(self.store), task["task_id"]
+        blocked = list(DelegationRegistry(self.store).closure_blockers(task_id, stage_id=stage_id))
+        readiness = tasks.readiness(task_id, stage_id=stage_id)
+        blocked.extend("Unresolved required source gap: " + gap["id"] for gap in readiness["required_source_gaps"])
+        blocked.extend(self._required_children(task_id, task["contract"], stage_id))
+        approval = read_record(self.store.db, "approval", task_id)["payload"]
+        if not task["contract"].get("parent_task_id") and (not approval or approval.get("proposal_hash") != task["proposal_hash"] or approval.get("contract_hash") != task["contract_hash"]):
+            from .tasks import approval_hint
+            blocked.append("Current proposal approval not recorded: " + approval_hint(task))
+        elif stage_id is not None:
+            try:
+                tasks.require_approval(task_id, stage_id, allow_terminal=task["state"] == "COMPLETED")
+            except ValueError as ex:
+                blocked.append(str(ex))
+        if task["contract"].get("parent_task_id"):
+            try:
+                tasks.require_approval(task_id, stage_id or task["contract"]["stages"][0]["id"], allow_terminal=True)
+            except ValueError as ex:
+                blocked.append("Inherited parent approval invalid: " + str(ex))
+        return blocked
+
+    def _access_checker(self):
+        access_cache = {}
+
+        def access_blockers(access, captured, label):
+            from .credentials import CredentialVault
+            key = (access["credential_ref"], access["target"])
+            if key not in access_cache:
+                try:
+                    metadata = CredentialVault(self.store.state_home).metadata(*key, timeout=1)
+                    access_cache[key] = {"credential_ref": metadata["id"], "target": metadata["target"], "revision": metadata["revision"]}
+                except (ValueError, OSError):
+                    access_cache[key] = None
+            expected = access_cache[key]
+            return [] if expected is not None and captured == expected else ["Credential evidence is missing or stale: " + label]
+
+        return access_blockers
+
+    def _operation_blockers(self, task, stage_id, access_blockers):
+        task_id, blocked = task["task_id"], []
+        for row in self.store.db.execute("SELECT payload FROM runtime_records WHERE kind='operation'"):
+            operation = json.loads(row[0])
+            if (operation and operation.get("task_id") == task_id
+                    and (stage_id is None or operation.get("stage_id") == stage_id)
+                    and operation.get("state") not in {"APPLIED", "ABSENT"}):
+                blocked.append("Uncertain external operation: " + operation["action_id"])
+        from .operations import OperationLedger
+        ledger = OperationLedger(self.store)
+        for declared_stage in task["contract"]["stages"]:
+            if stage_id is not None and declared_stage["id"] != stage_id:
+                continue
+            for action in declared_stage.get("actions", []):
+                action_id = hash_value({"task": task_id, "stage": declared_stage["id"], "action": action["id"]})
+                intent = {"project_id": self.store.project_id, "workspace_id": self.store.workspace_id, "action": action, "effect_scope": declared_stage["scope"]}
+                try:
+                    operation = ledger.lookup(task_id, declared_stage["id"], action_id, intent)
+                except ValueError:
+                    operation = None
+                observation = (operation or {}).get("observation", {})
+                legacy_intent = {key: value for key, value in intent.items() if key != "effect_scope"}
+                same_legacy_intent = bool(operation and (operation.get("intent") == intent or (
+                    "effect_scope" not in operation.get("intent", {}) and operation.get("intent") == legacy_intent)))
+                legacy = bool(same_legacy_intent
+                              and operation.get("task_id") == task_id and operation.get("stage_id") == declared_stage["id"]
+                              and "action_hash" not in observation and "observing_workspace_id" not in observation)
+                observer_task = observation.get("observing_task_id", task_id if legacy else None)
+                bound = (observation.get("action_hash") == hash_value(action)
+                         and observation.get("observing_workspace_id") == self.store.workspace_id)
+                try:
+                    same_root = bool(observer_task and ledger.root_task_id(observer_task) == ledger.root_task_id(task_id))
+                except ValueError:
+                    same_root = False
+                if not operation or not (legacy or bound) or not same_root:
+                    blocked.append("Action evidence is missing or stale: " + action["id"])
+                else:
+                    if "access" in action:
+                        blocked.extend(access_blockers(action["access"], observation.get("access"), "action-" + action["id"]))
+                    if operation.get("state") != "APPLIED" or observation.get("exists") is not True:
+                        blocked.append("Action postcondition is not established: " + action["id"])
+                    try:
+                        path, expected_hash = observation["proof_ref"].rsplit("#sha256=", 1)
+                        path = logical_path(path)
+                        required = self.store.root / "tasks" / observer_task / "actions" / operation["action_id"]
+                        if (not path.is_relative_to(required.resolve())
+                                or hashlib.sha256(state_io(path).read_bytes()).hexdigest() != expected_hash):
+                            raise ValueError("Invalid observation proof")
+                    except (KeyError, ValueError, OSError, TypeError):
+                        blocked.append("Action observation proof is missing or invalid: " + action["id"])
+        return blocked
+
     def gate(self, task_id, stage_id=None):
         tasks = TaskService(self.store)
         task = tasks.snapshot(task_id)
@@ -637,6 +729,10 @@ class GateService:
         stage = next((s for s in task["contract"]["stages"] if s["id"] == stage_id), None)
         if stage_id is not None and stage is None:
             raise ValueError("Unknown gate stage")
+        from .remote_work import recorded_gate
+        recorded_elsewhere = recorded_gate(self, task, plan)
+        if recorded_elsewhere is not None:
+            return recorded_elsewhere
         source = source_snapshot(self.store, task["contract"], task_id=task_id)
         check = read_record(self.store.db, "checks", task_id)["payload"]
         current = {"contract_hash": task["contract_hash"], "proposal_hash": task["proposal_hash"], "plan_hash": plan["plan_hash"],
@@ -779,40 +875,9 @@ class GateService:
         if stale:
             result['stale_verdicts'] = stale
             extra.extend(row['reason'] for row in stale)
-        from .delegations import DelegationRegistry
-        extra.extend(DelegationRegistry(self.store).closure_blockers(task_id, stage_id=stage_id))
-        readiness = tasks.readiness(task_id, stage_id=stage_id)
-        extra.extend("Unresolved required source gap: " + gap["id"] for gap in readiness["required_source_gaps"])
-        extra.extend(self._required_children(task_id, task["contract"], stage_id))
-        approval = read_record(self.store.db, "approval", task_id)["payload"]
-        if not task["contract"].get("parent_task_id") and (not approval or approval.get("proposal_hash") != task["proposal_hash"] or approval.get("contract_hash") != task["contract_hash"]):
-            from .tasks import approval_hint
-            extra.append("Current proposal approval not recorded: " + approval_hint(task))
-        elif stage_id is not None:
-            try:
-                tasks.require_approval(task_id, stage_id, allow_terminal=task["state"] == "COMPLETED")
-            except ValueError as ex:
-                extra.append(str(ex))
-        if task["contract"].get("parent_task_id"):
-            try:
-                tasks.require_approval(task_id, stage_id or task["contract"]["stages"][0]["id"], allow_terminal=True)
-            except ValueError as ex:
-                extra.append("Inherited parent approval invalid: " + str(ex))
+        extra.extend(self._authority_blockers(task, stage_id))
         specs = {s["id"]: s for s in current["checks"]}
-        access_cache = {}
-
-        def access_blockers(access, captured, label):
-            from .credentials import CredentialVault
-            key = (access["credential_ref"], access["target"])
-            if key not in access_cache:
-                try:
-                    metadata = CredentialVault(self.store.state_home).metadata(*key, timeout=1)
-                    access_cache[key] = {"credential_ref": metadata["id"], "target": metadata["target"], "revision": metadata["revision"]}
-                except (ValueError, OSError):
-                    access_cache[key] = None
-            expected = access_cache[key]
-            return [] if expected is not None and captured == expected else ["Credential evidence is missing or stale: " + label]
-
+        access_blockers = self._access_checker()
         proofs = {proof.get("id"): proof for proof in (check or {}).get("results", [])}
         for spec in current["checks"]:
             if "access" in spec:
@@ -843,54 +908,7 @@ class GateService:
                 child = json.loads(row["payload"])
                 if child and child["contract"].get("parent_task_id") == task_id and child["state"] != "COMPLETED":
                     extra.append("Child obligation incomplete: " + row["key"])
-        for row in self.store.db.execute("SELECT payload FROM runtime_records WHERE kind='operation'"):
-            operation = json.loads(row[0])
-            if (operation and operation.get("task_id") == task_id
-                    and (stage_id is None or operation.get("stage_id") == stage_id)
-                    and operation.get("state") not in {"APPLIED", "ABSENT"}):
-                extra.append("Uncertain external operation: " + operation["action_id"])
-        from .operations import OperationLedger
-        ledger = OperationLedger(self.store)
-        for declared_stage in task["contract"]["stages"]:
-            if stage_id is not None and declared_stage["id"] != stage_id:
-                continue
-            for action in declared_stage.get("actions", []):
-                action_id = hash_value({"task": task_id, "stage": declared_stage["id"], "action": action["id"]})
-                intent = {"project_id": self.store.project_id, "workspace_id": self.store.workspace_id, "action": action, "effect_scope": declared_stage["scope"]}
-                try:
-                    operation = ledger.lookup(task_id, declared_stage["id"], action_id, intent)
-                except ValueError:
-                    operation = None
-                observation = (operation or {}).get("observation", {})
-                legacy_intent = {key: value for key, value in intent.items() if key != "effect_scope"}
-                same_legacy_intent = bool(operation and (operation.get("intent") == intent or (
-                    "effect_scope" not in operation.get("intent", {}) and operation.get("intent") == legacy_intent)))
-                legacy = bool(same_legacy_intent
-                              and operation.get("task_id") == task_id and operation.get("stage_id") == declared_stage["id"]
-                              and "action_hash" not in observation and "observing_workspace_id" not in observation)
-                observer_task = observation.get("observing_task_id", task_id if legacy else None)
-                bound = (observation.get("action_hash") == hash_value(action)
-                         and observation.get("observing_workspace_id") == self.store.workspace_id)
-                try:
-                    same_root = bool(observer_task and ledger.root_task_id(observer_task) == ledger.root_task_id(task_id))
-                except ValueError:
-                    same_root = False
-                if not operation or not (legacy or bound) or not same_root:
-                    extra.append("Action evidence is missing or stale: " + action["id"])
-                else:
-                    if "access" in action:
-                        extra.extend(access_blockers(action["access"], observation.get("access"), "action-" + action["id"]))
-                    if operation.get("state") != "APPLIED" or observation.get("exists") is not True:
-                        extra.append("Action postcondition is not established: " + action["id"])
-                    try:
-                        path, expected_hash = observation["proof_ref"].rsplit("#sha256=", 1)
-                        path = logical_path(path)
-                        required = self.store.root / "tasks" / observer_task / "actions" / operation["action_id"]
-                        if (not path.is_relative_to(required.resolve())
-                                or hashlib.sha256(state_io(path).read_bytes()).hexdigest() != expected_hash):
-                            raise ValueError("Invalid observation proof")
-                    except (KeyError, ValueError, OSError, TypeError):
-                        extra.append("Action observation proof is missing or invalid: " + action["id"])
+        extra.extend(self._operation_blockers(task, stage_id, access_blockers))
         if verification_context_hashes(self.store, task["contract"], task_id, stage_id) != current["verification_context_sha256s"]:
             extra.append("Action verification context changed during gate")
         if extra:

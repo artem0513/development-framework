@@ -348,12 +348,14 @@ def private_exclude(project, owned, folders=(), wholes=()):
     prefix = project.relative_to(top).as_posix()
     prefix = '' if prefix == '.' else prefix + '/'
     relative = sorted({Path(path).resolve().relative_to(top).as_posix() for path in owned})
+    folders = [prefix + folder for folder in folders]
+    wholes = [prefix + whole for whole in wholes]
     clash = [path for path in relative if fold(path) in tracked]
+    clash += [name for path, name in tracked.items() if path.startswith(tuple(fold(whole) + '/' for whole in wholes))
+              and name not in clash]
     if clash:
         raise ValueError('Private installation refuses files already tracked by Git (nothing was changed); '
                          'remove them from the repository first: ' + ', '.join(clash[:10]))
-    folders = [prefix + folder for folder in folders]
-    wholes = [prefix + whole for whole in wholes]
     samples = {}
     for path in relative:
         samples.setdefault(_exclude_pattern(path, folders, wholes), path)
@@ -441,6 +443,9 @@ PRIVATE_RULE = (' This framework is the owner\'s private local tool: its skills,
 CODEX_OVERRIDE_RULE = (' This local AGENTS.override.md replaces AGENTS.md for Codex; read and follow this directory\'s '
                        'AGENTS.md as the project\'s own instructions.')
 # Always loaded, so it also reaches read-only investigations and subagents that never open the skill.
+LOOK_FIRST_RULE = ('Before you ask, recommend, build or say that something cannot be done, search how the project already handles that '
+                   'need and open what you find. Before handing over, reread your whole diff and remove what already exists elsewhere '
+                   'or nothing needs. Where there is a Skill tool, load the skill with it, and again after a compaction. ')
 SOURCE_FIRST_RULE = ('When you investigate a fault or recommend a fix, also as a subagent or for a quick fix: read how the '
                      'callee/source already handles the same condition (sibling paths, fallbacks) and recommend fixing it there; '
                      'treat a lead\'s suggested fix as a hypothesis. No consumer-side retry, wait, timeout or compensation as the '
@@ -451,7 +456,8 @@ FAILURE_DECISION_RULE = ('Hold a patch that depends on an unresolved owner decis
                          "contract to change (a ticket asking for one flow's behaviour does not): name those callers and "
                          'the options with their trade-offs, the fix at the source among them. Only when the change itself can '
                          'raise a new error after a write commits, check what persisted and what retry does; a new edge '
-                         'case the ticket did not mention goes to the owner as a question. A similar call elsewhere does not '
+                         'case the ticket did not mention goes to the owner as a question, unless neighbouring code in the same flow '
+                         'already answers it: follow that and report it. A similar call elsewhere does not '
                          'authorize a new failure in this flow. For a failure this change introduces, unless the flow has an '
                          'agreed failure policy, give the owner the options and hold the dependent diff. An inaccessible source does not justify guessing '
                          'a correction to money, permissions or stored data. If two interpretations fit the same input, '
@@ -510,7 +516,7 @@ def _routing(skill_root, project_local=False, private=False, codex_override=Fals
             'Keep the original chat as lead, process its durable ase events inbox and return results through available native tools. '
             'For software, plan the requirement scenarios and the failure modes the change introduces, and require current independent test adequacy alongside acceptance/review. '
             'Distinguish retrievable facts from owner-only decisions; ask only for a material remaining gap, with checked evidence and a concise hypothesis/recommendation. '
-            + SOURCE_FIRST_RULE + FAILURE_DECISION_RULE + OUT_OF_SCOPE_RULE + HELPER_RULE +
+            + LOOK_FIRST_RULE + SOURCE_FIRST_RULE + FAILURE_DECISION_RULE + OUT_OF_SCOPE_RULE + HELPER_RULE +
             'Independent acceptance and review plus the evidence gate are required for verified completion.'
             + (' Use this project\'s .devframework/bin/ase.ps1 (PowerShell) or .devframework/bin/ase (shell) '
                'for framework commands; .devframework/config.toml selects project-local configuration and '
@@ -683,7 +689,7 @@ def installed_commit(manifest):
     return recorded(manifest.get('runtime_home'))
 
 
-def post_update_check(manifest, previous_commit):
+def post_update_check(manifest, previous_commit, run_tests=True):
     """Run the self-check on what was just installed; a failing check means the update is incomplete."""
     from ase import doctor
     try:
@@ -691,7 +697,7 @@ def post_update_check(manifest, previous_commit):
         source, note = doctor.vouching_source(ROOT, manifest.get('framework_commit'), manifest.get('framework_dirty'))
         return doctor.run(home=Path(manifest['runtime_home']), package_root=Path(manifest['runtime']),
                           source_root=source, source_note=note, project=manifest.get('project'),
-                          previous_commit=previous_commit)
+                          previous_commit=previous_commit, run_tests=run_tests)
     except Exception as error:  # The install is already written: report it as incomplete, never crash.
         return doctor.failed_report(previous_commit, manifest.get('framework_commit'), error)
 
