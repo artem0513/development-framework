@@ -55,6 +55,15 @@ class RunnerCancellationTests(TransportFixture):
         self.assertLess(outcome["receipt"]["duration_seconds"], 5)
 
 
+def ready(test, name, **changes):
+    c = {**contract(name), **changes}
+    c["unknowns"], c["stages"] = [], c["stages"][:1]
+    task = test.tasks.create(c)
+    task = test.tasks.propose(task["task_id"], {"summary": "Create guide", "stage_ids": ["draft"]}, expected_revision=task["revision"])
+    test.tasks.approve(task["task_id"], proposal_hash=task["proposal_hash"], user_message_ref="test:authorized", approved_stage_ids=["draft"])
+    record_discovery(test.store, task["task_id"], discover_capabilities(test.store.project, scope={"resources": ["."]}, backend_config={}), expected_revision=0)
+
+
 class StopTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="ase-stop-")
@@ -66,12 +75,7 @@ class StopTests(unittest.TestCase):
         self.store = Store(self.repo, self.home)
         self.addCleanup(self.store.close)
         self.tasks = TaskService(self.store)
-        c = contract("stop-task")
-        c["unknowns"], c["stages"] = [], c["stages"][:1]
-        task = self.tasks.create(c)
-        task = self.tasks.propose(task["task_id"], {"summary": "Create guide", "stage_ids": ["draft"]}, expected_revision=task["revision"])
-        self.tasks.approve(task["task_id"], proposal_hash=task["proposal_hash"], user_message_ref="test:authorized", approved_stage_ids=["draft"])
-        record_discovery(self.store, task["task_id"], discover_capabilities(self.store.project, scope={"resources": ["."]}, backend_config={}), expected_revision=0)
+        ready(self, "stop-task")
         self.controller = WorkflowController(self.store)
 
     def test_idle_stop_is_atomic_dated_idempotent_closure(self):
@@ -86,6 +90,15 @@ class StopTests(unittest.TestCase):
         self.controller.request_stop("stop-task", reason="Finish today")
         self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], count)
         self.assertEqual(Journal(self.store).context()["revision"], context["revision"])
+
+    def test_a_task_with_a_long_request_runs_and_stops(self):
+        ready(self, "long-task", request=("Order flow. " * 400)[:3981] + " password: abcdefg" + " Order flow." * 1000)
+        with patch.object(self.controller, "_run", return_value={"status": "BLOCKED", "blocked_reasons": ["Not yet"]}):
+            self.assertEqual(self.controller.run("long-task")["closure"]["finish_reason"], "blocked")
+        self.assertIsNone(read_record(self.store.db, "active_workflow", "long-task")["payload"])
+        self.assertEqual(self.controller.request_stop("long-task", reason="Finish today")["state"], "PAUSED")
+        saved = Journal(self.store).context()["payload"]["summary"]
+        self.assertTrue(saved.startswith("Order flow. ") and saved.endswith("…"), saved[-20:])
 
     def test_failed_stop_closure_rolls_back_flag_and_task(self):
         with patch("ase.journal.Journal.finish_session", side_effect=ValueError("fixture closure fault")):

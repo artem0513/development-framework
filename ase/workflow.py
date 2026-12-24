@@ -744,7 +744,7 @@ class WorkflowController:
             revision = db.execute("SELECT COALESCE(MAX(revision),0) FROM checkpoints WHERE task_id=?", (task_id,)).fetchone()[0]
             closure = journal.finish_session(task_id, session_id, {"finish_reason": "paused",
                 "summary": "Pause requested: " + reason, "next_action": next_action,
-                "context": {"summary": task["contract"]["request"], "limitations": ["This closure saves the stop request; a running owner records its actual settled outcome separately"]},
+                "context": {"summary": journal.request_summary(task), "limitations": ["This closure saves the stop request; a running owner records its actual settled outcome separately"]},
                 "events": [{"kind": "pause", "summary": reason, "next_action": next_action}],
                 "blockers": [{"id": "execution-blocker", "reason": "Paused by request: " + reason, "next_probe": next_action}]},
                 closure_key=session_id + ":closure", expected_revision=revision, expected_context_revision=journal.context()["revision"])
@@ -777,7 +777,7 @@ class WorkflowController:
             revision = self.store.db.execute("SELECT COALESCE(MAX(revision),0) FROM checkpoints WHERE task_id=?", (previous["task_id"],)).fetchone()[0]
             journal.finish_session(previous["task_id"], previous["session_id"], {"finish_reason": "interrupted",
                 "summary": "Previous coordinator ended without a closure", "next_action": "Reconcile actual effects and resume approved work",
-                "context": {"summary": previous_task["contract"]["request"][:4000]}}, closure_key=previous["session_id"] + ":recovered",
+                "context": {"summary": journal.request_summary(previous_task)}}, closure_key=previous["session_id"] + ":recovered",
                 expected_revision=revision, expected_context_revision=journal.context()["revision"])
 
     def cancel(self, task_id, *, reason, user_message_ref):
@@ -1383,7 +1383,7 @@ class WorkflowController:
             next_action = "Inspect the reported blockers and reconcile actual effects before you resume"
         closure = journal.finish_session(task_id, session_id, {"finish_reason": reason, "summary": summary,
             "next_action": next_action,
-            "context": {"summary": task["contract"]["request"], "limitations": ["Dated task context is retained alongside other tasks; verify current sources before reuse"]},
+            "context": {"summary": journal.request_summary(task), "limitations": ["Dated task context is retained alongside other tasks; verify current sources before reuse"]},
             "remaining": remaining, "workflow_outcome": verdict["status"], "events": resolved,
             "blockers": [] if reason in {'completed', 'awaiting_lead_review', 'superseded'} else [{"id": "execution-blocker", "reason": summary, "next_probe": "Inspect current gate and stage state before resume"}]},
             closure_key=session_id + ":finish", expected_revision=checkpoint_revision, expected_context_revision=journal.context()["revision"])

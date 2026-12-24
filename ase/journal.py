@@ -24,6 +24,7 @@ FINISH_STATES = {"completed": "COMPLETED", "awaiting_approval": "AWAITING_APPROV
 EVENT_KINDS = {"work_started", "work_completed", "stage_result", "check", "decision", "blocker_opened",
                "blocker_resolved", "pause", "session_finished", "correction", "committed", "published", "deployed", "merged"}
 PROVEN_KINDS = {"check", "committed", "published", "deployed", "merged"}
+CONTEXT_SUMMARY_LIMIT = 4000
 
 
 @contextmanager
@@ -79,7 +80,7 @@ def _blocker(value):
 def _context(value):
     if not isinstance(value, dict) or set(value) - {"summary", "decisions", "source_refs", "limitations"}:
         raise ValueError("Unknown project context fields")
-    text(value.get("summary"), "context summary", limit=4000)
+    text(value.get("summary"), "context summary", limit=CONTEXT_SUMMARY_LIMIT)
     result = copy.deepcopy(value)
     for key in ("decisions", "source_refs", "limitations"):
         if key in result:
@@ -93,6 +94,11 @@ class Journal:
         self.tasks = TaskService(store)
         self.gate_provider = gate_provider
         self.repository = JournalRepository(store)
+
+    @staticmethod
+    def request_summary(task):
+        request = task["contract"]["request"]
+        return request if len(request) <= CONTEXT_SUMMARY_LIMIT else request[:CONTEXT_SUMMARY_LIMIT - 2] + " …"
 
     def _event_row(self, event_key):
         return self.repository.event(event_key)

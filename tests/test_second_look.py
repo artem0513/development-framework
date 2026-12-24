@@ -63,8 +63,8 @@ class SessionCase(unittest.TestCase):
         self.asked = asked.call_count
         return json.loads(out.getvalue()) if out.getvalue() else None
 
-    def prompt(self):
-        return self.run_hook('UserPromptSubmit', prompt='Go on')
+    def prompt(self, **event):
+        return self.run_hook('UserPromptSubmit', prompt='Go on', **event)
 
     def stop(self, message='The change is in.', kinds=(), **event):
         return self.run_hook('Stop', kinds, last_assistant_message=message, **event)
@@ -201,6 +201,44 @@ class NestedWorktreeTests(SessionCase):
         self.commit('later.py', CODE, self.nested)
         self.say(('Bash', {'command': 'python fix.py outputs/wt-prices'}))
         self.assertIn('later.py', self.stop()['reason'])
+
+    def test_a_script_edit_in_the_folder_the_session_works_in_counts(self):
+        for place in (self.repo / '.claude' / 'worktrees' / 'fees', self.base / 'shop-fix'):
+            with self.subTest(place=place.name):
+                self.git('worktree', 'add', '-q', '-b', place.name, str(place))
+                self.prompt(cwd=str(place))
+                self.commit('steps.py', CODE, place)
+                (place / 'other.py').write_text(CODE, encoding='utf-8')
+                self.assertIn('other.py, steps.py', self.stop(cwd=str(place))['reason'])
+                self.prompt(cwd=str(place))
+                self.commit('later.py', CODE, place)
+                self.assertIn('later.py', self.stop(cwd=str(self.repo))['reason'])
+
+    def test_work_committed_in_a_worktree_made_in_this_turn_counts(self):
+        place = self.repo / '.claude' / 'worktrees' / 'fees'
+        self.git('worktree', 'add', '-q', '-b', 'fees', str(place))
+        self.say(('Write', {'file_path': str(place / 'steps.py')}))
+        self.commit('steps.py', CODE, place)
+        self.assertIn('steps.py', self.stop(cwd=str(place))['reason'])
+
+    def test_what_lay_in_a_worktree_the_session_moved_to_is_not_the_bots(self):
+        place = self.base / 'shop-fix'
+        self.git('worktree', 'add', '-q', '-b', 'fix', str(place))
+        (place / 'neighbour.py').write_text(CODE, encoding='utf-8')
+        (self.repo / 'steps.py').write_text(CODE, encoding='utf-8')
+        self.assertNotIn('neighbour.py', self.stop(cwd=str(place))['reason'])
+        self.say(('Read', {'file_path': 'steps.py'}))
+        self.assertIsNone(self.stop(cwd=str(place)))
+        self.assertIsNone(self.stop(cwd=str(place)))
+
+    def test_a_script_edit_in_a_worktree_of_the_app_counts_when_a_command_names_it(self):
+        place = self.repo / '.claude' / 'worktrees' / 'fees'
+        self.git('worktree', 'add', '-q', '-b', 'fees', str(place))
+        self.prompt()
+        self.commit('steps.py', CODE, place)
+        self.assertIsNone(self.stop())
+        self.say(('Bash', {'command': 'python fix.py .claude/worktrees/fees'}))
+        self.assertIn('steps.py', self.stop()['reason'])
 
     def test_a_longer_word_does_not_name_a_worktree(self):
         self.commit('steps.py', CODE, self.nested)

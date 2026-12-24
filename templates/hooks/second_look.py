@@ -117,18 +117,19 @@ def git(folder, *args):
     return done.stdout.decode('utf-8', 'replace') if done.returncode == 0 else None
 
 
-def repositories(folder, edited=()):
-    found = {child.parent.resolve().as_posix() for depth in ('*/.git', '*/*/.git') for child in Path(folder).glob(depth)}
-    places = {place for place in (Path(folder), *(Path(name).parent for name in edited)) if place.is_dir()}
+def repositories(folder, stood, edited=()):
+    found = {child.parent.resolve().as_posix() for depth in ('*/.git', '*/*/.git', '.claude/worktrees/*/.git')
+             for child in Path(folder).glob(depth)}
+    places = {place for place in (Path(folder), *map(Path, filter(None, stood)), *(Path(name).parent for name in edited)) if place.is_dir()}
     found.update(Path(top.strip()).resolve().as_posix() for top in (git(place, 'rev-parse', '--show-toplevel') for place in places) if top)
     return sorted(found)
 
 
-def worked_in(folder, event, blocks):
-    tops = repositories(folder, edited_files(blocks))
+def worked_in(folder, stood, blocks):
+    tops = repositories(folder, stood, edited_files(blocks))
     if not (Path(folder) / '.git').exists():
         return tops
-    used = json.dumps([event.get('cwd'), *(block.get('input') for block in blocks if block.get('type') == 'tool_use')], ensure_ascii=False)
+    used = json.dumps([*stood, *(block.get('input') for block in blocks if block.get('type') == 'tool_use')], ensure_ascii=False)
     return [top for top in tops if top == Path(folder).resolve().as_posix()
             or re.search(rf'(?<![\w.-]){re.escape(Path(top).name)}(?![\w.-])', used, re.IGNORECASE)]
 
@@ -144,7 +145,7 @@ def head(top):
 def own_commits(top, start, now, since):
     if start == now:
         return []
-    listed = git(top, 'log', '--no-merges', '--format=%H %at', (start + '..' if start else '') + now) or ''
+    listed = git(top, 'log', '--no-merges', f'--since={since}', '--format=%H %at', (start + '..' if start else '') + now) or ''
     return [sha for sha, written in (line.split() for line in listed.splitlines()) if int(written) >= since][:MOST_COMMITS]
 
 
@@ -181,19 +182,18 @@ def marks(lines):
     return [hashlib.sha256(line.strip().encode('utf-8')).hexdigest()[:8] for line in lines if line.strip()]
 
 
-def look_at(top, known, edited):
-    entry = known.get(top) or {'start': head(top), 'at': int(time.time())}
+def look_at(top, known):
+    entry = known.get(top) or {'start': '' if known else head(top),
+                               'at': min((other['at'] for other in known.values()), default=int(time.time()))}
     added = change(top, entry['start'], entry['at'])
     if added is None:
         return None
-    mine = {Path(name).resolve().as_posix() for name in edited or ()}
-    return {'start': entry['start'], 'at': entry['at'], 'files': {name: marks(lines) for name, lines in added.items()
-                                                                 if edited is None or top in known or f'{top}/{name}' in mine}}
+    return {'start': entry['start'], 'at': entry['at'], 'files': {name: marks(lines) for name, lines in added.items()}}
 
 
-def snapshot(tops, known, edited=None):
+def snapshot(tops, known):
     with ThreadPoolExecutor(GIT_WORKERS) as pool:
-        found = list(pool.map(lambda top: look_at(top, known, edited), tops))
+        found = list(pool.map(lambda top: look_at(top, known), tops))
     return {top: entry for top, entry in zip(tops, found) if entry is not None}
 
 
@@ -284,8 +284,9 @@ def start_turn(event, repo, state):
     transcript = event.get('transcript_path')
     before = state.get('before') if state.get('deferred') else None
     turn = size_of(transcript)
-    state.update(turn=turn, since=state.get('since', state['turn']) if before else turn, marks=[], rounds=0, looked=0, asked=False,
-                 insisted=False, before=before or snapshot(repositories(repo), {}))
+    stood = [*(state.get('stood', []) if before else []), event.get('cwd')]
+    state.update(turn=turn, stood=stood, since=state.get('since', state['turn']) if before else turn, marks=[], rounds=0, looked=0, asked=False,
+                 insisted=False, before=before or snapshot(repositories(repo, stood), {}))
     return {'hookSpecificOutput': {'hookEventName': 'UserPromptSubmit', 'additionalContext': BEFORE}}
 
 
@@ -305,9 +306,12 @@ def question_tool(event, state):
 
 
 def code_pass(event, repo, state):
-    before = state.get('before') or {}
+    before = state.setdefault('before', {})
     blocks = rows(event.get('transcript_path'), state.get('since', state['turn']))
-    now = {**before, **snapshot(worked_in(repo, event, blocks), before, edited_files(blocks))}
+    now = {**before, **snapshot(worked_in(repo, [*state.get('stood', []), event.get('cwd')], blocks), before)}
+    mine = {Path(name).resolve().as_posix() for name in edited_files(blocks)}
+    for top in now.keys() - before.keys():
+        before[top] = {**now[top], 'files': {name: lines for name, lines in now[top]['files'].items() if f'{top}/{name}' not in mine}}
     files, size = differences(before, now)
     if not files or (size < SMALLEST_CHANGE and not state.get('rounds')):
         return None
