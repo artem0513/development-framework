@@ -815,10 +815,7 @@ def _markup(text, spans, options):
 def task_blockers(store, task, baseline, source):
     from .justification import changed_texts
     if baseline is None:
-        from ..tasks import matching_approval_baseline
-        baseline = matching_approval_baseline(store, task['task_id'], task['contract'])
-        if baseline is None:
-            return [], ['comments not checked: the task has no source baseline yet']
+        return [], ['comments not checked: the task has no source baseline yet']
     patterns, reasons = _project_patterns(store.repo)
     files, unreadable = changed_texts(store, baseline, source)
     violations, limits = added([(path, before, after) for path, (before, after) in files.items()], patterns)

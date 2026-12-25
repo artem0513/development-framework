@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -110,7 +111,6 @@ class CanonicalTestRunnerTests(unittest.TestCase):
         self.assertNotIn("FAIL test_temp.py", result.stdout)
         self.assertIn("Ran 5 tests", result.stdout)
         self.assertIn("FAILED (3 failing)", result.stdout)
-        self.assertEqual(len(list((self.base / "logs").glob("group-*.log"))), 4)
         self.assertIn("group failure", "".join(
             path.read_text(encoding="utf-8") for path in (self.base / "logs").glob("group-*.log")))
         durations = json.loads((self.base / "outputs" / "test-durations.json").read_text(encoding="utf-8"))
@@ -148,6 +148,11 @@ class CanonicalTestRunnerTests(unittest.TestCase):
                     process.stdout.close()
                 self.assertEqual(returncode, 0, output)
 
+    def launch_group(self, *names):
+        (self.base / "logs").mkdir(exist_ok=True)
+        return RUN_TESTS.launch_group(1, list(names), self.base / "tests", self.base / "logs",
+            RUN_TESTS.physical_temporary_root(), serial=True)
+
     def test_stale_group_summary_cannot_report_tests_that_never_ran(self):
         self.write_test("test_exit.py", " def test_exit(self): os._exit(0)\n")
         self.write_test("test_never.py", " def test_never(self): self.fail('never reached')\n")
@@ -155,19 +160,42 @@ class CanonicalTestRunnerTests(unittest.TestCase):
         stale = {"tests": 1, "failures": [], "errors": [], "skipped": 0, "unexpected_successes": [], "seconds": 0.1}
         (self.base / "logs" / "group-1.json").write_text(json.dumps(
             {"files": {"test_exit.py": stale, "test_never.py": stale}, "successful": True}), encoding="utf-8")
-        result = self.run_tests("--parallel=1", "--logs", "logs")
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("FAIL test_exit.py", result.stdout)
-        self.assertIn("FAIL test_never.py", result.stdout)
+        files = self.launch_group("test_exit.py", "test_never.py")["files"]
+        for name in ("test_exit.py", "test_never.py"):
+            self.assertEqual((files[name]["tests"], len(files[name]["errors"])), (0, 1))
 
     def test_group_tears_down_each_class_once_across_files(self):
         self.write_test("test_first.py", " closed = 0\n @classmethod\n def tearDownClass(cls):\n"
             "  cls.closed += 1\n  if cls.closed > 1: raise RuntimeError('class torn down twice')\n"
             " def test_one(self): pass\n")
         self.write_test("test_second.py", " def test_two(self): pass\n")
-        result = self.run_tests("--parallel", "1", "--logs", "logs")
-        self.assertEqual(result.returncode, 0, result.stdout + (self.base / "logs" / "group-1.log").read_text())
-        self.assertIn("Ran 2 tests", result.stdout)
+        group = self.launch_group("test_first.py", "test_second.py")
+        self.assertEqual(group["returncode"], 0, (self.base / "logs" / "group-1.log").read_text())
+        self.assertEqual([entry["tests"] for entry in group["files"].values()], [1, 1])
+
+    def test_a_slow_file_is_shared_out_and_no_test_is_lost_or_run_twice(self):
+        (self.base / "tests" / "test_slow.py").write_text("import unittest\nready = []\n"
+            "def setUpModule(): ready.append('module')\n"
+            "class Base(unittest.TestCase):\n"
+            " @classmethod\n def setUpClass(cls): cls.ready = [*ready, cls.__name__]\n"
+            " def tearDown(self): self.assertEqual(self.ready, ['module', type(self).__name__])\n"
+            + "".join(f"class Part{part}(Base):\n" + "".join(f" def test_{test}(self): pass\n" for test in range(4))
+                for part in range(3)), encoding="utf-8")
+        self.write_test("test_quick.py", " def test_one(self): pass\n")
+        durations = self.base / "outputs" / "test-durations.json"
+        durations.parent.mkdir()
+        durations.write_text(json.dumps({"test_slow.py": 90.0, "test_quick.py": 1.0}), encoding="utf-8")
+        result = self.run_tests("--parallel", "3", "--logs", "logs")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        ran = [re.findall(r"^test_\w+ \((\S+)\) \.\.\. ok$", log.read_text(encoding="utf-8"), re.MULTILINE)
+            for log in (self.base / "logs").glob("group-*.log")]
+        self.assertGreater(sum(any("test_slow" in name for name in group) for group in ran), 2)
+        self.assertEqual(sorted(name for group in ran for name in group), sorted(["test_quick.GroupTests.test_one",
+            *(f"test_slow.Part{part}.test_{test}" for part in range(3) for test in range(4))]))
+        self.assertRegex(result.stdout.splitlines()[-1], r"^Ran 13 tests in [\d.]+s across \d+ groups: OK$")
+        recorded = json.loads(durations.read_text(encoding="utf-8"))
+        self.assertEqual(set(recorded), {"test_slow.py", "test_quick.py"})
+        self.assertLess(recorded["test_slow.py"], 90)
 
     def test_parallel_success_and_serial_group_last(self):
         self.write_test("test_pass.py", " def test_one(self): pass\n")
@@ -184,17 +212,15 @@ class CanonicalTestRunnerTests(unittest.TestCase):
             for index in (1, 2)]
         self.assertEqual([sorted(summary["files"]) for summary in summaries], [["test_pass.py"], ["test_serial.py"]])
 
-    def test_groups_balance_recorded_durations_then_file_size(self):
-        for name, size in (("test_a.py", 100), ("test_b.py", 100), ("test_c.py", 100), ("test_d.py", 400)):
-            (self.base / "tests" / name).write_text("#" * size, encoding="utf-8")
+    def test_pieces_come_longest_first_by_recorded_duration_then_file_size(self):
+        for name, size in (("test_a.py", 100), ("test_b.py", 110), ("test_c.py", 400)):
+            (self.base / "tests" / name).write_text(" def test_x\n" * 3 + "#" * size, encoding="utf-8")
         paths = sorted((self.base / "tests").glob("test*.py"))
-        self.assertEqual(RUN_TESTS.balanced_groups(paths, 2, {}),
-            [["test_d.py"], ["test_a.py", "test_b.py", "test_c.py"]])
-        self.assertEqual(RUN_TESTS.balanced_groups(paths, 2, {"test_a.py": 9.0, "test_b.py": 1.0, "test_c.py": 1.0,
-            "test_d.py": 1.0}),
-            [["test_a.py"], ["test_b.py", "test_c.py", "test_d.py"]])
-        self.assertEqual(RUN_TESTS.balanced_groups(paths, 9, {}), [["test_d.py"], ["test_a.py"], ["test_b.py"],
-            ["test_c.py"]])
+        self.assertEqual(RUN_TESTS.pieces(paths, 1, {}), ["test_c.py:1/2", "test_c.py:2/2", "test_b.py", "test_a.py"])
+        self.assertEqual(RUN_TESTS.pieces(paths, 2, {"test_a.py": 1.0, "test_b.py": 2.0, "test_c.py": 3.0}),
+            ["test_c.py:1/2", "test_c.py:2/2", "test_a.py", "test_b.py:1/2", "test_b.py:2/2"])
+        self.assertEqual(RUN_TESTS.pieces(paths, 9, {"test_a.py": 0.0, "test_b.py": 0.0, "test_c.py": 60.0}),
+            ["test_c.py:1/3", "test_c.py:2/3", "test_c.py:3/3", "test_a.py", "test_b.py"])
 
     def test_serial_test_files_exist(self):
         tests = Path(__file__).resolve().parent

@@ -197,7 +197,7 @@ class ActionService:
             if reconciled["state"] == "ABSENT":
                 # A prior action or its observation may have changed a shared
                 # prerequisite since the stage's candidate was checked.
-                prerequisite_blockers, prerequisite_binding = context._revalidate_prerequisites(task, stage)
+                prerequisite_blockers, prerequisite_binding = context._revalidate_prerequisites(task, stage, fresh=True)
                 if prerequisite_blockers:
                     raise ValueError("; ".join(prerequisite_blockers))
                 action_source = source_snapshot(context.store, task["contract"], task_id=task_id)

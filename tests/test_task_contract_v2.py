@@ -287,7 +287,43 @@ class TaskContractTests(unittest.TestCase):
             Knowledge(self.store).record({**base, "topic": "fact " + str(number), "statement": "s" + str(number)})
         lines = Knowledge(self.store).about(["guide.md"])
         self.assertEqual((lines[0], len(lines), lines[-1]),
-                         ("2026-01-05 tone: Keep it formal", 6, "and 2 more: `ase knowledge-query`"))
+                         ("2026-01-05 tone: Keep it formal", 6, "and 2 more: `ase knowledge-query`, `ase restore TASK` for a task's answers"))
+
+    def test_an_answer_of_an_earlier_task_on_the_same_files_is_shown_with_the_plan(self):
+        from ase.knowledge import Knowledge
+        from ase.store import now
+
+        def task(name, resources, **unknown):
+            made = self.tasks.create({**contract(name), "scope": {"resources": resources, "effects": ["file_write"]},
+                                      "stages": [{"id": "draft", "acceptance_ids": ["AC1"], "depends_on": []}],
+                                      "unknowns": [{"id": "Q1", "statement": "Which separator?", **unknown}]})
+            return self.tasks.propose(name, {"summary": "Draft.", "stage_ids": ["draft"]}, expected_revision=made["revision"])
+        answered = {"status": "RESOLVED", "resolution": "semicolon, owner"}
+        self.assertNotIn("already_recorded", task("first", ["guide.md"], **answered))
+        task("elsewhere", ["notes.md"], status="RESOLVED", resolution="tab, owner")
+        task("open", ["guide.md"], checked="README.md names none", resolution="a comma, unless the owner says otherwise")
+        shown = task("next", ["guide.md"], status="RESOLVED", resolution="as before")["already_recorded"]
+        self.assertEqual(shown, [now()[:10] + " task first: Which separator? -> semicolon, owner"])
+        base = {"observed_at": "2026-01-05T10:00:00+00:00", "source_refs": ["owner:reply"], "scope": {"paths": ["guide.md"]}}
+        for number in range(4):
+            Knowledge(self.store).record({**base, "topic": "fact " + str(number), "statement": "f"})
+        Knowledge(self.store).record({**base, "topic": "tone", "statement": "formal", "kind": "user_decision"})
+        lines = Knowledge(self.store).about(["guide.md"], "next")
+        self.assertEqual((lines[0], lines[1], len(lines)), ("2026-01-05 tone: formal", *shown, 6))
+        self.assertTrue(lines[5].startswith("and 1 more"), lines[5])
+
+    def test_the_search_for_a_decision_skips_automatic_copies_of_requests(self):
+        from ase.knowledge import Knowledge
+        knowledge = Knowledge(self.store)
+        base = {"observed_at": "2026-01-05T10:00:00+00:00", "source_refs": ["owner:reply"]}
+        knowledge.record({**base, "topic": "separator", "statement": "Use a semicolon"})
+        for number in range(6):
+            knowledge.record({**base, "topic": "task-summary:t" + str(number), "kind": "task_summary",
+                              "statement": "Change the export separator for the monthly report file"})
+        found = knowledge.search("export separator report")
+        self.assertEqual(([claim["topic"] for claim in found["similar"]], found["searched"]), (["separator"], 1))
+        self.assertEqual([claim["topic"] for claim in knowledge.search()["claims"]], ["separator"])
+        self.assertEqual(len(knowledge.search("task-summary:t3")["claims"]), 1)
 
     def test_a_question_of_an_older_record_keeps_the_task_readable(self):
         from ase.state import read_record, write_record

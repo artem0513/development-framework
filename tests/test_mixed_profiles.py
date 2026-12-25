@@ -123,7 +123,7 @@ class MixedProfileTests(unittest.TestCase):
         for profile, allowed in (("research", True), ("infrastructure", False)):
             value = mixed_contract(profile)
             value["stages"][1]["profile"] = profile
-            value["sources"] = [{"id": "REQUEST", "locator": request}]
+            value["sources"] = [{"id": "TICKET", "locator": "the ticket"}]
             task = self.tasks.create(value)
             stages = [stage["id"] for stage in value["stages"]]
             task = self.tasks.propose(profile, {"summary": "Both parts", "stage_ids": stages}, expected_revision=task["revision"])

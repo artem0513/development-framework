@@ -25,12 +25,16 @@ LONG_ENOUGH = re.compile(r'(?:\W*\w){8}')
 STRING = re.compile(r'''("[^"\n]*"|'[^'\n]*')''')
 OWN_NAME = re.compile(r'(?<![.\w@])[a-z_]\w*(?!\w|\s*\()')
 NAME = re.compile(r'[A-Za-z_]\w+')
+IMPORT_OR_ITEM = re.compile(r'''(?:import|use|package|namespace)\s|from\s+\S+\s+import\b|(?:export\s.*|\}\s*)\bfrom\b|#include\b|'''
+                            r'''(?:global\s+)?using\s+(?:static\s+)?[\w.]+\s*(?:=[^(]*)?;|'''
+                            r'''(?:(?:(?:const|let|var|local)\s.*|\}\s*|\w+\s*)=\s*)?require\(\s*['"`]|[\w.'"/@-]+,?$''')
+PROJECT_FILE = re.compile(r'\.(?:\w*proj|props|targets|slnx)$', re.IGNORECASE)
 MARK = re.compile(r'''"([^"\n]{4,})"|'([^'\n]{4,})'|\b([A-Za-z_]\w*)\s*\(''')
 
 
 def searched(path):
     return _enum_source(path) and (language(path) is not None or unparsed(path)) and not (
-        NOT_PRODUCTION.search(path) or GENERATED_FILE.search(path))
+        NOT_PRODUCTION.search(path) or GENERATED_FILE.search(path) or PROJECT_FILE.search(path))
 
 
 def _names(line):
@@ -52,19 +56,30 @@ def _marks(line):
 
 def _new_lines(thing, hunk, lines):
     added = [number for tag, _, _, first, last in hunk['opcodes'] if tag != 'equal' for number in range(first, last)]
+    kept = {line.strip() for line in hunk['removed']}
+    if thing['kind'] == 'lines':
+        return [number for number in added if (line := lines[number].strip()) and line not in kept
+                and not IMPORT_OR_ITEM.match(line)]
     start = next((number for number in added if lines[number].strip()[:MAX_LINE_CHARACTERS] == thing['line']), None)
     if start is None:
         return []
     end = _block_end(lines, start)
-    kept = {line.strip() for line in hunk['removed']}
     return [number for number in added if start <= number < end and lines[number].strip() not in kept]
 
 
-def _home(lines, units, number):
-    around = [start for start, end in units if start <= number < end]
-    return around[-1] if around else next((
-        above for above in range(number - 1, -1, -1)
-        if re.search(r'\w', lines[above]) and _indent(lines[above]) < _indent(lines[number])), number)
+def _homes(lines, starts):
+    homes, outer, paragraph = [], [], 0
+    for number, line in enumerate(lines):
+        above = [start for start in outer if _indent(lines[start]) < _indent(line)]
+        homes.append(above[-1] if above else paragraph)
+        if re.search(r'\w', line):
+            outer = [*above, number]
+        elif not line.strip():
+            paragraph = number + 1
+    for start in starts:
+        end = _block_end(lines, start)
+        homes[start:end] = [start] * (end - start)
+    return homes
 
 
 def _telling(own, numbers):
@@ -75,6 +90,8 @@ def _repeats(thing, own, found, usual):
     repeated = {number for number, marks in found.items() if any(kind == 'line' for kind, _ in marks)}
     if len(repeated | usual) >= max(COPIED_LINES, len(own) / 2) and _telling(own, repeated | usual):
         repeated |= usual
+    if thing['kind'] == 'lines' and len(repeated) < COPIED_LINES:
+        return 0
     covered = (len(repeated) + sum(len(marks) / sum(kind != 'line' for kind, _ in own[number][1])
                                    for number, marks in found.items() if number not in repeated)) / len(own)
     if not repeated:
@@ -129,6 +146,7 @@ def _look_up(lines, wanted, names, patterns):
 
 
 def existing_code(things, hunks, texts, patterns):
+    things = [*things, *({'hunk': hunk['id'], 'kind': 'lines', 'line': ''} for hunk in hunks)]
     lines = {path: text.splitlines() for path, text in texts.items() if searched(path)}
     commented = lru_cache(None)(lambda path: comment_only_lines(path, texts[path]))
     own_lines = _own_lines(things, hunks, lines, patterns, commented)
@@ -136,46 +154,61 @@ def existing_code(things, hunks, texts, patterns):
              for name in _definitions(patterns['definitions'], [things[index]['line']])}
     places, definitions = _look_up(lines, {mark for _, _, own in own_lines.values() for _, marks in own.values()
                                            for mark in marks}, names.values(), patterns)
-    units, reported, result = {}, set(), [dict(thing) for thing in things]
-
-    def home_of(path, number):
-        if path not in units:
-            starts, _ = _openings(lines[path], patterns['definitions'])
-            units[path] = [(start, _block_end(lines[path], start)) for start in starts]
-        return path, _home(lines[path], units[path], number)
+    homes_in = lru_cache(None)(lambda path: _homes(lines[path], _openings(
+        [line.strip() if line.endswith(('{', '(', '=>')) else line for line in lines[path]], patterns['definitions'])[0]))
+    listed, result = {}, [dict(thing) for thing in things]
 
     for index, (path, numbers, own) in own_lines.items():
-        homes = defaultdict(lambda: (defaultdict(set), set(), set()))
-        around = home_of(path, numbers[0]) if own else None
+        homes = defaultdict(lambda: (defaultdict(set), set(), set(), set()))
+        numbers = set(numbers)
+        spots = {mark: [spot for spot in places[mark] if spot[0] != path or spot[1] not in numbers]
+                 for mark in set().union(*(marks for _, marks in own.values()))}
         for number, (_, marks) in own.items():
+            around = path, homes_in(path)[number]
             for mark in marks:
-                spots = [spot for spot in places[mark] if spot[0] != path or spot[1] not in numbers]
-                rare = len(spots) <= IDIOM_PLACES
-                for other, at in spots if rare or mark[0] == 'line' and len(spots) <= COPY_PLACES else ():
-                    home = home_of(other, at)
+                rare = len(spots[mark]) <= IDIOM_PLACES
+                for other, at in spots[mark] if rare or mark[0] == 'line' and len(spots[mark]) <= COPY_PLACES else ():
+                    home = other, homes_in(other)[at]
                     if home != around and lines[other][at].strip() not in commented(other):
-                        found, usual, matched = homes[home]
+                        found, usual, matched, copies = homes[home]
+                        copies.add(around)
                         if rare:
                             found[number].add(mark)
                         else:
                             usual.add(number)
                         matched.add(at)
-        ranked = sorted((-score, home, matched) for home, (found, usual, matched) in homes.items()
-                        if (home, around) not in reported and (score := _repeats(things[index], own, found, usual)))[:MAX_HITS]
-        reported.update((around, home) for _, home, _ in ranked)
-        if ranked:
-            result[index]['hits'] = [{'at': other + ':' + str(home + 1), 'excerpt': [
-                str(at + 1) + ': ' + lines[other][at].strip()[:MAX_LINE_CHARACTERS]
-                for at in sorted({home, *matched})[:EXCERPT_LINES]]} for _, (other, home), matched in ranked]
+        hits = []
+        for _, home in sorted((-score, home) for home, (found, usual, *_) in homes.items()
+                              if (score := _repeats(things[index], own, found, usual))):
+            *_, matched, copies = homes[home]
+            again = [listed[copy, home] for copy in copies if (copy, home) in listed]
+            shown = set().union(*again)
+            block = things[index]['kind'] == 'lines' and shown and len(matched - shown) >= COPIED_LINES
+            if len(again) == len(copies) and not block:
+                for earlier in filter(None, again):
+                    earlier |= {*sorted(matched - earlier)[:max(0, EXCERPT_LINES - 1 - len(earlier))]}
+            elif len(hits) < MAX_HITS:
+                hits.append((home, matched - shown if block else matched))
+                for copy in copies:
+                    listed[copy, home] = matched | shown if block else matched
+                    listed.setdefault((home, copy), set())
+        if hits:
+            if things[index]['kind'] == 'lines':
+                found, usual, *_ = homes[hits[0][0]]
+                result[index]['line'] = own[min({*found, *usual})][0][:MAX_LINE_CHARACTERS]
+            result[index]['hits'] = hits
         similar = _similar(names[index], definitions, path) if index in names else []
         if similar:
             result[index]['similar_names'] = similar
-    return result
+    for thing in result:
+        if 'hits' in thing:
+            thing['hits'] = [{'at': other + ':' + str(home + 1), 'excerpt': [
+                str(at + 1) + ': ' + lines[other][at].strip()[:MAX_LINE_CHARACTERS]
+                for at in sorted({home, *matched})[:EXCERPT_LINES]]} for (other, home), matched in thing['hits']]
+    return [thing for thing in result if thing['line']]
 
 
 def things_with_hits(root, hunks, paths, patterns):
     things, totals = count(hunks, patterns)
-    if not things:
-        return [], None
-    texts = read_corpus(root, filter(searched, sorted(paths))).texts
+    texts = (read_corpus(root, filter(searched, sorted(paths))).texts if any(searched(hunk['path']) for hunk in hunks) else {})
     return existing_code(things, hunks, texts, patterns), cut(things, totals)

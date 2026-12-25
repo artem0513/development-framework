@@ -252,6 +252,29 @@ class PolicyRequestTests(unittest.TestCase):
                 self.assertIn('documented contract prescribes them', design)
                 self.assertIn("callee's implementation and its sibling paths", design)
 
+    def test_a_session_gets_the_rules_of_its_own_purpose_and_an_unknown_purpose_gets_them_all(self):
+        from ase.review import blind, justification_sessions
+        from ase.runtime_policy import ROLE_FILES, bind_policy, current_policy, validate_policy
+        controller = WorkflowController(self.store)
+        design = {'solution-design.md', 'solution-calibration.md'}
+        for purpose, expected in ((blind.PURPOSE, {'SKILL.md', 'evidence-decisions.md', *design}),
+                                  ('test_adequacy', {'test-adequacy.md', 'evidence-decisions.md', 'profile-evidence.md',
+                                                     'solution-design.md'}),
+                                  *((purpose, design) for purpose in justification_sessions.PURPOSES),
+                                  ('another_purpose', {Path(path).name for path in ROLE_FILES['review']}),
+                                  (None, {Path(path).name for path in ROLE_FILES['review']})):
+            with self.subTest(purpose=purpose):
+                handoff = {'stage_id': 'draft', **({'purpose': purpose} if purpose else {})}
+                request = controller._request('policy-task', 'review', REVIEW_SCHEMA, handoff)
+                self.assertEqual({Path(row['path']).name for row in request['handoff']['runtime_policy']['files']}, expected)
+                self.assertTrue(validate_policy(request)['policy_current'])
+                self.assertEqual(bind_policy({**request, 'handoff': handoff})['handoff']['runtime_policy'],
+                                 request['handoff']['runtime_policy'])
+        request['handoff']['runtime_policy'] = current_policy('review', 'test_adequacy')
+        with self.assertRaisesRegex(ValueError, 'differs from the trusted package'):
+            validate_policy(request)
+        self.assertEqual(current_policy('ac', 'test_adequacy'), current_policy('ac'))
+
     def test_code_placement_and_owner_decisions_reach_the_closed_role_prompts(self):
         controller = WorkflowController(self.store)
         for role, schema in [('implementation', EDIT_SCHEMA), ('review', REVIEW_SCHEMA)]:

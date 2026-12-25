@@ -99,23 +99,23 @@ class DoctorTests(unittest.TestCase):
         return [row["name"] for row in report["checks"] if row["status"] == status]
 
     def test_consistent_package_passes_and_a_stale_policy_file_fails(self):
-        report = doctor.run(package_root=self.package, run_tests=False, project=self.base, state_home=self.base / "state")
+        report = doctor.run(package_root=self.package, project=self.base, state_home=self.base / "state")
         self.assertEqual(report["status"], "COMPLETE", report)
         self.assertTrue(report["checks"][-1]["details"][0].endswith("no project state yet: nothing to list"))
         # Without a project every project registered in the state home is read (none here).
-        shared = doctor.run(package_root=self.package, run_tests=False, state_home=self.base / "state")
+        shared = doctor.run(package_root=self.package, state_home=self.base / "state")
         self.assertEqual(shared["status"], "COMPLETE", shared)
         self.assertIn("0 project(s) read", shared["checks"][-1]["details"][-1])
         policy = self.package / doctor.POLICY
         policy.write_bytes(policy.read_bytes().replace(b"Order", b"Ordre", 1))
-        report = doctor.run(package_root=self.package, previous_commit="f" * 40, run_tests=False, project=self.base,
+        report = doctor.run(package_root=self.package, previous_commit="f" * 40, project=self.base,
                             state_home=self.base / "state")
         self.assertEqual(report["status"], "INCOMPLETE")
         self.assertEqual(report["failing"], ["runtime policy matches the skill text"])
         self.assertIn("Framework update fffffff ->", doctor.text(report))
         self.assertIn("not complete", doctor.text(report))
 
-    def test_mirrors_installed_files_and_unavailable_source(self):
+    def test_mirrors_and_installed_files(self):
         mirror = self.base / "project/.agents/skills"
         shutil.copytree(self.package / "skills", mirror)
         (mirror / "own-project-skill").mkdir()  # The project's own skill is not compared.
@@ -128,20 +128,17 @@ class DoctorTests(unittest.TestCase):
                   "owned_files": [{"path": str(installed), "sha256": doctor._sha(installed)},
                                   {"path": str(home / "AGENTS.md"), "sha256": "0" * 64}]}
         (home / doctor.INSTALLATION).write_text(json.dumps(record), encoding="utf-8")
-        report = doctor.run(home=home, package_root=self.package, state_home=self.base / "state", run_tests=True)
-        # Owner-editable files outside the framework copies are not judged; tests need the source.
-        self.assertEqual(report["status"], "UNVERIFIED", report)
+        report = doctor.run(home=home, package_root=self.package, state_home=self.base / "state")
+        self.assertEqual(report["status"], "COMPLETE", report)
         self.assertEqual(report["new_commit"], "1" * 40)
-        self.assertEqual(sorted(report["unavailable"]), ["public-content generic checks pass",
-                                                         "review-quality fixture tests pass"])
         (mirror / "quality-gate/SKILL.md").write_text("edited\n", encoding="utf-8")
         installed.write_text("partial\n", encoding="utf-8")
-        report = doctor.run(home=home, package_root=self.package, state_home=self.base / "state", run_tests=False)
+        report = doctor.run(home=home, package_root=self.package, state_home=self.base / "state")
         self.assertEqual(report["status"], "INCOMPLETE")
         record["framework_dirty"] = True
         (home / doctor.INSTALLATION).write_text(json.dumps(record), encoding="utf-8")
         self.assertIn("installed from a clean framework commit",
-                      doctor.run(home=home, package_root=self.package, state_home=self.base / "state", run_tests=False)["unavailable"])
+                      doctor.run(home=home, package_root=self.package, state_home=self.base / "state")["unavailable"])
         self.assertEqual(sorted(report["failing"]), ["installed files match the install manifest",
                                                      "skill mirrors are identical"])
 
@@ -173,24 +170,38 @@ class DoctorTests(unittest.TestCase):
             # Uncommitted edits at the same commit were never installed: the source cannot vouch.
             (source / "a.txt").write_text("edited", encoding="utf-8")
             edited = inputs()
+            self.assertEqual((edited["source_root"], edited["source_note"]), (None, None))
+            # A checkout named on the command line is held to the same rule.
+            edited = inputs(explicit=source)
             self.assertIsNone(edited["source_root"])
             self.assertIn("uncommitted changes", edited["source_note"])
-            # A checkout named on the command line is held to the same rule.
-            self.assertIsNone(inputs(explicit=source)["source_root"])
-            report = doctor.run(home=home, package_root=self.package, run_tests=True, source_root=None,
+            report = doctor.run(home=home, package_root=self.package, source_root=None,
                                 source_note=edited["source_note"], state_home=self.base / "state")
-            self.assertEqual(report["status"], "UNVERIFIED")  # never COMPLETE without the source checks
-            self.assertIn("review-quality fixture tests pass", report["unavailable"])
+            self.assertEqual(report["status"], "UNVERIFIED")
+            self.assertIn("installed policy is the source policy", report["unavailable"])
             (source / "a.txt").write_text("one", encoding="utf-8")
             record["framework_dirty"] = True  # Installed from uncommitted changes: no checkout describes it.
             self.assertIsNone(inputs()["source_root"])
             record["framework_dirty"] = None  # An install recorded before this field existed.
-            self.assertIn("not recorded", inputs()["source_note"])
+            self.assertIn("not recorded", inputs(explicit=source)["source_note"])
             self.assertEqual(inputs(explicit=source)["source_root"], None)
             record["framework_dirty"] = False
             self.assertEqual(inputs(explicit=source)["source_root"], source.resolve())
             record["framework_dirty"], record["framework_commit"] = False, "0" * 40  # The source moved on.
-            self.assertIn("no longer at the installed commit", inputs()["source_note"])
+            self.assertIn("no longer at the installed commit", inputs(explicit=source)["source_note"])
+
+    def test_the_self_check_starts_no_test_of_the_framework(self):
+        source, marker = self.base / "source", self.base / "started"
+        started = f"from pathlib import Path\nPath({str(marker)!r}).write_text('started')\n"
+        for name in ("tests/test_production_reasoning_scenarios.py", "scripts/check_public_content.py"):
+            (source / name).parent.mkdir(parents=True)
+            (source / name).write_text(started, encoding="utf-8")
+        (source / ".git").mkdir()
+        shutil.copytree(self.package / "ase", source / "ase")
+        report = doctor.run(package_root=self.package, source_root=source, project=self.base, state_home=self.base / "state")
+        self.assertFalse(marker.exists())
+        self.assertEqual(report["status"], "COMPLETE", report)
+        self.assertIsNotNone(parser().parse_args(["doctor", "--skip-tests"]))
 
     def test_a_self_check_that_cannot_finish_reports_incomplete_and_the_install_result(self):
         from scripts import install as installer
@@ -271,41 +282,6 @@ class MemoryReverifyTests(unittest.TestCase):
         with patch("ase.memory.reverify.source_commit", return_value="1" * 40):
             self.assertNotIn(f"knowledge claim {stale['id']}", {row["note"] for row in reverify(self.store, self.framework)})
         self.assertEqual(self.store.db.execute("SELECT statement FROM knowledge_claims ORDER BY id").fetchall(), before)
-
-
-@unittest.skipUnless(shutil.which("git"), "git required")
-class SourceCheckCacheTests(unittest.TestCase):
-    def test_a_passed_source_check_is_reused_only_on_the_identical_source_tree(self):
-        with tempfile.TemporaryDirectory(prefix="ase-doctor-cache-") as temporary:
-            source = Path(temporary)
-            subprocess.run(["git", "init", "-q", "-b", "main", str(source)], check=True)
-            (source / ".gitignore").write_text("outputs/\n", encoding="utf-8")
-            (source / "a.txt").write_text("one", encoding="utf-8")
-            subprocess.run(["git", "-C", str(source), "add", "."], check=True)
-            subprocess.run(["git", "-C", str(source), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
-                            "commit", "-q", "-m", "base"], check=True)
-            runs = []
-
-            def passing(root):
-                runs.append("pass")
-                return doctor._check("passing", doctor.PASS)
-
-            def failing(root):
-                runs.append("fail")
-                return doctor._check("failing", doctor.FAIL)
-
-            checks = [("passing", passing), ("failing", failing)]
-            first = doctor.cached_source_checks(source, checks)
-            again = doctor.cached_source_checks(source, checks)
-            self.assertEqual(runs, ["pass", "fail", "fail"])  # a failure is never reused
-            self.assertEqual([row["status"] for row in again], [doctor.PASS, doctor.FAIL])
-            self.assertTrue(again[0]["details"][-1].startswith("reused: passed on this exact source tree"))
-            self.assertEqual(first[0]["details"], [])
-            (source / "b.txt").write_text("untracked", encoding="utf-8")  # any change reruns the check
-            doctor.cached_source_checks(source, checks[:1])
-            (source / "a.txt").write_text("edited", encoding="utf-8")
-            doctor.cached_source_checks(source, checks[:1])
-            self.assertEqual(runs, ["pass", "fail", "fail", "pass", "pass"])
 
 
 class LinkedPackageTests(unittest.TestCase):

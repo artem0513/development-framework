@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from ase.review import justification_sessions as sessions
-from ase.review.complexity import DEFAULT_PATTERNS as COMPLEXITY_PATTERNS, count
+from ase.review.complexity import DEFAULT_PATTERNS as COMPLEXITY_PATTERNS, KINDS, count
 from ase.review.hunks import diff_hunks, patterns_from
 
 FIXTURES = Path(__file__).with_name('fixtures') / 'simplification'
@@ -120,10 +120,14 @@ class NewThingsTests(unittest.TestCase):
                                ('src/time.py', 'B = 1\n', 'B = 1\n' + nights.replace('end)', 'end, extra)')))
         self.assertEqual([kind for kind, _ in moved], ['parameters'])
 
-    def test_functions_of_tests_and_texts_are_not_counted(self):
-        for path in ('tests/test_dates.py', 'src/conftest.py', 'src/Shop.Tests/Helper.py', 'docs/guide.md'):
+    def test_nothing_in_tests_and_texts_is_counted(self):
+        added = ('def nights(start):\n    if start:\n        return 1\nclass LateError(Exception):\n    is_open = True\n'
+                 "@app.get('/nights')\n@Query('start')\nregister(nights)\n")
+        patterns = patterns_from('')
+        for path in ('src/dates.py', 'tests/test_dates.py', 'src/conftest.py', 'src/Shop.Tests/Helper.py', 'docs/guide.md'):
             with self.subTest(path=path):
-                self.assertEqual(self.functions((path, 'A = 1\n', 'A = 1\ndef nights():\n    return 1\n')), [])
+                _, totals = count(diff_hunks([(path, 'A = 1\n', 'A = 1\n' + added)], patterns), patterns)
+                self.assertEqual({kind for kind, total in totals.items() if total}, set(KINDS) if path == 'src/dates.py' else set())
 
 
 class GateAndReviewTests(unittest.TestCase):
@@ -137,9 +141,9 @@ class GateAndReviewTests(unittest.TestCase):
                 self.assertTrue(any(hunk['failure_lines'] for hunk in hunks))
 
     def run_complexity(self, payload, new_things=()):
-        with patch.object(sessions, '_payload', return_value={'existing_mechanisms': [], 'existing_alternatives': [],
-                                                              'workarounds': [], 'pattern_gaps': [],
-                                                              'rejected_simplifications': [], **payload}):
+        with patch.object(sessions, '_payload', return_value={'existing_alternatives': [], 'workarounds': [],
+                                                              'pattern_gaps': [], 'rejected_simplifications': [],
+                                                              **payload}):
             found, _ = sessions.complexity_gate({}, list(new_things))
             return found, sessions.rejected_simplifications({})
 

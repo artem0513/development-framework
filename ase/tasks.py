@@ -125,6 +125,8 @@ def owner_notes(contract):
         from .review.justification import shared_code_notes, unverified
         from .workspace_state import listed
         intent = contract["intent"]
+        if intent.get("pattern") and has_software(contract):
+            notes.append("Nearest existing code: " + intent["pattern"].strip())
         notes += shared_code_notes(intent)
         trace = intent.get("trace") or {}
         changed = list(dict.fromkeys(row["at"] for field in ("entry_points", "consumers")
@@ -716,14 +718,16 @@ class TaskService:
                 notes["baseline_warning"] = warning
         return {**self.snapshot(task_id), **notes} if notes else self.snapshot(task_id)
 
-    def _traced(self, contract, task_id=None):
+    def _traced(self, contract, task_id=None, *, kept=False):
         """A software plan with change justification rests on its traced path: recorded, and checked against the base
         it describes before the plan is approved. Returns a warning when that base cannot be read here."""
         if not (has_software(contract) and contract.get("change_justification") and "intent" in contract):
             return
-        from .review.justification import base_versions, require_in_place, require_trace, trace_problems
+        from .review.justification import base_versions, require_in_place, require_pattern, require_trace, trace_problems
         require_trace(contract["intent"])
-        require_in_place(contract["intent"])
+        if not kept:
+            require_in_place(contract["intent"])
+            require_pattern(contract["intent"])
         from .remote_work import elsewhere
         remote = elsewhere(self.store, contract, contract["evidence"])
         if remote:
@@ -734,6 +738,8 @@ class TaskService:
         except (ValueError, OSError) as error:
             # No readable base here (not a Git checkout, an unknown base ref): the gate checks the trace later.
             return "trace not checked before approval (" + str(error)[:200] + "); the gate checks it on the diff"
+        if not kept:
+            require_pattern(contract["intent"], self.store.repo, base, current)
         problems = trace_problems(contract["intent"], base, current)
         if problems:
             raise ValueError("; ".join(problems) + " (`ase task find TASK --query ...` prints the places as the gate "
@@ -763,6 +769,44 @@ class TaskService:
         repository = self._repository(contract)
         if repository["path"] and "repository" not in contract:
             contract["repository"] = {"path": repository["path"]}
+
+    def _kept_approval(self, task, contract):
+        approval = read_record(self.store.db, "approval", task["task_id"])["payload"]
+        if (not approval or approval.get("earlier_stage_grants") or task["state"] in {"AWAITING_APPROVAL", "PAUSED"}
+                or any(approval[key] != task[key] for key in ("contract_hash", "proposal_hash"))):
+            return None
+        trimmed = copy.deepcopy(contract)
+        old, new = ((value.get("intent") or {}).get("trace") for value in (task["contract"], trimmed))
+        for field in ("entry_points", "consumers") if old and new else ():
+            before, after = old[field]["places"], new[field]["places"]
+            if any(row not in after for row in before) or any(row["effect"] == "changed" for row in after if row not in before):
+                return None
+            new[field]["places"] = before
+        if hash_value(trimmed) != task["contract_hash"]:
+            return None
+        from .workflow import WorkflowController
+        try:
+            with WorkflowController(self.store)._ownership(task["task_id"]):
+                pass
+        except ValueError:
+            raise ValueError("A run, verification or check of this task is still going. Wait until it has ended, then add "
+                             "the places again; the approval stays") from None
+        progress = [read_record(self.store.db, "cycle", task["task_id"] + ":" + stage)["payload"] or {}
+                    for stage in approval["approved_stage_ids"]]
+        settled = all(row.get("phase", "VERIFYING") in {"VERIFYING", "REJECTED"} and not row.get("diagnostic_blocker") for row in progress)
+        return approval if settled else None
+
+    def _record_approval(self, db, task, approval, state):
+        task_id, revision = task["task_id"], read_record(db, "approval", task["task_id"])["revision"]
+        write_record(db, "approval", task_id, approval, expected_revision=revision)
+        write_record(db, "approval_version", task_id + ":" + str(revision + 1), approval, expected_revision=0)
+        append_event(db, task_id + ":approval:" + str(revision + 1), "approval", task_id, approval)
+        payload = {k: v for k, v in task.items() if k not in {"revision", "legacy_v1"}}
+        payload.update(approved_stage_ids=approval["approved_stage_ids"], state=state)
+        self._save(payload, task["revision"])
+        if task['contract'].get('lead_review'):
+            from .lead_review import archive_approved_intent
+            archive_approved_intent(self.store, self.snapshot(task_id))
 
     def revise(self, task_id, contract, *, expected_revision):
         """A changed goal creates a new version and requires a fresh proposal."""
@@ -812,6 +856,9 @@ class TaskService:
         supplied_id = c.pop("id", task_id)
         if supplied_id != task_id:
             raise ValueError("Revision cannot change task identity")
+        kept = hash_value(c) != current["contract_hash"] and self._kept_approval(current, c)
+        if kept:
+            self._traced(c, task_id, kept=True)
         with transaction(self.store.db) as db:
             task = self.snapshot(task_id)
             if task["state"] in {"COMPLETED", "CANCELLED"}:
@@ -883,6 +930,19 @@ class TaskService:
             old = read_record(db, "execution_plan", task_id)
             write_record(db, "execution_plan", task_id, {"checks": c["evidence"], "plan_hash": hash_value(c["evidence"])}, expected_revision=old["revision"])
             write_record(db, "task_version", task_id + ":" + str(expected_revision + 1), payload, expected_revision=0)
+            if kept:
+                hashes = {"contract_hash": payload["contract_hash"],
+                          "proposal_hash": hash_value({"contract_hash": payload["contract_hash"], "proposal": task["proposal"]})}
+                append_event(db, task_id + ":proposal:" + str(expected_revision + 2), "proposal", task_id,
+                             {"proposal_hash": hashes["proposal_hash"], "stage_ids": task["proposal"]["stage_ids"],
+                              "carried_from": task["contract_hash"]})
+                from .obligations import STEPS_KIND
+                steps = read_record(db, STEPS_KIND, task_id)
+                if (steps["payload"] or {}).get("proposal_hash") == task["proposal_hash"]:
+                    write_record(db, STEPS_KIND, task_id, {**steps["payload"], "proposal_hash": hashes["proposal_hash"]},
+                                 expected_revision=steps["revision"])
+                self._record_approval(db, {**self.snapshot(task_id), **hashes, "proposal": task["proposal"]},
+                                      {**kept, **hashes, "carried_from": task["contract_hash"]}, "READY")
         return self.snapshot(task_id)
 
     def readiness(self, task_id, stage_id=None, *, include_progress=False):
@@ -953,7 +1013,7 @@ class TaskService:
         contract = task["contract"]
         trace_warning = self._traced(contract, task_id)
         from .knowledge import Knowledge
-        tell, recorded = owner_notes(contract), Knowledge(self.store).about(contract["scope"].get("resources", []))
+        tell, recorded = owner_notes(contract), Knowledge(self.store).about(contract["scope"].get("resources", []), task_id)
         notes = {**({"trace_warning": trace_warning} if trace_warning else {}),
                  **({"already_recorded": recorded} if recorded else {}), **({"tell_owner_in_plan": tell} if tell else {})}
         with transaction(self.store.db) as db:
@@ -1009,31 +1069,39 @@ class TaskService:
             stages = {s["id"]: s for s in task["contract"]["stages"]}
             if not set(approved_stage_ids).issubset(stages):
                 raise ValueError("Approval stage scope differs from contract")
-            proposed = db.execute("SELECT created,sequence FROM runtime_events WHERE task_id=? AND kind='proposal' ORDER BY sequence DESC LIMIT 1",
-                                  (task_id,)).fetchone()
+            proposed = db.execute("SELECT created,sequence FROM runtime_events WHERE task_id=? AND kind='proposal' "
+                                  "AND json_extract(payload,'$.carried_from') IS NULL ORDER BY sequence DESC LIMIT 1", (task_id,)).fetchone()
             request = next((s for s in task["contract"].get("sources", [])
                             if isinstance(s, dict) and s.get("id") == "REQUEST"), {})
             request_ref = str(request.get("locator", "")).split(" (owner wrote", 1)[0].strip()
             quick = task["contract"].get("lane") == "quick"
-            plan_first = quick or (request_ref.startswith("prompt:") and _plan_needs_approval(task["contract"]))
-            if plan_first and not owner_preapproved:
-                # The request message is not an approval of a plan the owner has not seen yet, unless the
-                # owner said in it to follow the recommended plan without asking (owner_preapproved).
-                given = user_message_ref.strip()
-                if request_ref and given.casefold() == request_ref.casefold():
-                    raise ValueError("Show the owner the implementation plan first; approve with their reply, not the request message")
+            given = user_message_ref.strip()
+            # The request message is not an approval of a plan the owner has not seen yet, unless the
+            # owner said in it to follow the recommended plan without asking (owner_preapproved).
+            plan_first = ("Show the owner the implementation plan first; approve with their reply to it, not the request message "
+                          "or another one from before the task (a yes given in advance needs --owner-preapproved)")
+            from .prompts import resolve
+            cited = resolve(self.store, given)
+            needs_reply = _plan_needs_approval(task["contract"])
+            if cited is None and needs_reply:
+                from .findings import capture_in_use
+                if capture_in_use(self.store, task_id):
+                    raise ValueError("This task uses prompt capture: approve with the owner's prompt:<id> from `ase prompt list`. "
+                                     "If the reply is not listed (a click in the question tool is not captured), ask the owner to "
+                                     "write the yes as plain chat text in a chat whose messages are captured")
             if quick and not owner_preapproved:
+                if request_ref and given.casefold() == request_ref.casefold():
+                    raise ValueError(plan_first)
                 if request_ref.startswith("prompt:"):
-                    from .prompts import resolve
-                    reply = resolve(self.store, given) if given.startswith("prompt:") else None
                     request_prompt = resolve(self.store, request_ref)
-                    if not reply or reply["captured"] <= request_prompt["captured"]:
+                    if cited["captured"] <= request_prompt["captured"]:
                         raise ValueError("The request is a captured prompt; approve with the owner's captured reply (prompt:<id>) given after it")
                     # A follow-up sent before the plan existed (such as "also check Y") is not a reply to the plan.
-                    if proposed and reply["captured"] <= proposed[0]:
+                    if proposed and cited["captured"] <= proposed[0]:
                         raise ValueError("The cited reply predates the current plan; approve with the owner's reply to the plan shown")
-            from .prompts import resolve
-            cited = resolve(self.store, user_message_ref.strip())
+            if (needs_reply and not owner_preapproved and cited is not None
+                    and (given == request_ref or cited["captured"] <= self.store.task(task_id)["created"])):
+                raise ValueError(plan_first)
             if cited is not None and owner_preapproved:
                 # A pre-approval is the request itself or a later message, never an older one.
                 request_prompt = resolve(self.store, request_ref) if request_ref.startswith("prompt:") else None
@@ -1085,19 +1153,9 @@ class TaskService:
                 if task["contract"].get("check_inputs"):
                     from .evidence.check_inputs import observe
                     approval["check_inputs"] = observe(self.store.repo, task["contract"])
-                write_record(db, "approval", task_id, approval, expected_revision=revision)
-                version_key = task_id + ":" + str(revision + 1)
-                write_record(db, "approval_version", version_key, approval, expected_revision=0)
-                append_event(db, task_id + ":approval:" + str(revision + 1), "approval", task_id, approval)
-                payload = {k: v for k, v in task.items() if k not in {"revision", "legacy_v1"}}
-                payload["approved_stage_ids"] = approval["approved_stage_ids"]
-                if not active_stages or not active_stages.isdisjoint(stage_ids) or task["state"] not in {
-                        "EXECUTING", "VALIDATING", "REVIEWING", "DIAGNOSING"}:
-                    payload["state"] = "READY"
-                self._save(payload, task["revision"])
-                if task['contract'].get('lead_review'):
-                    from .lead_review import archive_approved_intent
-                    archive_approved_intent(self.store, self.snapshot(task_id))
+                running = task["state"] in {"EXECUTING", "VALIDATING", "REVIEWING", "DIAGNOSING"}
+                self._record_approval(db, task, approval, task["state"] if running and active_stages
+                                      and active_stages.isdisjoint(stage_ids) else "READY")
         if has_software(task["contract"]):
             # Native edits may follow approval before `task run`; they must not become baseline.
             warning = self._approval_baseline(task_id, task["contract"])

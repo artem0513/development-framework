@@ -123,7 +123,7 @@ class LeadReviewIntegrationTests(unittest.TestCase):
                 requests.append(request)
                 raise RuntimeError('request captured without executing a model')
         c.controller.runner = CaptureRequest()
-        with self.assertRaisesRegex(RuntimeError, 'request captured'):
+        with patch('ase.review.service._refuse_early'), self.assertRaisesRegex(RuntimeError, 'request captured'):
             c.controller.verify('lead')
         schema = requests[0]['schema']
         self.assertIn('lead_review', schema['properties'])

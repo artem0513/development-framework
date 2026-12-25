@@ -132,14 +132,23 @@ class StopGuardTests(unittest.TestCase):
         output, _ = self.run_hook(claim, error=subprocess.TimeoutExpired('ase', 180))
         self.assertIn('could not check', json.loads(output)['reason'])
 
+    def test_a_check_that_fails_as_a_whole_blocks_no_known_session(self):
+        claim = {'last_assistant_message': 'Done.', 'session_id': 'one'}
+        self.assertEqual(self.run_hook(claim, completed(b'{"status": "BLOCKED", "error": "no project"}', 3)), ('', 1))
+        self.assertEqual(self.run_hook(claim, error=subprocess.TimeoutExpired('ase', 180)), ('', 1))
+        self.assertIn('plan step S2 open', self.run_hook(claim, completed(NOT_READY, 2))[0])
+
 
 class TaskStatusTests(unittest.TestCase):
-    def run_hook(self, result=None, error=None):
+    def run_hook(self, result=None, error=None, **event):
         out = io.StringIO()
-        with patch('sys.stdin', io.TextIOWrapper(io.BytesIO(b'{"prompt": "next"}'))), redirect_stdout(out), \
+        stdin = io.TextIOWrapper(io.BytesIO(json.dumps({'prompt': 'next', **event}).encode('utf-8')))
+        with patch('sys.stdin', stdin), redirect_stdout(out), \
                 patch.object(task_status.subprocess, 'run', side_effect=error, return_value=result) as run:
             self.assertEqual(task_status.main(['--repo', '.']), 0)
-        self.assertEqual(run.call_args[0][0][-3:], ['task', 'open-items', '--no-gate'])
+        command = run.call_args[0][0]
+        self.assertEqual(command[command.index('task'):], ['task', 'open-items', '--no-gate']
+                         + (['--session', event['session_id']] if 'session_id' in event else []))
         return out.getvalue()
 
     def test_status_is_added_only_for_managed_tasks(self):
@@ -149,6 +158,18 @@ class TaskStatusTests(unittest.TestCase):
         self.assertEqual(self.run_hook(completed({'status': 'READY', 'tasks': [], 'summary': []})), '')
         self.assertEqual(self.run_hook(completed(b'{"status": "BLOCKED", "error": "x"}', 3)), '')
         self.assertEqual(self.run_hook(error=OSError('missing')), '')
+
+    def test_a_prompt_shows_only_open_items_of_its_session_and_a_resumed_session_names_the_others(self):
+        others = {'others': 'Not part of this session: refunds'}
+        prompt = {'hook_event_name': 'UserPromptSubmit', 'session_id': 'one'}
+        self.assertEqual(self.run_hook(completed({**READY, **others}), **prompt), '')
+        shown = self.run_hook(completed({**NOT_READY, **others}, 2), **prompt)
+        self.assertIn('plan step S2 open', shown)
+        self.assertNotIn('refunds', shown)
+        resumed = json.loads(self.run_hook(completed({'status': 'READY', 'tasks': [], 'summary': [], **others}),
+                                           hook_event_name='SessionStart', session_id='one'))['hookSpecificOutput']
+        self.assertEqual(resumed['hookEventName'], 'SessionStart')
+        self.assertIn('refunds', resumed['additionalContext'])
 
 
 @unittest.skipUnless(shutil.which('git'), 'git required')
@@ -262,6 +283,15 @@ class ProcessTests(unittest.TestCase):
             self.assertEqual(decision['decision'], 'block')
             self.assertIn('plan step S1 open: Post the write-up', decision['reason'])
             self.assertIn('clause flow/C2', decision['reason'])
+            for hook, event in (('stop_guard.py', {'last_assistant_message': 'Done.'}),
+                                ('task_status.py', {'hook_event_name': 'UserPromptSubmit', 'prompt': 'next'})):
+                for session in ('owner', 'other'):
+                    with self.subTest(hook=hook, session=session):
+                        run = subprocess.run([sys.executable, str(ROOT / 'templates/hooks' / hook), '--repo', str(repo)],
+                                             input=json.dumps({**event, 'session_id': session}).encode('utf-8'),
+                                             capture_output=True, env=environment, timeout=120)
+                        self.assertEqual((run.returncode, b'plan step S1 open' in run.stdout, bool(run.stdout)),
+                                         (0, session == 'owner', session == 'owner'))
 
 
 if __name__ == '__main__':

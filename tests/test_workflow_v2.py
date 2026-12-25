@@ -12,7 +12,7 @@ from ase.store import Store
 from ase.tasks import TaskService, record_baseline
 from ase.workflow import WorkflowController, apply_edits
 from ase.state import read_record, transaction, write_record
-from ase.gates import GateService, source_snapshot
+from ase.gates import GateService, HIGH_RISK_BLOCKER, source_snapshot
 from ase.discovery import discover_capabilities, record_discovery
 from ase.operations import OperationLedger
 from ase.runner import Runner
@@ -197,7 +197,7 @@ class WorkflowTests(unittest.TestCase):
         self.tasks.create(c)
         task = self.tasks.snapshot("high")
         self.controller._save("baseline", "high", source_snapshot(self.store, task["contract"], task_id="high"))
-        reason = "HIGH risk requires current explicit approval"
+        reason = HIGH_RISK_BLOCKER
         self.assertIn(reason, GateService(self.store).gate("high")["reasons"])
         approved = source_snapshot(self.store, task["contract"], task_id="high")["fingerprint"]
         with transaction(self.store.db) as db:

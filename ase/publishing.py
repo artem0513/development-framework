@@ -12,7 +12,7 @@ import tokenize
 from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
 import uuid
 
-from .core import SECRET, execute, redact
+from .core import KEY_FILE, SECRET, execute, redact
 from .gates import GateService, source_snapshot
 from .inspection import SOURCE_STATUS, is_bytecode_cache, safe_git, source_status, trusted_git
 from .journal import Journal
@@ -340,7 +340,7 @@ class Publisher:
                     if fields[4] == b"D":
                         continue  # Its introduced version is inspected in its earlier commit.
                     path = Path(name)
-                    if path.name.lower() in {".env", "id_rsa", "id_ed25519"} or path.suffix.lower() in {".pfx", ".p12", ".pem", ".key"}:
+                    if KEY_FILE.search(name):
                         return "Potential credential file in published history: " + redact(name)
                     if mode not in {"100644", "100755"}:
                         raise ValueError("Unsupported published Git entry mode: " + redact(name))
@@ -384,8 +384,7 @@ class Publisher:
             if name not in publishable or baseline["files"].get(name) == version:
                 continue
             path = self.repo / name
-            if path.is_file() and (path.name.lower() in {".env", "id_rsa", "id_ed25519"}
-                                  or path.suffix.lower() in {".pfx", ".p12", ".pem", ".key"}):
+            if path.is_file() and KEY_FILE.search(name):
                 return "Potential credential file: " + name
             if path.is_symlink():
                 # The fingerprint also binds dereferenced bytes. A reviewed

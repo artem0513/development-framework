@@ -6,7 +6,7 @@ with `--target copilot`, the local Copilot settings `.github/copilot/settings.lo
 - UserPromptSubmit / userPromptSubmitted: prompt_capture.py (`ase prompt capture`) records each owner prompt so
   approvals can cite `prompt:<id>`.
 - Claude only: Stop runs stop_guard.py, which blocks a reply that claims completion while `ase task open-items`
-  lists open items; a second UserPromptSubmit entry, task_status.py, adds that live status to each prompt.
+  lists open items; a second UserPromptSubmit entry, task_status.py, adds that live status.
 
 The team's shared `.claude/settings.json` and user-level settings are never touched; the installer warns
 when the shared file still runs framework hooks from an earlier install. Existing keys
@@ -49,6 +49,7 @@ EARLIER_SHELL_MATCHER = 'Bash'
 WRITE_MATCHER = 'Write|Edit|MultiEdit|NotebookEdit'
 QUESTION_MATCHER = 'AskUserQuestion'
 GAP_MATCHER = 'compact|resume'
+START_MATCHER = 'startup|clear|compact|resume'
 NOT_BLOCKING = ' || exit 1'
 ON_WINDOWS = os.name == 'nt'
 COPILOT_DENIED = ('Copilot also runs Claude\'s hooks, and on Windows their command does not parse in PowerShell, so they deny '
@@ -84,7 +85,9 @@ def _superseded(command, new):
     if command_script(command) != command_script(new):
         return False
     old, wanted = parts(command), parts(new)
-    return (command_script(new) == GUARD.name or old[2:4] == wanted[2:4]
+    if command_script(new) == GUARD.name or old[2:4] == wanted[2:4]:
+        return True
+    return (old[2:3] == ['--repo'] and not Path(old[3]).is_relative_to(wanted[3])
             or any(Path(path).is_absolute() and not Path(path).is_file() for path in old[:2]))
 
 
@@ -242,7 +245,7 @@ def install(repo, *, ci_base=None, guard=True, prompts=True, python=sys.executab
         (prompts, 'UserPromptSubmit', 'UserPromptSubmit', None, capture_command, None),
         (readiness, 'Stop', 'Stop', None, stop_command, None),
         (readiness, 'UserPromptSubmit (task status)', 'UserPromptSubmit', None, status_command, None),
-        (readiness, 'SessionStart (task status)', 'SessionStart', GAP_MATCHER, status_command, None),
+        (readiness, 'SessionStart (task status)', 'SessionStart', START_MATCHER, status_command, GAP_MATCHER),
         (second_look, 'SessionStart (second look)', 'SessionStart', GAP_MATCHER, look_command, None),
         (second_look, 'UserPromptSubmit (second look)', 'UserPromptSubmit', None, look_command, None),
         (second_look, 'Stop (second look)', 'Stop', None, look_command, None),

@@ -241,7 +241,7 @@ def main(argv=None):
     parser.add_argument('--test', action='store_true', help='Run this module\'s real unittest suite')
     parser.add_argument('--list-tests', action='store_true', help='List test files without executing them')
     parser.add_argument('--affected', nargs='+', metavar='FILE', help='Select modules owning these files or importing them, their dependents and importing tests')
-    parser.add_argument('--parallel', type=int, metavar='N', help='With --test: run the selected test files in N parallel groups (scripts/run_tests.py)')
+    parser.add_argument('--parallel', type=int, metavar='N', help='With --test: run the selected test files in N processes at a time (scripts/run_tests.py)')
     args = parser.parse_args(argv)
     if (args.test or args.list_tests) and not (args.module or args.affected):
         parser.error('--test/--list-tests requires a module or --affected')

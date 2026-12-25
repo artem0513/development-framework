@@ -17,7 +17,7 @@ from .protocol import MAX_DECLARED_PACKET_BYTES
 
 from .adapters import API_BACKENDS, get_adapter
 from .candidate_capture import blocked_attempt_key
-from .gates import GateService, source_resources, source_snapshot, stage_checks, verification_context_hash, verification_context_hashes
+from .gates import GateService, HIGH_RISK_BLOCKER, source_resources, source_snapshot, stage_checks, verification_context_hash, verification_context_hashes
 from .profiles import validate_access, validate_evidence_spec, has_software, evaluate_contract_profiles
 from .runner import Runner, verify_receipt
 from .state import append_event, encode, hash_value, read_record, text, transaction, write_record
@@ -405,13 +405,12 @@ class WorkflowController:
         return cancelled, launch_guard
 
     def _call(self, task_id, function, timeout=1200, *, capture_reference=None):
-        timeout = self._available(task_id, timeout)
         root_id = self._root_task(task_id)
         nonce = uuid.uuid4().hex
         with transaction(self.store.db) as db:
+            self._settle_left_call(root_id)
             old = read_record(db, "active_call", root_id)
-            if old["payload"]:
-                raise ValueError("An unfinished call needs explicit resume/reconciliation")
+            timeout = self._available(task_id, timeout)
             active = {"started": now(), "timeout": timeout, "owner_nonce": nonce, "pid": os.getpid(), "task_id": task_id}
             if capture_reference is not None:
                 if capture_reference.get('task_id') != task_id:
@@ -753,6 +752,14 @@ class WorkflowController:
             write_record(db, "stop", task_id, value, expected_revision=latest["revision"])
         return {**self.tasks.snapshot(task_id), "stop": value}
 
+    def _settle_left_call(self, root_id, *, resume=False):
+        active, run = (read_record(self.store.db, kind, root_id) for kind in ("active_call", "active_workflow"))
+        if active["payload"]:
+            if run["payload"] and not resume:
+                raise ValueError("A run was cut off in the middle of a call; continue it with `ase task resume "
+                                 + run["payload"]["task_id"] + "`")
+            self._settle_interrupted_call(root_id, active)
+
     def _settle_interrupted_call(self, root_id, active):
         elapsed = max(0, (datetime.fromisoformat(now()) - datetime.fromisoformat(active["payload"]["started"])).total_seconds())
         if active['payload'].get('implementation_capture'):
@@ -848,14 +855,14 @@ class WorkflowController:
         from .testing.execution import CheckService
         return CheckService(self, target=_target).check(task_id, stage_id)
 
-    def _capture_stage(self, task_id, stage_id, verdict):
+    def _capture_stage(self, task_id, stage_id, verdict, *, renewed=False):
         task = self.tasks.snapshot(task_id)
         stage = next(item for item in task["contract"]["stages"] if item["id"] == stage_id)
         saved = read_record(self.store.db, "stage", task_id + ":" + stage_id)
         previous = saved["payload"] or {}
         plan_hash = self.tasks.execution_plan(task_id)["plan_hash"]
         previous_plan = previous.get("proof", {}).get("checks", {}).get("plan_hash")
-        if (previous.get("state") == "COMPLETED" and all(previous.get(key) == task[key] for key in ("contract_hash", "proposal_hash"))
+        if (not renewed and previous.get("state") == "COMPLETED" and all(previous.get(key) == task[key] for key in ("contract_hash", "proposal_hash"))
                 and previous_plan in {None, plan_hash}):
             raise ValueError("Existing completed stage history cannot be replaced implicitly")
         kind, key = "stage_implementation", task_id + ":" + stage_id
@@ -948,8 +955,7 @@ class WorkflowController:
 
     def _refresh_stage_policy(self, task, stage, done):
         """Fresh checks and independent AC/review under the current policy for unchanged
-        implementation source. The original implementation receipt stays as provenance; changed source
-        still needs a new implementation cycle."""
+        implementation source. The original implementation receipt stays as provenance."""
         task_id, stage_id = task["task_id"], stage["id"]
         key = task_id + ":" + stage_id
         saved = read_record(self.store.db, "stage", key)
@@ -1148,7 +1154,7 @@ class WorkflowController:
             if field in handoff:
                 raise ValueError(field + ' is reserved for the trusted host')
         from .runtime_policy import current_policy
-        handoff['runtime_policy'] = current_policy(role)
+        handoff['runtime_policy'] = current_policy(role, handoff.get('purpose'))
         if role == "diagnostic":
             history = read_record(self.store.db, "recovery", self._root_task(task_id))["payload"] or {}
             reservations = {}
@@ -1308,11 +1314,7 @@ class WorkflowController:
         refuse_local_run(self.store, task_id)
         root_id = self._root_task(task_id)
         with self._ownership(task_id):
-            active = read_record(self.store.db, "active_call", root_id)
-            if active["payload"]:
-                if not resume:
-                    raise ValueError("Interrupted call needs explicit resume")
-                self._settle_interrupted_call(root_id, active)
+            self._settle_left_call(root_id, resume=resume)
             journal = Journal(self.store)
             old_workflow = read_record(self.store.db, "active_workflow", root_id)
             if old_workflow["payload"]:
@@ -1450,7 +1452,7 @@ class WorkflowController:
                 result['test_adequacy_sha256']=quality
             return result
 
-    def _revalidate_prerequisites(self, task, stage):
+    def _revalidate_prerequisites(self, task, stage, *, fresh=False):
         """Refresh inherited and local proof without replaying completed work."""
         ordered = self._prerequisite_stages(task, stage)
         if not ordered:
@@ -1471,11 +1473,15 @@ class WorkflowController:
                     raise ValueError("Current completed stage proof is missing")
                 self.tasks.require_approval(owner["task_id"], stage_id)
                 authority = self._authority_binding(owner["task_id"], stage_id)
-                checks = self.check(owner["task_id"], stage_id)
-                specs = stage_checks(owner["contract"], self.tasks.execution_plan(owner["task_id"])["checks"], stage_id)
-                profile = evaluate_contract_profiles(owner["contract"], specs, checks["results"], stage_id=stage_id)
-                verdict = (self.verify(owner["task_id"], stage_id) if profile["status"] == "PASS"
-                           else GateService(self.store).gate(owner["task_id"], stage_id=stage_id))
+                verdict = None if fresh else GateService(self.store).gate(owner["task_id"], stage_id=stage_id)
+                if verdict and verdict["status"] == "APPROVED":
+                    checks = read_record(self.store.db, "checks", owner["task_id"])["payload"]
+                else:
+                    checks = self.check(owner["task_id"], stage_id)
+                    specs = stage_checks(owner["contract"], self.tasks.execution_plan(owner["task_id"])["checks"], stage_id)
+                    profile = evaluate_contract_profiles(owner["contract"], specs, checks["results"], stage_id=stage_id)
+                    verdict = (self.verify(owner["task_id"], stage_id) if profile["status"] == "PASS"
+                               else GateService(self.store).gate(owner["task_id"], stage_id=stage_id))
                 if verdict["status"] != "APPROVED":
                     reasons = list(dict.fromkeys(verdict.get("blocked_reasons", []) + verdict.get("rejected_reasons", [])))
                     return (["Prerequisite " + label + " requires current verification: " + reason
@@ -1556,6 +1562,7 @@ class WorkflowController:
             pending.remove(ready)
         stage_blockers = {}
         stage_results = {}
+        from .lead_review import LeadReview
         for stage in ordered:
             stage_id = stage["id"]
             try:
@@ -1572,6 +1579,7 @@ class WorkflowController:
                 and done.get("proposal_hash") == task["proposal_hash"])
             revalidate_completed = (completed_identity and done.get("proof", {}).get("checks", {}).get("plan_hash")
                 != self.tasks.execution_plan(task_id)["plan_hash"])
+            recapture = revalidate_completed and LeadReview(self.store).before_first_critique(task_id)
             refresh_policy = (completed_identity and not revalidate_completed
                 and self._stage_policy_refresh_needed(task, done))
             if completed_identity and not revalidate_completed and not refresh_policy:
@@ -1592,7 +1600,13 @@ class WorkflowController:
                 stage_blockers[stage_id] = child_blockers
                 continue
             try:
-                if revalidate_completed:
+                if recapture:
+                    cycle, captured = (read_record(self.store.db, kind, task_id + ":" + stage_id)["payload"] or {}
+                                       for kind in ("cycle", "stage_implementation"))
+                    finished = (cycle.get("phase") == "VERIFYING" and captured.get("bindings", {}).get("plan_sha256")
+                        != self.tasks.execution_plan(task_id)["plan_hash"])
+                    verdict = self._run_stage(task, stage, runner, adapter, resume=resume and not finished)
+                elif revalidate_completed:
                     # A stronger plan needs fresh proof, not a repeated effect
                     # or a new implementation author for unchanged artifacts.
                     blockers, _ = self._revalidate_prerequisites(task, stage)
@@ -1658,6 +1672,16 @@ class WorkflowController:
             lead = full_gate['lead_review']
             if not lead.get('base_current') and not lead.get('needs_owner_binding'):
                 return {**full_gate, 'next_action': lead['next_action']}
+        from .lead_review import LeadReview
+        changed = LeadReview(self.store).changed_stage(task_id) if lead.get('initial_capture_blocked') else None
+        if changed:
+            verdict = self.verify(task_id, changed)
+            if verdict["status"] != "APPROVED":
+                return {**verdict, 'next_action': 'Stage ' + changed + ' was verified again because the source changed, '
+                    'and it did not pass. Settle the reasons, then run `ase task resume ' + task_id + '`'}
+            self._capture_stage(task_id, changed, verdict, renewed=True)
+            full_gate = GateService(self.store).gate(task_id)
+            lead = full_gate['lead_review']
         if lead.get('initial_capture_blocked'):
             return {**full_gate, 'next_action': lead['next_action']}
         if lead['status'] == 'READY':
@@ -1760,9 +1784,10 @@ class WorkflowController:
                         self._save('cycle', progress_key, progress)
                         return {'status': 'BLOCKED', 'blocked_reasons': [progress['capture_recovery_blocker']]}
                     if settled_blocked is not None:
-                        # The same record the live path writes, so usage and independence see the session.
-                        self._save('blocked_implementation', blocked_attempt_key(progress_key, settled_blocked['receipt']),
-                                   settled_blocked['receipt'])
+                        if settled_blocked['receipt']:
+                            # The same record the live path writes, so usage and independence see the session.
+                            self._save('blocked_implementation', blocked_attempt_key(progress_key, settled_blocked['receipt']),
+                                       settled_blocked['receipt'])
                         # Explicit resume continues with a fresh candidate that sees this feedback.
                         candidate_feedback = self._settle_blocked_candidate(task, stage, progress, settled_blocked['result'], sequence)
                         progress = read_record(self.store.db, 'cycle', progress_key)['payload']
@@ -1915,11 +1940,6 @@ class WorkflowController:
                     return self._settle_blocked_candidate(task, stage, progress, candidate["result"], sequence)
                 if not read_record(self.store.db, "baseline_implementation", task_id)["payload"]:
                     self._save("baseline_implementation", task_id, candidate["receipt"])
-                # Candidate generation may be long. Renew the actual prerequisite
-                # proof after it returns, before considering any candidate writes.
-                prerequisite_blockers, prerequisite_binding = self._revalidate_prerequisites(task, stage)
-                if prerequisite_blockers:
-                    return {"status": "BLOCKED", "blocked_reasons": prerequisite_blockers}
                 # File writes share the same linearized authority boundary as
                 # process creation. A replacement approval cannot authorize a
                 # candidate generated under the previous scope or ancestry.
@@ -1937,6 +1957,10 @@ class WorkflowController:
                 if prerequisite_blockers:
                     return {"status": "BLOCKED", "blocked_reasons": prerequisite_blockers}
                 self.execute_actions(task_id, stage)
+            if continuing and resume_verdict is None:
+                saved = GateService(self.store).gate(task_id, stage_id=stage_id)
+                if set(saved["reasons"]) <= {HIGH_RISK_BLOCKER}:
+                    resume_verdict = saved
             if resume_verdict is None:
                 current = self.tasks.snapshot(task_id)
                 self.tasks.transition(task_id, "VALIDATING", expected_revision=current["revision"], reason="Checking actual stage result")

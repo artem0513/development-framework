@@ -8,7 +8,7 @@ the child test process's temporary root to its physical path: hosted Windows
 TEMP may use an 8.3 spelling that deliberately fails lexical identity guards.
 
 With --parallel N the test files (all of them, or only the file names given
-after the options) are split into N groups balanced by the durations recorded
+after the options) are split into groups by the durations recorded
 by earlier parallel runs (file size when none is recorded).
 Each group runs in its own process and writes its own log; files in
 SERIAL_TEST_FILES run afterwards in one final group, alone, because their
@@ -26,8 +26,10 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -74,6 +76,18 @@ def main():
         stdin=None if interactive else subprocess.DEVNULL, env=pinned_environment(physical_temporary_root()))
 
 
+def cases(suite):
+    for test in suite:
+        yield from cases(test) if isinstance(test, unittest.TestSuite) else (test,)
+
+
+def load(start, piece):
+    name, _, part = piece.partition(":")
+    index, count = map(int, (part or "1/1").split("/"))
+    tests = list(cases(unittest.TestLoader().discover(start, pattern=name, top_level_dir=start)))
+    return unittest.TestSuite(tests[len(tests) * (index - 1) // count:len(tests) * index // count])
+
+
 def run_group(summary_path, start, names):
     sys.path.insert(0, os.getcwd())
     for stream in (sys.stdout, sys.stderr):
@@ -89,7 +103,7 @@ def run_group(summary_path, start, names):
         file_began = time.perf_counter()
         result.startTestRun()
         try:
-            unittest.TestLoader().discover(start, pattern=name, top_level_dir=start)(result)
+            load(start, name)(result)
         finally:
             result.stopTestRun()
         files[name] = {
@@ -122,19 +136,20 @@ def recorded_durations():
         if isinstance(seconds, (int, float)) and seconds >= 0} if isinstance(recorded, dict) else {}
 
 
-def balanced_groups(paths, count, durations):
+def pieces(paths, count, durations):
     sizes = {path.name: max(path.stat().st_size, 1) for path in paths}
     known = [path.name for path in paths if path.name in durations]
     seconds_per_byte = (sum(durations[name] for name in known) / sum(sizes[name] for name in known)
         if known and sum(durations[name] for name in known) > 0 else 1.0)
     weight = {path.name: durations.get(path.name, sizes[path.name] * seconds_per_byte) for path in paths}
-    groups = [[] for _ in range(min(count, len(paths)))]
-    totals = [0.0] * len(groups)
-    for name in sorted(weight, key=lambda name: (-weight[name], name)):
-        index = totals.index(min(totals))
-        groups[index].append(name)
-        totals[index] += weight[name]
-    return [sorted(group) for group in groups if group]
+    share = sum(weight.values()) / count / 2
+    found = []
+    for path in paths:
+        tests = len(re.findall(rb"^\s+def test", path.read_bytes(), re.MULTILINE))
+        parts = max(min(math.ceil(weight[path.name] / share), tests), 1) if share else 1
+        found.extend((-weight[path.name] / parts, path.name + (f":{part}/{parts}" if parts > 1 else ""))
+            for part in range(1, parts + 1))
+    return [piece for _, piece in sorted(found)]
 
 
 def launch_group(index, names, start, logs, temporary_root, serial=False):
@@ -162,7 +177,8 @@ def launch_group(index, names, start, logs, temporary_root, serial=False):
 
 def run_parallel(argv):
     parser = argparse.ArgumentParser(prog="run_tests.py", description="Run the test files in parallel groups.")
-    parser.add_argument("--parallel", type=int, required=True, metavar="N", help="number of concurrent groups")
+    parser.add_argument("--parallel", type=int, required=True, metavar="N", help="number of concurrent processes; "
+                        "they take the files longest first, and a slow file in parts: test_a.py:2/3 is the second third of its tests")
     parser.add_argument("--start", default="tests", help="test directory (default: tests)")
     parser.add_argument("--logs", type=Path, help="directory for group logs (default: outputs/test-runs/<time>)")
     parser.add_argument("files", nargs="*", metavar="FILE", help="test file names to run (default: every test*.py)")
@@ -182,11 +198,10 @@ def run_parallel(argv):
     logs.mkdir(parents=True, exist_ok=True)
     temporary_root = physical_temporary_root()
     serial = sorted(path.name for path in paths if path.name in SERIAL_TEST_FILES)
-    groups = balanced_groups([path for path in paths if path.name not in SERIAL_TEST_FILES], args.parallel,
-        recorded_durations())
+    groups = pieces([path for path in paths if path.name not in SERIAL_TEST_FILES], args.parallel, recorded_durations())
     began = time.perf_counter()
-    with ThreadPoolExecutor(max_workers=max(len(groups), 1)) as pool:
-        results = list(pool.map(lambda item: launch_group(item[0], item[1], start, logs, temporary_root),
+    with ThreadPoolExecutor(max_workers=args.parallel) as pool:
+        results = list(pool.map(lambda item: launch_group(item[0], [item[1]], start, logs, temporary_root),
             enumerate(groups, 1)))
     if serial:
         results.append(launch_group(len(groups) + 1, serial, start, logs, temporary_root, serial=True))
@@ -194,31 +209,32 @@ def run_parallel(argv):
 
 
 def report(results, elapsed):
-    durations = recorded_durations()
+    durations, seconds, problems = recorded_durations(), {}, {}
     total = failed = 0
-    problems = []
     for group in results:
         files = group["files"]
         tests = sum(entry["tests"] for entry in files.values())
-        bad = {name: entry for name, entry in files.items()
+        bad = {name: entry["failures"] + entry["errors"] + entry["unexpected_successes"] for name, entry in files.items()
             if entry["failures"] or entry["errors"] or entry["unexpected_successes"]}
         total += tests
-        failed += sum(len(entry["failures"]) + len(entry["errors"]) + len(entry["unexpected_successes"])
-            for entry in bad.values())
+        failed += sum(len(entry) for entry in bad.values())
         if group["returncode"] != 0 and not bad:
-            problems.append((f"group {group['index']}", [f"exited {group['returncode']} with no failing test"]))
-        problems.extend((name, entry["failures"] + entry["errors"] + entry["unexpected_successes"])
-            for name, entry in sorted(bad.items()))
-        durations.update({name: entry["seconds"] for name, entry in files.items() if entry["seconds"] is not None})
-        print(f"group {group['index']} ({'serial' if group['serial'] else 'parallel'}): {len(files)} files, "
+            problems[f"group {group['index']}"] = [f"exited {group['returncode']} with no failing test"]
+        for name, entry in files.items():
+            file = name.partition(":")[0]
+            seconds.setdefault(file, []).append(entry["seconds"])
+            if name in bad:
+                problems.setdefault(file, []).extend(bad[name])
+        print(f"group {group['index']} ({'serial' if group['serial'] else 'parallel'}): {' '.join(files)}, "
             f"{tests} tests, {len(bad)} failing files, "
             f"exit {group['returncode']}, {group['seconds']}s, log {group['log']}")
+    durations.update({name: round(sum(parts), 3) for name, parts in seconds.items() if None not in parts})
     try:
         DURATIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
         DURATIONS_FILE.write_text(json.dumps(dict(sorted(durations.items())), indent=2), encoding="utf-8")
     except OSError as error:
         print(f"durations not recorded: {error}", file=sys.stderr)
-    for name, tests in problems:
+    for name, tests in problems.items():
         print(f"FAIL {name}: {len(tests)} failing")
         for test in tests:
             print(f"  {test}")

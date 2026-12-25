@@ -304,7 +304,7 @@ def finish(store, task_id, base, *, allow_protected=False, allow_large=False, al
     if overrides:
         ci_line += ' with owner overrides: ' + ', '.join(overrides) + ' (' + _owner(override_owner) + ')'
     noted = [f"{f['check']}" for f in check['findings'] if f['level'] == 'INFO' and f['check'] in
-             {'protected_paths', 'diff_budget', 'test_deleted', 'test_skip_added', 'assertions_removed'}]
+             {'protected_paths', 'key_files', 'diff_budget', 'test_deleted', 'test_skip_added', 'assertions_removed'}]
     if noted:
         ci_line += ' (overridden checks: ' + ', '.join(noted) + ')'
     if quick:

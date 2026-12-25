@@ -2,6 +2,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import uuid
 
@@ -13,7 +14,7 @@ from .inspection import OBJECT_ID, SOURCE_STATUS, safe_git, source_status
 from .native_paths import state_io
 from .profiles import evaluate_contract_profiles, is_recorded
 from .projects import _safe_state
-from .prompts import resolve
+from .prompts import KIND as PROMPT_KIND, PREFIX, resolve
 from .state import append_event, encode, hash_value, read_record, text, transaction, write_record
 from .store import now
 from .tasks import TERMINAL_STATES, TRACKED_STEPS_FIELD, TaskService
@@ -516,6 +517,17 @@ def waiting_plans(store):
     return [key for key, state in _open_root_tasks(store, approved=False) if state == "AWAITING_APPROVAL"]
 
 
+def _of_session(store, task_id, session):
+    if read_record(store.db, "work_session", task_id + ":" + session)["payload"]:
+        return True
+    cited = [source.get("locator") for source in read_record(store.db, "task", task_id)["payload"]["contract"].get("sources", [])
+             if isinstance(source, dict) and source.get("id") == "REQUEST"]
+    cited += [json.loads(row[0]).get("user_message_ref") for row in store.db.execute(
+        "SELECT payload FROM runtime_events WHERE kind='approval' AND task_id=?", (task_id,))]
+    prompts = [read_record(store.db, PROMPT_KIND, str(ref).strip().partition(" ")[0].removeprefix(PREFIX))["payload"] for ref in cited]
+    return any(prompt and prompt["session_id"] == session for prompt in prompts)
+
+
 def _gate_item(task_id, status, reasons):
     problem = "; ".join(reasons[:GATE_REASON_LIMIT]) or "the gate is " + status
     if len(reasons) > GATE_REASON_LIMIT:
@@ -585,9 +597,21 @@ def describe(item):
     return line + ("; expected: " + item["expected"] if item.get("expected") else "")
 
 
-def report(store, task_id=None, *, run_gate=True):
+def _checked(store, task_id, run_gate):
+    try:
+        return open_items(store, task_id, run_gate=run_gate)
+    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
+        return {"task_id": task_id, "state": TaskService(store).snapshot(task_id)["state"], "accepted_blocked": [],
+                "items": [{"kind": "task", "id": task_id, "status": "UNCHECKED", "problem": "could not be checked ("
+                           + redact(error) + "); remove the cause, then run `ase task open-items " + task_id + "` again"}]}
+
+
+def report(store, task_id=None, *, run_gate=True, session=None):
     ids = [task_id] if task_id else active_task_ids(store)
-    tasks = [open_items(store, item, run_gate=run_gate) for item in ids]
+    waiting = [] if task_id else waiting_plans(store)
+    others = [key for key in ids + waiting if not _of_session(store, key, session)] if session else []
+    ids, waiting = ([key for key in keys if key not in others] for keys in (ids, waiting))
+    tasks = [_checked(store, item, run_gate) for item in ids]
     summary = []
     for task in tasks:
         if task["items"]:
@@ -602,10 +626,11 @@ def report(store, task_id=None, *, run_gate=True):
         elif "last_gate_status" in task:
             summary.append("- last gate run: " + (task["last_gate_status"] or "none") + "; `ase task open-items "
                            + task["task_id"] + "` without --no-gate runs the gate")
-    waiting = [] if task_id else waiting_plans(store)
     if waiting:
         summary.append("The owner has not approved the plan of " + ", ".join(waiting[:WAITING_LIMIT])
                        + (" and " + str(len(waiting) - WAITING_LIMIT) + " more" if len(waiting) > WAITING_LIMIT else "")
                        + ": no work on it starts before that (`ase task status TASK_ID`)")
     return {"status": "NOT_READY" if any(task["items"] for task in tasks) else "READY", "tasks": tasks,
-            "summary": summary, **({"waiting": waiting} if waiting else {})}
+            "summary": summary, **({"waiting": waiting} if waiting else {}),
+            **({"others": "Open tasks that are not of this session: " + workspace_state.listed(others)
+                + " (`ase task open-items` lists every open task)"} if others else {})}

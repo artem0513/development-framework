@@ -79,9 +79,9 @@ def groups(hunks, entries):
 
 
 def identity(fingerprint, specs, hunks, entries):
-    """What a recorded ablation is bound to: source, check commands, hunks and ledger."""
     return {'fingerprint': fingerprint, 'checks_sha256': hash_value([spec for spec in specs if spec.get('kind') in ACCEPTANCE_KINDS]),
-            'hunks_sha256': hash_value([hunk['id'] for hunk in hunks]), 'ledger_sha256': hash_value(entries)}
+            'hunks_sha256': hash_value([hunk['id'] for hunk in hunks]),
+            'ledger_sha256': hash_value({key: entry['reason'] for key, entry in entries.items()})}
 
 
 def ablate(store, task_id, contract, specs, hunks, files, fingerprint):
@@ -173,7 +173,7 @@ def ablation_gate(store, task_id, fingerprint, specs, hunks, entries):
     """(blocked reasons, coverage gaps) for the current source, checks, diff and ledger."""
     record = read_record(store.db, KIND, task_id)['payload']
     if not record or any(record.get(name) != value for name, value in identity(fingerprint, specs, hunks, entries).items()):
-        return ['Hunk ablation: missing or stale for the current source, checks and ledger; run `ase task ablate '
+        return ['Hunk ablation: missing or stale for the current source, checks and ledger reasons; run `ase task ablate '
                 + task_id + '`'], []
     if record['status'] == 'COPY_FAILED':
         return ['Hunk ablation: the workspace copy failed: ' + record.get('error', '')], []

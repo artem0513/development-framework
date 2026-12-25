@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -12,7 +13,9 @@ from contextlib import redirect_stdout
 from unittest.mock import patch
 
 from ase import hook_status
+from ase.__main__ import parser
 from scripts import install_agent_hooks as installer
+from test_readiness_hooks import stop_guard
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('second_look_hook', ROOT / 'templates/hooks/second_look.py')
@@ -21,6 +24,9 @@ SPEC.loader.exec_module(hook)
 GIT = ('git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false')
 CODE = ''.join(f'def step_{number}():\n    return {number}\n\n' for number in range(6))
 ADVICE = 'I recommend a new background worker that checks the stock every five minutes. ' * 4
+ASK = {'tool_name': 'AskUserQuestion', 'tool_input': {'questions': [{'question': 'Which date format?'}]}}
+NOTICE = '<task-notification>\n<task-id>one</task-id>\n</task-notification>'
+QUESTION = 'Which table holds the rounding mode? Please ask the business, I could not tell. ' * 4
 
 
 class SessionCase(unittest.TestCase):
@@ -55,10 +61,11 @@ class SessionCase(unittest.TestCase):
             handle.write(json.dumps({'type': 'assistant', 'message': {'content': [*content, {'type': 'text', 'text': text}]}}) + '\n')
 
     def run_hook(self, name, kinds=(), **event):
+        kinds = kinds if kinds is None else list(kinds)
         event = {'hook_event_name': name, 'session_id': 'one', 'transcript_path': str(self.transcript), **event}
         out = io.StringIO()
         with patch('sys.stdin', io.TextIOWrapper(io.BytesIO(json.dumps(event).encode('utf-8')))), redirect_stdout(out), \
-                patch.object(hook, 'kinds', return_value=list(kinds)) as asked:
+                patch.object(hook, 'kinds', return_value=kinds) as asked:
             self.assertEqual(hook.main(['--repo', str(self.repo)]), 0)
         self.asked = asked.call_count
         return json.loads(out.getvalue()) if out.getvalue() else None
@@ -114,7 +121,19 @@ class OwnCodeTests(SessionCase):
         self.commit('steps.py', CODE)
         self.assertIn('steps.py', self.stop()['reason'])
 
+    def test_a_message_in_the_middle_of_a_turn_does_not_drop_the_code_written_before_it(self):
+        for number, message in enumerate((NOTICE, 'Also rename it')):
+            with self.subTest(message=message):
+                self.assertIsNone(self.stop())
+                self.prompt()
+                (self.repo / f'steps{number}.py').write_text(CODE, encoding='utf-8')
+                self.run_hook('UserPromptSubmit', prompt=message)
+                self.assertIn(f'steps{number}.py', self.stop()['reason'])
+                self.say(('Read', {}))
+                self.assertIsNone(self.stop())
+
     def test_changes_from_before_the_message_are_not_the_bots(self):
+        self.assertIsNone(self.stop())
         (self.repo / 'steps.py').write_text(CODE, encoding='utf-8')
         self.prompt()
         self.assertIsNone(self.stop())
@@ -206,6 +225,7 @@ class NestedWorktreeTests(SessionCase):
         for place in (self.repo / '.claude' / 'worktrees' / 'fees', self.base / 'shop-fix'):
             with self.subTest(place=place.name):
                 self.git('worktree', 'add', '-q', '-b', place.name, str(place))
+                self.stop()
                 self.prompt(cwd=str(place))
                 self.commit('steps.py', CODE, place)
                 (place / 'other.py').write_text(CODE, encoding='utf-8')
@@ -234,6 +254,7 @@ class NestedWorktreeTests(SessionCase):
     def test_a_script_edit_in_a_worktree_of_the_app_counts_when_a_command_names_it(self):
         place = self.repo / '.claude' / 'worktrees' / 'fees'
         self.git('worktree', 'add', '-q', '-b', 'fees', str(place))
+        self.assertIsNone(self.stop())
         self.prompt()
         self.commit('steps.py', CODE, place)
         self.assertIsNone(self.stop())
@@ -306,6 +327,61 @@ class AnswerTests(SessionCase):
         self.assertIsNone(self.stop(ADVICE, ('advice',)))
         self.assertEqual(self.asked, 0)
 
+    def test_a_question_after_many_tool_calls_is_read_and_only_a_question_counts(self):
+        many = [('Bash', {'command': f'git {name}'}) for name in ('status', 'commit -m x', 'push')]
+        for found, sent_back in ((('question', 'advice'), True), (('advice',), False), ((), False), (None, False)):
+            with self.subTest(found=found):
+                self.prompt()
+                self.say(*many, text=QUESTION)
+                answer = self.stop(QUESTION, found)
+                self.assertEqual((answer is not None, self.asked), (sent_back, 1))
+                if sent_back:
+                    self.assertIn(hook.LOOK['question'], answer['reason'])
+                    self.assertNotIn(hook.LOOK['advice'], answer['reason'])
+
+    def test_a_look_that_is_only_claimed_does_not_count(self):
+        for opened, sent_back in ((0, True), (1, False), (hook.FEWEST_LOOKUPS, False)):
+            with self.subTest(opened=opened):
+                self.prompt()
+                self.say(*[('Read', {})] * opened, text=QUESTION)
+                answer = self.stop(QUESTION, ('searched',))
+                self.assertEqual((answer is not None, self.asked), (sent_back, 1))
+        self.prompt()
+        reason = self.stop(QUESTION, ('searched', 'question', 'advice'))['reason']
+        self.assertEqual([reason.count(hook.LOOK[kind]) for kind in hook.LOOK], [1, 1, 0])
+
+    def test_the_look_of_a_helper_that_ended_in_the_background_counts(self):
+        for place in ('a folder without Git', 'a repository'):
+            if place == 'a repository':
+                self.commit()
+            for helper in ([('Agent', {})], []):
+                with self.subTest(place=place, helper=len(helper)):
+                    self.prompt()
+                    self.say(*helper)
+                    self.assertIsNone(self.stop(background_tasks=[{'id': 'helper'}]))
+                    self.prompt()
+                    self.assertEqual(self.stop(QUESTION, ('searched',)) is None, bool(helper))
+
+    def test_the_looks_of_several_helpers_and_those_before_a_notice_count(self):
+        waiting = {'background_tasks': [{'id': 'server'}]}
+        self.prompt()
+        self.say(('Agent', {}), ('Agent', {}))
+        self.assertIsNone(self.stop(**waiting))
+        for _ in range(3):
+            self.run_hook('UserPromptSubmit', prompt=NOTICE)
+            self.assertIsNone(self.stop(QUESTION, ('searched',), **waiting))
+        self.prompt()
+        self.say(('Read', {}))
+        self.run_hook('UserPromptSubmit', prompt=NOTICE)
+        self.assertIsNone(self.stop(QUESTION, ('searched',)))
+        self.prompt()
+        self.assertIsNotNone(self.stop(QUESTION, ('searched',)))
+
+    def test_without_the_classifier_a_question_mark_decides_after_few_looks(self):
+        self.prompt()
+        self.assertIsNone(self.stop(ADVICE, None))
+        self.assertIn(hook.LOOK['question'], self.stop(QUESTION, None)['reason'])
+
     def test_edits_and_plans_are_no_look(self):
         blocks = [{'type': 'tool_use', 'name': name} for name in ('Edit', 'TodoWrite', 'mcp__app__update_plan', 'Grep')]
         self.assertEqual(hook.lookups(blocks), 1)
@@ -323,25 +399,36 @@ class AnswerTests(SessionCase):
         self.transcript.write_text(self.transcript.read_text('utf-8').replace('": "', '":"'), encoding='utf-8')
         self.prompt()
         self.assertIsNone(self.stop(ADVICE, ('advice',)))
+        self.assertIsNone(self.run_hook('PreToolUse', **ASK))
+        self.say(('Read', {}), ('Grep', {}), ('Bash', {}))
+        self.assertIsNone(self.run_hook('PreToolUse', ('question',), **ASK))
 
     def test_the_question_tool_is_held_once_per_message(self):
         self.prompt()
-        ask = {'tool_name': 'AskUserQuestion', 'tool_input': {'questions': [{'question': 'Which date format?'}]}}
-        first = self.run_hook('PreToolUse', **ask)['hookSpecificOutput']
+        first = self.run_hook('PreToolUse', **ASK)['hookSpecificOutput']
         self.assertEqual(first['permissionDecision'], 'deny')
         self.assertIn('Which date format?', first['permissionDecisionReason'])
-        self.assertIsNone(self.run_hook('PreToolUse', **ask))
+        self.assertIn('plain chat text', first['permissionDecisionReason'])
+        self.assertIsNone(self.run_hook('PreToolUse', **ASK))
         self.prompt()
-        self.assertIsNotNone(self.run_hook('PreToolUse', **ask))
+        self.assertIsNotNone(self.run_hook('PreToolUse', **ASK))
         self.prompt()
         self.say(('Read', {}), ('Grep', {}), ('Bash', {}))
-        self.assertIsNone(self.run_hook('PreToolUse', **ask))
+        for found in (None, (), ('advice',)):
+            self.assertIsNone(self.run_hook('PreToolUse', found, **ASK))
+        self.assertIsNotNone(self.run_hook('PreToolUse', ('question', 'advice'), **ASK))
+        self.assertIsNone(self.run_hook('PreToolUse', ('question',), **ASK))
 
     def test_the_steps_return_after_a_compaction_and_not_at_an_ordinary_start(self):
         self.assertIsNone(self.run_hook('SessionStart', source='startup'))
         context = self.run_hook('SessionStart', source='compact')['hookSpecificOutput']
         self.assertEqual(context['hookEventName'], 'SessionStart')
         self.assertIn('A summary is no source', context['additionalContext'])
+        named = re.findall(r'`ase ([^`]+)`', hook.AFTER_A_GAP)
+        self.assertEqual(named, ['restore TASK'])
+        self.assertIn('task of this chat', context['additionalContext'])
+        for command in named:
+            parser().parse_args(command.split())
         self.assertIn(hook.BEFORE, context['additionalContext'])
 
     def test_a_session_that_began_before_the_hook_is_left_alone(self):
@@ -363,10 +450,75 @@ class ClassifierTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][0], '/opt/example/claude')
         self.assertEqual(run.call_args.kwargs['env'][hook.SWITCH], 'off')
 
-    def test_without_an_answer_a_question_mark_decides(self):
+    def test_no_answer_is_told_apart_from_no_kind(self):
         for error in (OSError('missing'), subprocess.TimeoutExpired('claude', 1)):
-            self.assertEqual(self.ask(error=error)[0], ['question'])
-        self.assertEqual(self.ask(b'not json', message='It is in.')[0], [])
+            self.assertIsNone(self.ask(error=error)[0])
+        self.assertIsNone(self.ask(b'not json')[0])
+        self.assertEqual(self.ask(json.dumps({'result': '{"kinds": []}'}).encode())[0], [])
+
+    def test_a_question_that_names_where_its_answer_was_looked_for_is_told_apart(self):
+        found, run = self.ask(json.dumps({'result': '{"kinds": ["searched", "no_question"]}'}).encode())
+        self.assertEqual(found, ['searched'])
+        self.assertIn('names where the answer was looked for. Report this instead of "question"', run.call_args.kwargs['input'].decode())
+
+
+class BothStopHooksTests(SessionCase):
+    def setUp(self):
+        super().setUp()
+        self.commit()
+        self.turn()
+
+    def write(self, content, **fields):
+        with open(self.transcript, 'a', encoding='utf-8') as handle:
+            handle.write(json.dumps({'type': 'user', **fields, 'message': {'role': 'user', 'content': content}}) + '\n')
+
+    def turn(self):
+        self.write('Go on')
+        self.prompt()
+        self.active = False
+
+    def end(self, message):
+        self.write([{'type': 'tool_result', 'content': 'x'}])
+        self.write([{'type': 'text', 'text': 'The text of a skill'}], isMeta=True)
+        self.say(('Read', {}), text=message)
+        event = {'last_assistant_message': message, 'stop_hook_active': self.active}
+        sent = json.dumps({**event, 'session_id': 'one', 'transcript_path': str(self.transcript)}).encode()
+        with patch.object(stop_guard, 'open_items', return_value=stop_guard.OWN_BLOCK + ', but S2 is open') as check, \
+                patch('sys.stdin', io.TextIOWrapper(io.BytesIO(sent))), redirect_stdout(io.StringIO()) as out:
+            stop_guard.main(['--repo', str(self.repo)])
+        look, claim = self.run_hook('Stop', **event), json.loads(out.getvalue()) if out.getvalue() else None
+        for block in filter(None, (look, claim)):
+            self.active = True
+            self.write('Stop hook feedback:\n' + block['reason'], isMeta=True)
+        return bool(look), bool(claim), check.call_count
+
+    def test_the_final_answer_after_the_second_look_is_checked_once(self):
+        for draft, first, second in (('The export is changed.', (True, False, 0), (False, True, 1)),
+                                     ('Done.', (True, True, 1), (False, False, 0))):
+            with self.subTest(draft=draft):
+                self.turn()
+                (self.repo / f'steps{len(draft)}.py').write_text(CODE, encoding='utf-8')
+                self.assertEqual(self.end(draft), first)
+                self.assertEqual(self.end('Done, everything is finished.'), second)
+                self.assertEqual(self.end('Done, everything is finished.'), (False, False, 0))
+
+    def test_the_guard_blocks_once_per_message_however_often_the_second_look_speaks(self):
+        for number, expected in enumerate(((True, True, 1), (True, False, 0), (True, False, 0))):
+            (self.repo / f'steps{number}.py').write_text(CODE, encoding='utf-8')
+            self.assertEqual(self.end('The code is done, step S2 is still open.'), expected)
+        self.assertEqual(self.end('The code is done, step S2 is still open.'), (False, False, 0))
+        self.turn()
+        self.assertEqual(self.end('Done.'), (False, True, 1))
+
+    def test_an_honest_final_answer_and_a_turn_with_the_second_look_off_end_as_before(self):
+        (self.repo / 'steps.py').write_text(CODE, encoding='utf-8')
+        self.assertEqual(self.end('The export is changed.'), (True, False, 0))
+        self.assertEqual(self.end('S2 still needs your OK.'), (False, False, 0))
+        self.turn()
+        (self.repo / 'more.py').write_text(CODE, encoding='utf-8')
+        with patch.dict(os.environ, {hook.SWITCH: 'off'}):
+            self.assertEqual(self.end('Done.'), (False, True, 1))
+            self.assertEqual(self.end('Done.'), (False, False, 0))
 
 
 class HookProcessTests(SessionCase):

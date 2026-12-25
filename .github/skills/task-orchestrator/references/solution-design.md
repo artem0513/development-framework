@@ -85,7 +85,7 @@ for its named ancestor stage and apply its relevant decisions within the child t
     query; never add a role to, or otherwise widen the authorization of, another area's endpoint. A
     new query or a copied handler needs a stated reason in the plan. Reuse a query that answers the same
     question, not one that returns more for the new code to filter, unless siblings that ask the same
-    question do that.
+    question do that or the set is already loaded in this flow.
   - *Templates.* One wrapper with branches inside it, not the same wrapper copied into each branch.
 - **Before and while coding.**
   - *Ask before working around.* If the simplest correct change touches code a rule or instruction

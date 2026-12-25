@@ -270,6 +270,27 @@ class NestedRepositoryTests(unittest.TestCase):
         self.assertIsNotNone(record_baseline(self.store, "doc", self.tasks.snapshot("doc")["contract"]))
         self.assertIsNone(record_baseline(self.store, "doc", self.tasks.snapshot("doc")["contract"]))
 
+    def test_a_plan_may_name_existing_code_of_another_clone_of_the_workspace(self):
+        from ase.review.hunks import CATEGORIES
+        (self.base / "outside.py").write_text("RATE = 1\n", encoding="utf-8")
+        listed = {"query": ["def total("], "places": [{"at": "src/orders/app.py:1", "effect": "requested", "why": "It rounds."}]}
+        intent = {"problem": "Totals show too many digits.", "requirements": [{"id": "R1", "text": "Totals are rounded."}],
+                  "unchanged": list(CATEGORIES), "trace": {"path": ["src/orders/app.py:2 rounds"], "entry_points": listed,
+                                                          "consumers": listed, "unverified": []}}
+        for number, (place, missing) in enumerate((("src/billing/invoice.py:1", False), ("src/billing/invoice.py:9", True),
+                                                   ("src/billing/absent.py:1", True), ("../outside.py:1", True),
+                                                   ((self.base / "outside.py").as_posix() + ":1", True))):
+            task = self.tasks.create({**contract("sibling" + str(number), ["src/orders"]), "change_justification": {"version": 1},
+                                      "intent": {**intent, "pattern": "rates -> `" + place + "`"}})
+            propose = lambda: self.tasks.propose(task["task_id"], {"summary": "Round totals", "stage_ids": ["change"]},
+                                                 expected_revision=task["revision"])
+            with self.subTest(place=place):
+                if missing:
+                    with self.assertRaisesRegex(ValueError, "intent.pattern cites lines that do not exist: "):
+                        propose()
+                else:
+                    self.assertEqual(propose()["tell_owner_in_plan"], ["Nearest existing code: rates -> `" + place + "`"])
+
     def test_revised_repository_without_a_base_ref_is_refused_not_kept(self):
         self.approved("moved", repository={"path": "."}, resources=["README.md"])
         task = self.tasks.snapshot("moved")

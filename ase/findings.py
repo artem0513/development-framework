@@ -435,13 +435,14 @@ def _change_evidence_sha256(files):
 
 
 def capture_in_use(store, task_id):
-    """True when the task's request or plan approval cites a captured prompt, so capture works for this task."""
+    from .prompts import current_session, recent
     from .tasks import TaskService, current_approval_decisions
     task = TaskService(store).snapshot(task_id)
-    contract = task.get('contract') or {}
-    request = next((s for s in contract.get('sources', []) if isinstance(s, dict) and s.get('id') == 'REQUEST'), {})
-    refs = [request.get('locator', ''), *(decision['user_message_ref'] for decision in current_approval_decisions(store.db, task))]
-    return any(str(ref).strip().startswith('prompt:') for ref in refs)
+    refs = [*(s.get('locator') for s in (task.get('contract') or {}).get('sources', []) if isinstance(s, dict)),
+            *(decision['user_message_ref'] for decision in current_approval_decisions(store.db, task))]
+    session = current_session()
+    return (any(str(ref).strip().startswith('prompt:') for ref in refs)
+            or bool(session) and any(row['session_id'] == session for row in recent(store, None)))
 
 
 class Findings:

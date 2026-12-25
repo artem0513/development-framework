@@ -236,7 +236,7 @@ def _finish_setup(root, opened, requested, manifest, result, answer, clones, pre
     if denied and 'claude' in installed(root) and COPILOT_DENIED not in warnings:
         warnings = [*warnings, COPILOT_DENIED]
     visible = _hidden_hooks(root) if manifest['private'] else None
-    doctor = installer.post_update_check(manifest, previous or UNKNOWN, run_tests=False)
+    doctor = installer.post_update_check(manifest, previous or UNKNOWN)
     complete = doctor['status'] == 'COMPLETE'
     tell = ['Installed in ' + str(root) + ' only.' + (' Git does not see its files, so they cannot be committed.'
                                                       if manifest['private'] and not visible else '')]

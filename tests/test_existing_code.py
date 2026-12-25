@@ -1,3 +1,4 @@
+from itertools import zip_longest
 import json
 from pathlib import Path
 import shutil
@@ -9,7 +10,9 @@ import unittest
 from unittest.mock import patch
 
 from ase import ci_check
-from ase.review import existing_code as search, justification_sessions as sessions, service
+from ase.protocol import validate_payload
+from ase.evidence.representation import part_key
+from ase.review import blind, existing_code as search, justification_sessions as sessions, service
 from ase.review.complexity import count
 from ase.review.existing_code import IDIOM_PLACES, existing_code
 from ase.review.hunks import diff_hunks, patterns_from
@@ -95,11 +98,148 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(len(hits({**before, **blob}, {**after, **blob})), 1)
         self.assertLess(time.monotonic() - started, 30)
 
+    def test_a_new_flat_file_of_thousands_of_lines_does_not_stall_the_search(self):
+        for path, head, row, end in (
+                ('db/seed.sql', '', "INSERT INTO Cities (Id, Name) VALUES (%d, N'City number %d');\n", ''),
+                ('web/orders.ts', 'export const texts = {\n', "  'orders.row%d.title': 'Order row %d is open',\n", '};\n'),
+                ('src/Seed.cs', 'public class Seed\n{\n    public static void Fill(Shop shop)\n    {\n',
+                 '        shop.Cities.Add(new City(%d, "City number %d"));\n', '    }\n}\n')):
+            with self.subTest(path):
+                rows = head + ''.join(row % (index, index) for index in range(3000)) + end
+                before = {'other/' + path: rows.replace('number', 'no.').replace('is open', 'is closed')}
+                started = time.monotonic()
+                searched(before, {**before, path: rows})
+                self.assertLess(time.monotonic() - started, 5)
+
     def test_shared_literals_and_calls_are_found_when_no_line_is_repeated(self):
         before = {'src/shared/codes.py': "def clean(value):\n    text = normalize('NFKC', value)\n"
                                          "    return text.translate(INVISIBLE)\n", ORDERS: 'ROWS = []\n'}
         code = "def order_code(row):\n    return normalize('NFKC', row.code).translate(HIDDEN_MARKS).upper()\n"
         self.assertEqual([hit['at'] for hit in hits(*self.added(code, before=before))], ['src/shared/codes.py:1'])
+
+    def test_copied_lines_that_belong_to_no_new_thing_are_found_in_any_language(self):
+        request = ('        using var request = new HttpRequestMessage(HttpMethod.Post, _options.Url);\n'
+                   '        request.Headers.Add("X-Api-Key", _options.ApiKey);\n'
+                   '        request.Content = JsonContent.Create(invoice);\n'
+                   '        using var response = await _client.SendAsync(request, token);\n'
+                   '        response.EnsureSuccessStatusCode();\n')
+        method = 'public class %s\n{\n    public async Task SaveAsync(Invoice invoice)\n    {\n        _log.Saved(invoice.Id);\n%s    }\n}\n'
+        query = ('CREATE PROCEDURE dbo.%s @From date AS\nSELECT o.Id, o.Total, c.Name\nFROM Orders o\n'
+                 'JOIN Customers c ON c.Id = o.CustomerId\nWHERE o.Total > 0 AND o.Created >= @From\nORDER BY o.Created;\n')
+        table = ('  <table>\n    <tr>\n      <th>Order number</th>\n      <th>Customer name</th>\n      <th>Total amount</th>\n'
+                 '    </tr>\n  </table>\n')
+        sale = 'contract %s {\n    function pay(address account, uint256 amount) external {\n        paid[account] += amount;\n%s    }\n}\n'
+        guards = ('        require(msg.sender == owner, "Only the owner may pay out");\n'
+                  '        require(block.timestamp > closingTime, "The sale is still open");\n'
+                  '        require(balances[account] >= amount, "The balance is too small");\n')
+        for path, before, after, place, line in (
+                ('src/Mail.cs', method % ('Mail', ''), method % ('Mail', request), 'src/Bill.cs:3',
+                 'using var request = new HttpRequestMessage(HttpMethod.Post, _options.Url);'),
+                ('db/report.sql', None, query % 'Report', 'db/open.sql:1', 'SELECT o.Id, o.Total, c.Name'),
+                ('web/report.html', '<main>\n</main>\n', '<main>\n' + table + '</main>\n', 'web/open.html:3',
+                 '<th>Order number</th>'),
+                ('src/Shop.sol', sale % ('Shop', ''), sale % ('Shop', guards), 'src/Sale.sol:2',
+                 'require(msg.sender == owner, "Only the owner may pay out");')):
+            with self.subTest(path):
+                existing = {'src/Bill.cs': method % ('Bill', request), 'db/open.sql': query % 'Open',
+                            'web/open.html': '<main>\n' + table + '</main>\n', 'src/Sale.sol': sale % ('Sale', guards)}
+                thing, = searched({**existing, path: before} if before else existing, {**existing, path: after})
+                self.assertEqual((thing['kind'], thing['line'], [hit['at'] for hit in thing['hits']]), ('lines', line, [place]))
+
+    def test_imports_registrations_and_two_shared_lines_are_no_copied_block(self):
+        imports = ("import { HttpClient, HttpParams } from '@angular/common/http';\nimport { Injectable } from '@angular/core';\n"
+                   "import {\n  OrderService,\n  CustomerService,\n  InvoiceService,\n  NotificationService,\n} from '../services';\n")
+        usings = 'using System.Net.Http.Json;\nusing Microsoft.EntityFrameworkCore;\nusing Shop.Api.Data;\nusing Shop.Api.Dtos;\n'
+        requires = ("const express = require('express');\nconst { validate } = require('../shared/validate');\n"
+                    "let logger = require('../shared/logger')('orders');\nconst {\n  createOrder,\n} = require('../shared/orders');\n"
+                    "require('dotenv').config();\n")
+        joined = ("var express = require('express'),\n    path = require('path'),\n    helmet = require('helmet'),\n"
+                  "    logger = require('../shared/logger'),\n    orders = require('../shared/orders');\n")
+        modules = ('local json = require("cjson")\nlocal redis = require("resty.redis")\nlocal orders = require("shop.orders")\n'
+                   'local limits = require("shop.limits")\n')
+        services = 'builder.Services.AddScoped<I%s, %s>();\n'
+        for path, text, added in (
+                ('web/orders.ts', imports, imports), ('src/Orders.cs', usings, usings), ('api/orders.js', requires, requires),
+                ('api/routes.js', joined, joined), ('src/orders.lua', modules, modules),
+                ('src/Program.cs', ''.join(services % (name, name) for name in ('Orders', 'Invoices', 'Customers')),
+                 ''.join(services % (name, name) for name in ('Suppliers', 'Products', 'Shipments'))),
+                (SHARED, "RATES = load_rates('rates.csv', year)\nTOTALS = sum_rows(orders, currency='EUR')\n",
+                 "RATES = load_rates('rates.csv', year)\nTOTALS = sum_rows(orders, currency='EUR')\n")):
+            with self.subTest(path):
+                found = searched({path: text}, {path: text, 'other/' + path: added})
+                self.assertEqual([thing for thing in found if 'hits' in thing], [])
+
+    def test_a_copied_condition_and_the_block_around_it_each_show_their_own_lines(self):
+        guard = "    if order.total > MAX_TOTAL and region in CLOSED_REGIONS:\n        raise ClosedRegion(region, order.total)\n"
+        second = ("    if order.owner not in ACTIVE_OWNERS:\n        warn_support(order.owner, order.number)\n"
+                  "        raise UnknownOwner(order.owner, order.number)\n")
+        longer = guard + ''.join('        %s(region, order.number)\n' % name for name in (
+            'warn_owner', 'count_refusal', 'store_refusal', 'close_region'))
+        rows = "    rows = load_rows(order, region)\n    rates = load_rates('rates.csv', order.year)\n"
+        first = rows + '    total = sum(row.amount * rates[row.code] for row in rows)\n'
+        last = "    store_total(order.number, total)\n    send_receipt(order.customer, total)\n    print_label(order.address, 'large')\n"
+        steps, other = first + last, 'def close_order(order, region):\n'
+        for name, block, expected in (('guard above', guard + steps, [[1, 2, 3], [1, 4, 5, 6, 7, 8]]),
+                                      ('guard below', steps + guard, [[1, 8, 9], [1, 2, 3, 4, 5, 6]]),
+                                      ('guard between', first + guard + last, [[1, 5, 6], [1, 2, 3, 4, 7, 8]]),
+                                      ('long guard', longer + steps, [[1, 2, 3, 4, 5, 6], [1, 8, 9, 10, 11, 12]]),
+                                      ('two guards', guard + second, [[1, 2, 3, 4, 5, 6]]),
+                                      ('two lines beside the guard', guard + rows, [[1, 2, 3]])):
+            with self.subTest(name):
+                before = {SHARED: other + block, ORDERS: 'def export(order, region):\n    audit(order)\n'}
+                found = [hit for thing in searched(before, {**before, ORDERS: before[ORDERS] + block}) for hit in thing.get('hits', [])]
+                self.assertEqual({hit['at'] for hit in found}, {SHARED + ':1'})
+                self.assertEqual([[int(row.split(':')[0]) for row in hit['excerpt']] for hit in found], expected)
+        for above, below, expected in ((longer, second, [1, 2, 3, 8, 9, 10]), (second, longer, [1, 5, 6, 7, 8, 9])):
+            with self.subTest('two guards in the other order', expected=expected):
+                before = {SHARED: other + above + below, ORDERS: 'def export(order, region):\n    audit(order)\n'}
+                found = searched(before, {**before, ORDERS: before[ORDERS] + below + above})
+                self.assertEqual([[int(row.split(':')[0]) for row in hit['excerpt']] for thing in found for hit in thing.get('hits', [])],
+                                 [expected])
+        between = [''.join('    audit_%s%d(order)\n' % (part, step) for step in range(9)) for part in ('price', 'stock', 'owner')]
+        for name, blocks, expected in (('each hunk its own', (guard, first, last, first), [3, 4, 4]),
+                                       ('partly shown', (first, first + last), [4, 4]),
+                                       ('one new line', (first, rows + last.splitlines(True)[0]), [5])):
+            with self.subTest(name):
+                before = {SHARED: other + guard + steps, ORDERS: 'def export(order, region):\n' + ''.join(between)}
+                after = 'def export(order, region):\n' + ''.join(map(''.join, zip_longest(blocks, between, fillvalue='')))
+                found = [thing for thing in searched(before, {**before, ORDERS: after}) if 'hits' in thing]
+                self.assertEqual(len({thing['hunk'] for thing in found}), len(expected))
+                self.assertEqual([len(hit['excerpt']) for thing in found for hit in thing['hits']], expected)
+        with self.subTest('two new copies'):
+            before = {path: 'def %s(order, region):\n    audit(order)\n' % name for path, name in ((SHARED, 'close'), (ORDERS, 'export'))}
+            found = searched(before, {path: text + guard + steps for path, text in before.items()})
+            self.assertEqual([hit['at'] for thing in found for hit in thing.get('hits', [])], [SHARED + ':1'] * 2)
+
+    def test_a_local_arrow_function_is_a_place_of_its_own_and_a_one_line_lambda_is_not(self):
+        body = ("    const total = rows.reduce((sum, row) => sum + row.price * row.count, 0);\n"
+                "    await saveSummary({ total, country, items: rows.length });\n    closeDialog('summary', total);\n  };\n")
+        hook = ('export function useCart(rows: Row[], country: string) {\n  const refresh = async () => {\n' + body
+                + '%s  return refresh;\n}\n')
+        copy = '  const submit = async () => {\n    log(rows);\n' + body
+        self.assertEqual([hit['at'] for thing in searched({'web/cart.ts': hook % ''}, {'web/cart.ts': hook % copy})
+                          for hit in thing.get('hits', [])], ['web/cart.ts:2'])
+        method = 'public class %s\n{\n    public void Send(Order[] orders, string region)\n    {\n        _log.Started(region);\n%s    }\n}\n'
+        steps = ('        var price = (Order order) => order.Net * order.Rate;\n'
+                 '        var total = orders.Where(order => order.Region == region).Sum(price);\n'
+                 '        _mail.SendTotal("orders-total", region, total);\n')
+        before = {'src/Bill.cs': method % ('Bill', steps), 'src/Mail.cs': method % ('Mail', '')}
+        self.assertEqual([hit['at'] for thing in searched(before, {**before, 'src/Mail.cs': method % ('Mail', steps)})
+                          for hit in thing.get('hits', [])], ['src/Bill.cs:3'])
+
+    def test_a_block_is_compared_with_the_method_it_was_pasted_into(self):
+        steps = ("    rows = load_rows(order, region)\n    rates = load_rates('rates.csv', order.year)\n"
+                 "    store_total(order.number, sum_rows(rows, rates))\n")
+        text = 'def close_order(order, region):\n%s\n\ndef lock_order(order, region):\n%s'
+        report = '    report(order)\n'
+        for name, before, after, expected in (
+                ('copied from the method above', (steps, report), (steps + report, report + steps), [ORDERS + ':1']),
+                ('already in the same method', (report, steps),
+                 (report + '    notify_owner(order.number, region)\n', steps + steps), [])):
+            with self.subTest(name):
+                self.assertEqual(len(diff_hunks([(ORDERS, text % before, text % after)], PATTERNS)), 1)
+                found = searched({ORDERS: text % before}, {ORDERS: text % after})
+                self.assertEqual([hit['at'] for thing in found for hit in thing.get('hits', [])], expected)
 
     def test_a_similar_name_is_a_hint_and_no_hit(self):
         code = 'def working_days_left(order):\n    return order.promised - order.spent\n'
@@ -120,7 +260,9 @@ class SearchTests(unittest.TestCase):
     def test_only_code_is_searched_and_a_commented_line_is_no_code(self):
         for path, expected in (('src/orders/export.py', True), ('src/orders/export.cs', True), ('src/orders/export.lua', True),
                                ('src/logo.png', False), ('lib/pdf.dll', False), ('docs/export.md', False),
-                               ('src/settings.json', False), ('src/api_pb2.py', False)):
+                               ('src/settings.json', False), ('src/api_pb2.py', False), ('src/Orders.csproj', False),
+                               ('Directory.Build.props', False), ('build/Orders.targets', False), ('Orders.slnx', False),
+                               ('build/all.proj', False)):
             with self.subTest(path):
                 self.assertEqual(search.searched(path), expected)
         for path, text in ((SHARED, ''.join('#' + line.strip() + '\n' for line in WORKING_DAYS.splitlines())),
@@ -185,21 +327,18 @@ class SearchTests(unittest.TestCase):
 class GateTests(unittest.TestCase):
     places = [SHARED + ':4', 'src/shared/calendar.py:9']
 
-    def gate(self, answers, existing='none found', owner=None):
+    def gate(self, answers, owner=None):
         thing = {'hunk': ORDERS + '#1', 'kind': 'functions', 'line': 'def delivery_time(ordered, due, closed):',
                  'hits': [{'at': at, 'excerpt': []} for at in self.places]}
         plain = {'hunk': ORDERS + '#1', 'kind': 'conditions', 'line': 'if closed:'}
-        payload = {'existing_mechanisms': [{'item': 1, 'existing': existing, 'reason': 'searched'},
-                                           {'item': 2, 'existing': 'none found', 'reason': 'searched'}],
-                   'hit_answers': answers}
         entries = {ORDERS + '#1': {'owner_approval': owner}} if owner else {}
-        with patch.object(sessions, '_payload', return_value=payload):
+        with patch.object(sessions, '_payload', return_value={'hit_answers': answers}):
             return sessions.complexity_gate({}, [thing, plain], entries)
 
     def answer(self, at, fits=False, why='It counts calendar days for invoices.', item=1):
         return {'item': item, 'at': at, 'fits': fits, 'why': why}
 
-    def test_none_found_needs_the_reason_for_every_hit(self):
+    def test_every_hit_needs_the_reason_why_it_does_not_fit(self):
         settled = [self.answer(at) for at in self.places]
         self.assertEqual(self.gate(settled), ([], []))
         for name, answers in (('no answers', []), ('one hit left out', settled[:1]),
@@ -218,21 +357,28 @@ class GateTests(unittest.TestCase):
         quoted = {'ref': 'chat:owner-reply', 'quote': 'Keep both counts.'}
         self.assertEqual(self.gate(answers, owner=quoted), ([], found))
 
-    def test_a_cited_mechanism_is_one_finding_without_its_hits(self):
-        found, _ = self.gate([], existing=SHARED + ':4 working_days')
-        self.assertEqual(len(found), 1)
-        self.assertIn('could use the existing ' + SHARED + ':4', found[0])
-
     def test_the_session_must_answer_each_hit_and_nothing_more_without_hits(self):
         base = {'type': 'object', 'properties': {}, 'required': []}
         thing = {'hunk': 'a#1', 'kind': 'functions', 'line': 'def f():'}
-        self.assertNotIn('hit_answers', sessions.schema(base, sessions.COMPLEXITY, ['a#1'], ['R1'], [thing])['properties'])
+        fields = sessions.schema(base, sessions.COMPLEXITY, ['a#1'], ['R1'], [thing])['properties'].values()
+        self.assertEqual({field.get('minItems', 0) for field in fields}, {0})
         repeated = {**thing, 'hits': [{'at': at, 'excerpt': []} for at in self.places]}
         schema = sessions.schema(base, sessions.COMPLEXITY, ['a#1'], ['R1'], [thing, repeated, repeated])
         self.assertIn('hit_answers', schema['required'])
         rows = schema['properties']['hit_answers']
         self.assertEqual((rows['minItems'], rows['maxItems']), (4, 4))
         self.assertEqual(rows['items']['properties']['at']['enum'], sorted(self.places))
+
+    def test_each_new_thing_and_each_hunk_can_get_its_existing_equivalent(self):
+        base = {'type': 'object', 'properties': {}, 'required': [], 'additionalProperties': False}
+        things = [{'hunk': 'a#1', 'kind': 'functions', 'line': 'def %s():' % name} for name in ('code', 'day', 'state')]
+        rows = [{'hunk_id': hunk, 'existing': 'src/shared/%s.py:3' % name, 'reason': 'Does the same.'}
+                for hunk, name in (('a#1', 'code'), ('a#1', 'day'), ('a#1', 'state'), ('b#1', 'rows'))]
+        payload = {'existing_alternatives': rows, 'workarounds': [], 'pattern_gaps': [], 'rejected_simplifications': []}
+        for number, status in ((3, 'VALID'), (1, 'INVALID')):
+            with self.subTest(new_things=number):
+                schema = sessions.schema(base, sessions.COMPLEXITY, ['a#1', 'b#1'], ['R1'], things[:number])
+                self.assertEqual(validate_payload(payload, schema)['status'], status)
 
 
 @unittest.skipUnless(shutil.which('git'), 'git required')
@@ -275,8 +421,11 @@ class MergeCheckTests(unittest.TestCase):
         self.commit({SHARED: 'SATURDAY = 5\n', 'src/shared/calendar.py': WORKING_DAYS})
         self.assertEqual(self.repeated(), [])
 
-    def test_a_change_without_new_things_does_not_read_the_repository(self):
-        self.commit({ORDERS: 'ROWS = [1]\n'})
+    def test_a_change_outside_the_code_does_not_read_the_repository(self):
+        self.commit({'docs/orders.md': 'Orders are exported at night.\n'})
+        with patch.object(search, 'read_corpus', side_effect=AssertionError('read')):
+            hunks = diff_hunks([('docs/orders.md', None, 'Orders are exported at night.\n')], PATTERNS)
+            self.assertEqual(search.things_with_hits(self.repo, hunks, ['docs/orders.md', SHARED], PATTERNS), ([], None))
         with patch('ase.review.existing_code.existing_code', side_effect=AssertionError('searched')):
             self.assertEqual(self.repeated(), [])
 
@@ -316,9 +465,9 @@ class ManagedTaskTests(GateFixture):
         def seam(receipt, **kwargs):
             return {**verify_receipt(receipt, **kwargs), 'evidence_kind': 'independent_cli'}
 
-        def started(context, task, planned, timeout):
+        def started(context, task, planned, timeout, **more):
             self.sessions += [label for label, _, _ in planned]
-            return run_sessions(context, task, planned, timeout)
+            return run_sessions(context, task, planned, timeout, **more)
         self.sessions, run_sessions = [], service._run_sessions
         (self.base / 'provider').mkdir(exist_ok=True)
         if fits:
@@ -328,8 +477,12 @@ class ManagedTaskTests(GateFixture):
                 patch('ase.gates.verify_receipt', side_effect=seam), patched_verify_receipt(side_effect=seam):
             return PacketFixture.controller(self, task_id).verify(task_id)
 
+    def handoff(self, kind, key):
+        receipt = read_record(self.store.db, kind, key)['payload']
+        return json.loads(Path(receipt['artifacts']['request']['path']).read_text(encoding='utf-8'))['handoff']
+
     def test_the_hunk_list_and_the_session_request_show_the_code_a_new_function_repeats(self):
-        self.approve('rp')
+        self.approve('rp', blind_review=dict(blind.POLICY))
         self.add_copy()
         listed = {row['id'].split('#')[0]: row['existing_code'] for row in self.command('hunks', 'rp')['hunks']}
         thing, = listed.pop('src/svc/' + self.copy)
@@ -339,10 +492,27 @@ class ManagedTaskTests(GateFixture):
         receipt = read_record(self.store.db, 'verification_justification', sessions.key('rp', None, sessions.COMPLEXITY))['payload']
         request = json.loads(Path(receipt['artifacts']['request']['path']).read_text(encoding='utf-8'))
         self.assertIn(thing, request['handoff']['new_things'])
+        for reviewed in (self.handoff('verification_blind', blind.key('rp', None)), self.handoff('verification', 'rp:review')):
+            self.assertEqual(reviewed['new_things'], [thing])
+            self.assertIn('handoff.new_things lists the added code that a script found repeated', reviewed['instruction'])
+        self.assertNotIn('new_things', self.handoff('verification', 'rp:ac'))
         self.assertEqual(request['schema']['properties']['hit_answers']['minItems'], 1)
         self.assertEqual(verdict['change_justification']['open_findings'], [])
         self.assertTrue([reason for reason in verdict['reasons'] if reason.startswith('Ticket-author view: question 1')])
-        self.assertEqual(self.sessions, [*sessions.LABELS.values(), 'ac', 'review'])
+        self.assertEqual(self.sessions, [blind.LABEL, *sessions.LABELS.values(), 'ac', 'review'])
+
+    def test_each_review_part_gets_the_places_found_for_its_own_files(self):
+        parts = [{'id': folder, 'resources': ['src/svc/' + folder]} for folder in test_review_packet.FOLDERS]
+        self.approve('sp', review_packet={'version': 1, 'changed_files': 'diff_context', 'context_lines': 5, 'parts': parts})
+        self.add_copy()
+        self.verify('sp')
+        handoffs = {part['id']: self.handoff('verification_part', part_key('sp', None, part['id'])) for part in parts}
+        thing, = handoffs['alpha']['new_things']
+        self.assertEqual([hit['at'] for hit in thing['hits']], ['src/svc/' + self.helper + ':1'])
+        self.assertEqual({part: handoff['new_things'] for part, handoff in handoffs.items() if part != 'alpha'},
+                         {folder: [] for folder in test_review_packet.FOLDERS if folder != 'alpha'})
+        for handoff in handoffs.values():
+            self.assertIn('it does not read styles, tests,', handoff['instruction'])
 
     def test_the_session_and_the_hunk_list_say_when_the_list_was_cut(self):
         self.approve('ct')
@@ -350,11 +520,11 @@ class ManagedTaskTests(GateFixture):
         with patch('ase.review.complexity.MAX_ITEMS', 1):
             listed = self.command('hunks', 'ct')
             self.verify('ct')
-        receipt = read_record(self.store.db, 'verification_justification', sessions.key('ct', None, sessions.COMPLEXITY))['payload']
-        handoff = json.loads(Path(receipt['artifacts']['request']['path']).read_text(encoding='utf-8'))['handoff']
+        handoff = self.handoff('verification_justification', sessions.key('ct', None, sessions.COMPLEXITY))
         self.assertEqual(len(handoff['new_things']), 1)
         self.assertRegex(listed['existing_code_cut'], r'^Only the first 1 of \d+ new things')
         self.assertTrue(handoff['new_things_cut'].startswith(listed['existing_code_cut']))
+        self.assertEqual(self.handoff('verification', 'ct:review')['new_things_cut'], listed['existing_code_cut'])
 
     def test_open_justification_findings_stop_before_the_other_sessions_start(self):
         self.approve('st')

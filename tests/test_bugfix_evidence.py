@@ -129,7 +129,7 @@ class BugfixContractTests(unittest.TestCase):
     def test_cli_explicit_bugfix_and_restart_preserve_policy(self):
         with tempfile.TemporaryDirectory() as tmp:
             base=Path(tmp);repo=base/'repo';repo.mkdir()
-            intent={'problem': 'Fixture problem: a user sees the old behaviour through the tested entry point.', 'requirements': [{'id': 'R1', 'text': 'Fixture requirement.'}], 'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files'], 'trace': {'path': ['fixture.py:1 Fixture step from the tested entry point.'], 'entry_points': {'query': ['Fixture entry point'], 'places': []}, 'consumers': {'query': ['Fixture consumer'], 'places': []}, 'unverified': []}}
+            intent={'problem': 'Fixture problem: a user sees the old behaviour through the tested entry point.', 'pattern': 'fixture -> none found: the fixture repository holds no such code', 'requirements': [{'id': 'R1', 'text': 'Fixture requirement.'}], 'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files'], 'trace': {'path': ['fixture.py:1 Fixture step from the tested entry point.'], 'entry_points': {'query': ['Fixture entry point'], 'places': []}, 'consumers': {'query': ['Fixture consumer'], 'places': []}, 'unverified': []}}
             file=base/'task.json';file.write_text(json.dumps({**software_contract(),'intent':intent}))
             result=subprocess.run([sys.executable,'-B','-m','ase','--repo',str(repo),
                 '--home',str(base/'state'),'task','create','--file',str(file),'--bugfix'],
@@ -518,7 +518,7 @@ class BugfixPlanTests(existing.AdequacyFixture):
         for stage,expected_ac,expected_checks,expected_scenarios,expected_bugfix in [
                 ('edit',[],['edit-smoke'],[],[]),
                 (None,['AC1'],['suite','edit-smoke'],['concurrent'],['code'])]:
-            with patch.object(controller,'_runner',return_value=CaptureRunner()),self.assertRaises(Captured):
+            with patch.object(controller,'_runner',return_value=CaptureRunner()),patch('ase.review.service.open_stages',return_value=[]),self.assertRaises(Captured):
                 VerificationService(controller,AC_SCHEMA,REVIEW_SCHEMA).verify('adequacy',stage)
             scope=requests[-1]['handoff']['verification_scope']
             self.assertEqual(scope,{'stage_id':stage,'acceptance_ids':expected_ac,'check_ids':expected_checks,

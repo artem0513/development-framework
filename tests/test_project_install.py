@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -321,6 +322,122 @@ class ProjectInstallationTests(unittest.TestCase):
         self.assertIn("--project", p.stderr)
         self.assertFalse((self.home / "autonomous-se").exists())
 
+    def test_history_folders_are_not_installed_and_an_update_removes_the_earlier_copies(self):
+        history = [name + "/2026-01-01.md" for name in ("superpowers/plans", "reviews", "worklog", "validation")]
+        for name in ("workflow.md", "validation.md", *history):
+            (self.source / "docs" / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.source / "docs" / name).write_text("text\n")
+        docs = self.home / "autonomous-se/runtime/docs"
+        def installed():
+            return sorted(path.relative_to(docs).as_posix() for path in docs.rglob("*") if path.is_file())
+        with patch.object(installer, "NOT_INSTALLED", set()):
+            self.install(project=self.project)
+        self.assertEqual(installed(), sorted(["workflow.md", "validation.md", *history]))
+        (docs / "worklog/own.md").write_text("mine\n")
+        (docs / history[1]).write_text("changed here\n")
+        manifest = installer.plan_install(["codex"], self.project, runtime_home=self.home)
+        installer.apply_install(manifest)
+        self.assertEqual(installed(), sorted(["workflow.md", "validation.md", "worklog/own.md", history[1]]))
+        self.assertEqual(len(list(Path(manifest["backup"]).rglob("2026-01-01.md"))), 3)
+        self.assertEqual(self.install(project=self.project)["changed"], [])
+        from ase.doctor import check_installed_files
+        self.assertEqual(check_installed_files(self.home)["details"], [
+            f"changed here and no longer part of the framework; move or delete it: {docs / history[1]}"])
+        (docs / history[1]).unlink()
+        self.assertEqual(check_installed_files(self.home)["status"], "PASS")
+
+    def test_an_update_removes_skill_and_role_files_that_the_version_no_longer_has(self):
+        from ase.doctor import check_installed_files, check_mirrors
+        roles, skills = self.source / "templates/agents/claude", self.source / "skills"
+        roles.mkdir(parents=True)
+        (roles / "reviewer.md").write_text("role\n")
+        extra = [skills / "quality-gate/references/old.md", skills / "quality-gate/references/edited.md", skills / "old-skill/SKILL.md",
+                 skills / "edited-skill/SKILL.md", roles / "old.md", roles / "edited.md", self.source / "agents/old.toml"]
+        for local in (False, True):
+            project, other = self.base / f"project{local}", self.base / f"other{local}"
+            def install(folder, *targets):
+                home = folder / ".devframework" if local else self.home
+                result = installer.apply_install(installer.plan_install(targets, folder, runtime_home=home, project_local=local))
+                mirrors = [Path(path) for path in result["skill_destinations"].values()]
+                checks = (check_installed_files(home), check_mirrors(Path(result["runtime"]) / "skills", mirrors))
+                return result, [detail for check in checks if check["status"] != "PASS" for detail in check["details"]]
+            def found(*folders):
+                return sorted(path.relative_to(project).as_posix() for folder in folders
+                              for path in (project / folder).rglob("*") if path.is_file())
+            with self.subTest(project_local=local):
+                for path in extra:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text('name = "old"\n')
+                for folder in (project, other):
+                    folder.mkdir()
+                    self.assertEqual(install(folder, "codex", "claude")[1], [])
+                codex = found(".agents", ".codex/agents")
+                edited = [project / ".claude" / name for name in (
+                    "skills/quality-gate/references/edited.md", "skills/edited-skill/SKILL.md", "agents/edited.md")]
+                for path in edited:
+                    path.write_text("changed here\n")
+                own = project / ".claude/skills/own/SKILL.md"
+                own.parent.mkdir()
+                own.write_text("mine\n")
+                for path in extra:
+                    path.unlink()
+                current = [".claude/agents/reviewer.md", ".claude/skills/own/SKILL.md", ".claude/skills/quality-gate/SKILL.md",
+                           ".claude/skills/task-orchestrator/SKILL.md"]
+                for _ in range(2):
+                    problems = install(project, "claude")[1]
+                    self.assertEqual(found(".claude"), sorted(current + [path.relative_to(project).as_posix() for path in edited]))
+                    self.assertEqual(sorted(problems), sorted(
+                        [f"{path}: not in the framework skill" for path in edited[:2]]
+                        + [f"changed here and no longer part of the framework; move or delete it: {path}" for path in edited]))
+                    self.assertEqual(found(".agents", ".codex/agents"), codex)
+                for path in edited:
+                    path.unlink()
+                self.assertEqual(install(project, "codex")[1], [])
+                self.assertEqual(install(project, "claude")[1], [])
+                self.assertEqual(found(".agents", ".codex/agents"), [
+                    ".agents/skills/quality-gate/SKILL.md", ".agents/skills/task-orchestrator/SKILL.md", ".codex/agents/reviewer.toml"])
+                self.assertEqual(install(other, "codex", "claude")[1], [])
+                self.assertEqual(install(other, "codex", "claude")[0]["changed"], [])
+
+    def test_an_update_after_a_copy_or_a_rename_removes_the_gone_files_and_leaves_the_original_alone(self):
+        repository, copied = self.base.resolve() / "repository", self.base.resolve() / "copied"
+        original, renamed = repository / "shop", repository / "store"
+        original.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(repository)], check=True)
+        old = [self.source / name for name in ("skills/old-skill/SKILL.md", "agents/old.toml", "templates/agents/claude/old.md", "docs/old.md")]
+        for path in old:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('name = "old"\n')
+        def install(project, *targets):
+            home = project / ".devframework"
+            installer.apply_install(installer.plan_install(targets, project, runtime_home=home, project_local=True))
+            left = [path.relative_to(project).as_posix() for path in project.rglob("*") if path.is_file() and "backups" not in path.parts]
+            return (sorted(path for path in left if "old" in path),
+                    json.loads((home / "autonomous-se/installation.json").read_text(encoding="utf-8")))
+        self.assertEqual(len(install(original, "codex", "claude")[0]), 8)
+        shutil.copytree(original, copied)
+        for path in old:
+            path.unlink()
+        def files():
+            return {path: path.read_bytes() for path in repository.rglob("*") if path.is_file()}
+        before = files()
+        for project in (copied, renamed):
+            if project == renamed:
+                original.rename(renamed)
+            with self.subTest(project=project.name):
+                self.assertEqual(install(project, "claude")[0], [".agents/skills/old-skill/SKILL.md", ".codex/agents/old.toml"])
+                left, record = install(project, "codex")
+                self.assertEqual(left, [])
+                exclude = {str(repository / ".git/info/exclude")} if project == renamed else set()
+                self.assertEqual({item["path"] for item in record["owned_files"] if not Path(item["path"]).is_relative_to(project)}, exclude)
+            if project == copied:
+                self.assertEqual(files(), before)
+
+    def test_installed_documents_do_not_link_to_history_that_is_not_installed(self):
+        for path in (ROOT / "docs").glob("*.md"):
+            for link in re.findall(r"\]\(([^)#:]+)", path.read_text(encoding="utf-8")):
+                self.assertNotIn(("docs", link.split("/")[0]) if "/" in link else None, installer.NOT_INSTALLED, path.name + ": " + link)
+
     def test_deprecated_verifier_registration_does_not_call_installer_or_register(self):
         with patch.object(installer, "install") as install, patch.object(installer, "register_verifier") as register, \
              contextlib.redirect_stderr(io.StringIO()) as output, self.assertRaises(SystemExit) as error:
@@ -369,6 +486,13 @@ class ProjectInstallationTests(unittest.TestCase):
             copies = {p.name: p.read_bytes() for p in (ROOT / installed).glob(pattern)}
             self.assertEqual(len(sources), 3, source)
             self.assertEqual(copies, sources, installed + " is stale; run python scripts/build_assets.py")
+
+    def test_the_main_block_and_the_roles_get_the_shared_rules_from_one_source(self):
+        block = installer._routing(".agents/skills")
+        for text in (block, build_assets.SHARED_RULES):
+            for rule in ("search how the project already handles that need", "reread your whole diff and remove what already exists",
+                         "while the source can be fixed", "Add no code comment"):
+                self.assertEqual(text.count(rule), 1, rule)
 
     def test_every_checkout_carries_the_bytes_the_build_wrote(self):
         paths = [path.relative_to(ROOT).as_posix() for path in build_assets.generated_assets()]

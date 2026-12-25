@@ -245,7 +245,7 @@ class BinaryAssetRecoveryTests(unittest.TestCase):
         receipt = read_record(self.store.db, "implementation", TASK)["payload"]
         self.assertEqual(verify_receipt(receipt, require_current_policy=False)["result"]["status"], "COMPLETE")
         self.assertEqual((self.repo / "src/report.py").read_text(), REPORT_AFTER)
-        self.assertEqual(self.candidates(), 2)
+        self.assertEqual(self.candidates(), 1, "the attempt with a known gap starts no session")
         self.assert_gate_approved_at_protocol_boundary()
 
     def test_resume_reconciles_a_task_stuck_on_a_blocked_capture(self):
@@ -273,6 +273,24 @@ class BinaryAssetRecoveryTests(unittest.TestCase):
         self.assertEqual((self.repo / "src/report.py").read_text(), REPORT_AFTER)
         self.assert_gate_approved_at_protocol_boundary()
 
+    def test_a_run_killed_before_its_session_answered_continues_with_a_fresh_candidate(self):
+        self.declare_logo(check_ids=["render"])
+        for left in ([], ["request.json", "schema.json", "stdin.bin"]):
+            def killed(*args, **kwargs):
+                folder = self.runner.artifact_root / kwargs["execution_id"]
+                folder.mkdir(parents=True)
+                for name in left:
+                    (folder / name).write_bytes(b"{}")
+                raise SystemExit
+            with self.subTest(left=left), patch.object(self.runner, "run", side_effect=killed), self.assertRaises(SystemExit):
+                self.run_stage(resume=bool(left))
+        self.assertEqual(self.cycle()["phase"], "IMPLEMENTING")
+        resumed = self.run_stage(resume=True)
+        self.assertEqual(resumed["blocked_reasons"][0], "Protocol fixture provides no independent semantic acceptance", resumed)
+        self.assertEqual(self.candidates(), 1)
+        self.assertEqual((self.repo / "src/report.py").read_text(), REPORT_AFTER)
+        self.assert_gate_approved_at_protocol_boundary()
+
     def test_an_unverifiable_capture_still_requires_reconciliation(self):
         self.run_stage(resume=False)
         blocked = self.blocked_attempt()
@@ -284,7 +302,7 @@ class BinaryAssetRecoveryTests(unittest.TestCase):
         resumed = self.run_stage(resume=True)
         self.assertTrue(resumed["blocked_reasons"][0].startswith("Saved candidate capture requires reconciliation"), resumed)
         self.assertEqual(self.cycle()["phase"], "CAPTURE_BLOCKED")
-        self.assertEqual(self.candidates(), 1)
+        self.assertEqual(self.candidates(), 0)
 
     def test_resume_from_implementing_settles_a_valid_blocked_capture_and_records_it(self):
         self.run_stage(resume=False)
@@ -303,7 +321,7 @@ class BinaryAssetRecoveryTests(unittest.TestCase):
         recorded = self.blocked_attempt()
         self.assertEqual(recorded["execution_id"], blocked["execution_id"])
         self.assertEqual(read_record(self.store.db, "implementation", TASK)["payload"]["status"], "COMPLETE")
-        self.assertEqual(self.candidates(), 2)
+        self.assertEqual(self.candidates(), 1)
 
     def test_a_corrupted_implementation_receipt_row_fails_closed(self):
         from ase.candidate_capture import implementation_receipts
@@ -341,10 +359,12 @@ class BinaryAssetRecoveryTests(unittest.TestCase):
 
     def test_independent_roles_may_not_reuse_a_blocked_attempt_session(self):
         from ase.candidate_capture import implementation_receipts
+        self.declare_logo()
+        self.runner.config["executable_args"][1] = "schema"
         self.run_stage(resume=False)
         blocked = self.blocked_attempt()
         self.assertIn(blocked["execution_id"], [item["execution_id"] for item in implementation_receipts(self.store.db, TASK)])
-        self.declare_logo()
+        self.runner.config["executable_args"][1] = "success"
         self.run_stage(resume=True)
         verdict = self.gate_at_protocol_boundary(review_session=blocked["session_id"])
         self.assertIn("Independent roles reused the same provider session", verdict["rejected_reasons"], verdict)

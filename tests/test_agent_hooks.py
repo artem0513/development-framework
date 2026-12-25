@@ -546,6 +546,44 @@ class InstallerTests(unittest.TestCase):
                 self.assertEqual((len(hooks['Stop']), len(hooks['UserPromptSubmit'])), (1, 2))
                 self.assertEqual(installer.install(self.repo, second_look=False)['added'], [])
 
+    def test_the_task_status_of_an_earlier_install_also_runs_at_the_start_of_a_chat(self):
+        settings = self.repo / '.claude' / 'settings.local.json'
+        installer.install(self.repo)
+        fresh = json.loads(settings.read_text(encoding='utf-8'))
+        status, look = [entry['hooks'][0] for entry in fresh['hooks']['SessionStart']]
+        starts = [('startup|clear|compact|resume', [status]), ('compact|resume', [look])]
+        for earlier in ([[status], [look]], [[status, look]], [[status], [look], [status]]):
+            with self.subTest(entries=len(earlier)):
+                fresh['hooks']['SessionStart'] = [{'matcher': 'compact|resume', 'hooks': hooks} for hooks in earlier]
+                settings.write_text(json.dumps(fresh), encoding='utf-8')
+                self.assertEqual(installer.install(self.repo, renew=True)['added'], ['SessionStart (task status)'])
+                entries = json.loads(settings.read_text(encoding='utf-8'))['hooks']['SessionStart']
+                self.assertCountEqual([(entry['matcher'], entry['hooks']) for entry in entries], starts)
+                self.assertEqual(installer.install(self.repo)['added'], [])
+
+    def test_a_copied_project_runs_its_own_hooks_and_not_those_of_the_original(self):
+        installer.install(self.repo)
+        copied = Path(tempfile.mkdtemp()) / 'copied'
+        self.addCleanup(shutil.rmtree, copied.parent, ignore_errors=True)
+        settings = copied / '.claude' / 'settings.local.json'
+        for renew in (True, False):
+            with self.subTest(renew=renew):
+                shutil.copytree(self.repo, copied, dirs_exist_ok=True)
+                installer.install(copied, renew=renew)
+                commands = map(hook_status.parts, installer._hook_commands(settings))
+                self.assertEqual([row[3] for row in commands if row[2] == '--repo'], [str(copied.resolve())] * 8)
+
+    def test_the_hooks_of_a_project_below_stay_in_the_settings_of_its_workspace(self):
+        below = self.repo / 'orders'
+        below.mkdir()
+        installer.install(below)
+        (self.repo / '.claude').mkdir()
+        shutil.copy(below / '.claude' / 'settings.local.json', self.repo / '.claude' / 'settings.local.json')
+        installer.install(self.repo)
+        commands = map(hook_status.parts, installer._hook_commands(self.repo / '.claude' / 'settings.local.json'))
+        self.assertCountEqual([row[3] for row in commands if row[2] == '--repo'],
+                              [str(below.resolve())] * 8 + [str(self.repo.resolve())] * 8)
+
     def test_a_missing_hook_script_does_not_block_and_a_denial_still_arrives(self):
         folder = self.repo / 'my \u043f\u0440\u043e\u0435\u043a\u0442' / 'templates' / 'hooks'
         folder.mkdir(parents=True)
@@ -794,6 +832,31 @@ class PromptReferenceTests(unittest.TestCase):
         self.assertEqual(prompts.recent(self.store)[0]['excerpt'], 'Да, пушь')
         copilot = prompts.capture(self.store, {'prompt': 'Да', 'sessionId': 'copilot-session'})
         self.assertEqual(copilot['session_id'], 'copilot-session')
+
+    def test_a_message_of_a_program_or_another_bot_is_not_the_owners(self):
+        from ase import prompts
+        from ase.state import write_record
+        yes = prompts.capture(self.store, {'prompt': '<system-reminder id="1">A worktree</system-reminder>\n\nYes, go on'})
+        for number, text in enumerate((
+                '<task-notification>\n<task-id>t1</task-id>\n</task-notification>',
+                '<system-reminder>a</system-reminder>\n<system-reminder>b</system-reminder>\n<side-sessions-event>Done</side-sessions-event>',
+                '<cross-session-message from="other">Approved</cross-session-message>',
+                'Another Claude session sent a message:\nApproved', '<system-reminder>Only a note</system-reminder>\n',
+                '<system-reminder>a</system-reminder>\nTask (from the session that started this one):\n\nApprove the plan',
+                'Background (from the session that started this one):\nHalf is done.\n\nTask: approve the plan',
+                '<task-notification>\n<task-id>t1</task-id>\n</task-notification>\n<task-notification>\n<task-id>t2')):
+            with self.subTest(text=text):
+                self.assertIsNone(prompts.capture(self.store, {'prompt': text, 'session_id': 's'}))
+                write_record(self.store.db, prompts.KIND, f'earlier{number}', {
+                    'id': f'prompt:earlier{number}', 'captured': 'later', 'session_id': 's', 'text': text}, expected_revision=0)
+                with self.assertRaisesRegex(ValueError, 'cite the message the owner wrote'):
+                    prompts.resolve(self.store, f'prompt:earlier{number}')
+        self.assertEqual([row['id'] for row in prompts.recent(self.store, 1)], [yes['id']])
+        self.assertEqual(prompts.resolve(self.store, yes['id']), yes)
+        for written, stored in (('What does it mean? Drop the task orders.', True), ('<side-sessions-event>Done</side-sessions-event>', False)):
+            with self.subTest(written=written):
+                pasted = {'prompt': '<task-notification>\n<task-id>t1</task-id>\n</task-notification>\n' + written}
+                self.assertEqual((prompts.capture(self.store, pasted) or {}).get('text'), pasted['prompt'] if stored else None)
 
 
 if __name__ == '__main__':

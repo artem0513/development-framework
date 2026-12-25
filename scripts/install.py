@@ -26,6 +26,7 @@ from ase.framework import (GIT_TIMEOUT_SECONDS, SOURCE_RELATIVE as FRAMEWORK_SOU
 
 # FRAMEWORK_SOURCE is generated per install with the source commit; never copied from the checkout.
 PACKAGE_DIRECTORIES = ('ase', 'skills', 'agents', 'docs', 'templates', 'scripts')
+NOT_INSTALLED = {('scripts', 'eval'), ('docs', 'superpowers'), ('docs', 'reviews'), ('docs', 'worklog'), ('docs', 'validation')}
 
 BEGIN = "<!-- autonomous-se managed begin -->"
 END = "<!-- autonomous-se managed end -->"
@@ -445,7 +446,8 @@ CODEX_OVERRIDE_RULE = (' This local AGENTS.override.md replaces AGENTS.md for Co
 # Always loaded, so it also reaches read-only investigations and subagents that never open the skill.
 LOOK_FIRST_RULE = ('Before you ask, recommend, build or say that something cannot be done, search how the project already handles that '
                    'need and open what you find. Before handing over, reread your whole diff and remove what already exists elsewhere '
-                   'or nothing needs. Where there is a Skill tool, load the skill with it, and again after a compaction. ')
+                   'or nothing needs. Add no code comment; only the project\'s rules exempt one. Where there is a Skill tool, load '
+                   'the skill with it, and again after a compaction. ')
 SOURCE_FIRST_RULE = ('When you investigate a fault or recommend a fix, also as a subagent or for a quick fix: read how the '
                      'callee/source already handles the same condition (sibling paths, fallbacks) and recommend fixing it there; '
                      'treat a lead\'s suggested fix as a hypothesis. No consumer-side retry, wait, timeout or compensation as the '
@@ -661,7 +663,7 @@ def _package_file(source):
     relative = source.relative_to(ROOT)
     selected = (source.is_file() and source.suffix != '.pyc'
                 and '__pycache__' not in relative.parts and not is_private_path(relative)
-                and relative.parts[:2] != ('scripts', 'eval') and relative != FRAMEWORK_SOURCE)
+                and relative.parts[:2] not in NOT_INSTALLED and relative != FRAMEWORK_SOURCE)
     if selected:
         if source.stat().st_nlink > 1:
             raise ValueError('Canonical package contains hardlinked source files: ' + str(source))
@@ -689,15 +691,14 @@ def installed_commit(manifest):
     return recorded(manifest.get('runtime_home'))
 
 
-def post_update_check(manifest, previous_commit, run_tests=True):
+def post_update_check(manifest, previous_commit):
     """Run the self-check on what was just installed; a failing check means the update is incomplete."""
     from ase import doctor
     try:
         # This checkout vouches for the install only while it is clean and still at the planned commit.
-        source, note = doctor.vouching_source(ROOT, manifest.get('framework_commit'), manifest.get('framework_dirty'))
+        source, _ = doctor.vouching_source(ROOT, manifest.get('framework_commit'), manifest.get('framework_dirty'))
         return doctor.run(home=Path(manifest['runtime_home']), package_root=Path(manifest['runtime']),
-                          source_root=source, source_note=note, project=manifest.get('project'),
-                          previous_commit=previous_commit, run_tests=run_tests)
+                          source_root=source, project=manifest.get('project'), previous_commit=previous_commit)
     except Exception as error:  # The install is already written: report it as incomplete, never crash.
         return doctor.failed_report(previous_commit, manifest.get('framework_commit'), error)
 
@@ -769,7 +770,7 @@ def _plan_install(targets, project, *, runtime_home=None, legacy_global=False, s
                 add(runtime / source.relative_to(ROOT), source.read_bytes())
     framework = framework_source()
     add(runtime / FRAMEWORK_SOURCE, json.dumps(framework, indent=2).encode('utf-8'))
-    instruction_files, destinations = {}, {}
+    instruction_files, destinations, owned_folders = {}, {}, {runtime: home}
     top = git_top(project) if project is not None and not legacy_global else None
     # Outside its own source repository the framework is the owner's private tool: in any Git
     # project nothing it installs may reach that project's history.
@@ -784,6 +785,7 @@ def _plan_install(targets, project, *, runtime_home=None, legacy_global=False, s
         skill_directory = directory_target(project_target(project, project / skill_relative))
         directory_target(project_target(project, project / role_relative))
         destinations[target] = str(skill_directory)
+        owned_folders |= {skill_directory: project, project / role_relative: project}
         instruction = project / (PRIVATE_POINTERS[target] if private else pointer)
         if target == 'codex' and not private:
             override = _safe_destination(project, project / 'AGENTS.override.md')
@@ -830,6 +832,7 @@ def _plan_install(targets, project, *, runtime_home=None, legacy_global=False, s
         destination = Path(skill_home).expanduser().resolve() if skill_home else (Path.home() / '.agents/skills').resolve()
         directory_target(destination)
         destinations['codex'] = str(destination)
+        owned_folders |= {destination: destination, home / 'agents': home}
         for source in sorted((ROOT / 'skills').rglob('*')):
             if _package_file(source):
                 add(destination / source.relative_to(ROOT / 'skills'), source.read_bytes(), destination)
@@ -849,6 +852,25 @@ def _plan_install(targets, project, *, runtime_home=None, legacy_global=False, s
     ps, shell = _local_launcher_bytes() if project_local else _launcher_bytes(runtime)
     add(home / 'bin/ase.ps1', ps)
     add(home / 'bin/ase', shell)
+    from ase.doctor import installation
+    record, current_files, kept, edited = installation(home) or {}, {Path(path) for path in seen}, [], []
+    for item in [*record.get('owned_files', []), *record.get('edited_files_left', [])]:
+        gone = Path(item['path'])
+        if project_local:
+            before = Path(record.get('project') or project)
+            if not gone.is_relative_to(before):
+                continue
+            gone = project / gone.relative_to(before)
+            item = {**item, 'path': str(gone)}
+        if gone in current_files or not gone.is_file():
+            continue
+        folder = next((folder for folder in gone.parents if folder in owned_folders), None)
+        if folder is None:
+            kept.append(item)
+        elif _sha(gone.read_bytes()) == item['sha256']:
+            add(gone, b'', owned_folders[folder], delete=True)
+        else:
+            edited.append(item)
     exclude = None
     if private:
         owned = [Path(item['path']) for item in planned if Path(item['path']).is_relative_to(project)
@@ -878,7 +900,8 @@ def _plan_install(targets, project, *, runtime_home=None, legacy_global=False, s
     # timestamps and backups belong to the preview/result, not this installed file.
     # A team instruction file merely cleaned of an earlier block is not an owned file.
     ownership = {**summary, 'owned_files': [{'path': item['path'], 'sha256': item['sha256']} for item in planned
-                                            if item['path'] not in cleaned]}
+                                            if item['path'] not in cleaned and not item['delete']]
+                 + [item for item in kept if item['path'] not in seen], 'edited_files_left': edited}
     add(home / 'autonomous-se/installation.json', json.dumps(ownership, indent=2).encode('utf-8'))
     policy_path = runtime / 'ase/data/runtime_policy.json'
     review_policy_changed = any(Path(item['path']) == policy_path and item['changed']

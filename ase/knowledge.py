@@ -576,9 +576,10 @@ class Knowledge:
         return {"repository": str(self.store.repo), "claims": claims,
                 "authority": "Historical recorded claims only; verify current code and user authority before acting"}
 
-    def about(self, resources):
+    def about(self, resources, task_id=None):
         scope, found = self._local_paths("local:" + name for name in resources), []
         near = scope.union(*(path.parents for path in scope))
+        overlaps = lambda paths: paths & near or any(scope.intersection(path.parents) for path in paths)
         for claim in reversed(self.query()["claims"]):
             metadata = self._metadata(claim["id"]) or {}
             if (claim["superseded_by"] is not None or metadata.get("kind") == "task_summary"
@@ -586,19 +587,30 @@ class Knowledge:
                 continue
             paths = self._local_paths([*("local:" + name for name in metadata.get("scope", {}).get("paths", [])),
                                        *(ref.split("#", 1)[0] for ref in claim["source_refs"])])
-            if paths & near or any(scope.intersection(path.parents) for path in paths):
-                found.append((metadata.get("kind") != "user_decision", not paths & scope,
+            if overlaps(paths):
+                found.append((2 * (metadata.get("kind") != "user_decision"), not paths & scope,
                               claim["observed_at"][:10] + " " + claim["topic"] + ": " + claim["statement"]))
+        for row in self.store.db.execute("SELECT key,payload,updated FROM runtime_records WHERE kind='task' ORDER BY updated DESC"):
+            contract = json.loads(row["payload"])["contract"]
+            paths = self._local_paths("local:" + name for name in contract["scope"].get("resources", []))
+            if row["key"] != task_id and overlaps(paths):
+                found.extend((1, not paths & scope, row["updated"][:10] + " task " + row["key"] + ": " + unknown["statement"]
+                              + " -> " + str(unknown["resolution"])) for unknown in contract.get("unknowns", [])
+                             if unknown.get("resolution") and unknown.get("status", "UNRESOLVED") != "UNRESOLVED")
         lines = [row[2] for row in sorted(found, key=lambda row: row[:2])]
         rest = len(lines) - SIMILAR_CLAIMS
-        return lines[:SIMILAR_CLAIMS] + (["and " + str(rest) + " more: `ase knowledge-query`"] if rest > 0 else [])
+        return lines[:SIMILAR_CLAIMS] + (["and " + str(rest) + " more: `ase knowledge-query`, `ase restore TASK` for a "
+                                          "task's answers"] if rest > 0 else [])
 
     def search(self, topic=None):
         found = self.query(topic)
-        if topic is None or found["claims"]:
+        if topic is not None and found["claims"]:
             return found
+        claims = [claim for claim in self.query()["claims"] if (self._metadata(claim["id"]) or {}).get("kind") != "task_summary"]
+        if topic is None:
+            return {**found, "claims": claims}
         words = set(re.findall(r"\w{3,}", topic.casefold()))
-        current = [claim for claim in self.query()["claims"] if claim["superseded_by"] is None]
+        current = [claim for claim in claims if claim["superseded_by"] is None]
         ranked = sorted(((sum(word in (claim["topic"] + " " + claim["statement"]).casefold() for word in words), claim)
                          for claim in current), key=lambda row: (-row[0], -row[1]["id"]))
         return {**found, "searched": len(current), "similar": [claim for hits, claim in ranked if hits][:SIMILAR_CLAIMS],

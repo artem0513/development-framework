@@ -219,14 +219,9 @@ def candidate_blockers(tasks, task, stage_id, plan, edits):
 
 def approval_blockers(tasks, task, stage_id, baseline, source, changed_paths):
     """Compare changed files with the verified task baseline and saved approval."""
-    root = tasks.store.repo
     if baseline is None:
-        from ..tasks import matching_approval_baseline
-        baseline = matching_approval_baseline(tasks.store, task['task_id'], task['contract'])
-        if baseline is None:
-            return []
-        changed_paths = [path for path in baseline['files'].keys() | source['files'].keys()
-                         if baseline['files'].get(path) != source['files'].get(path)]
+        return []
+    root = tasks.store.repo
     checks = _enabled_checks(root, baseline)
     if not checks:
         return []

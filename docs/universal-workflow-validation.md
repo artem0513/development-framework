@@ -22,7 +22,7 @@ The final model packet includes the actual parallel-policy consumer input/respon
 
 Both open directory P2s from the overnight review are fixed. Software directory discovery uses Git's tracked/nonignored inventory; explicit ignored file dependencies still work. Generic directory traversal excludes private Git metadata before descent, preserves bounds and rejects redirection. Snapshot and model packets share the same direct/discovered boundary list, and dependency directories expand from the actual snapshot. Undeclared dependencies are not assumed complete.
 
-Current local implementation work is complete within the agreed scope. Unavailable environments and the separate unresolved manual drive-root cleanup remain explicitly limited below. [Dated worklog](worklog/2026-11-12.md), [saved continuation context](../outputs/universal-workflow/RESUME.md).
+Current local implementation work is complete within the agreed scope. Unavailable environments and the separate unresolved manual drive-root cleanup remain explicitly limited below. Dated worklog: `docs/worklog/2026-11-12.md` in the framework repository; [saved continuation context](../outputs/universal-workflow/RESUME.md).
 
 ## Earlier executed results — historical
 

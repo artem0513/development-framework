@@ -435,9 +435,6 @@ r.record('lead',x['ticket']['handoff']['attempt_id'],x['data'],thread_id='origin
         self.assertNotIn(historical_ref['packet_path'], files)
         self.assertEqual({str(path): sha256(path.read_bytes()) for path in directory.iterdir() if path.is_file()}, sealed)
         self.assertEqual(c.service.snapshot('lead')['payload']['passes'][0], reference)
-        # A real fixture subprocess supplies a successful model terminal and
-        # PASS payload. The real Runner normalizer must still block that reply
-        # because this bounded consumer request lacks required history bytes.
         request = c.controller._request('lead', 'ac', transport.SCHEMA)
         self.assertEqual(request['source_packet']['coverage']['missing'], root['coverage']['missing'])
         runner = Runner({'executable': sys.executable,
@@ -445,11 +442,8 @@ r.record('lead',x['ticket']['handoff']['attempt_id'],x['data'],thread_id='origin
             'trusted_cwd': str(c.base/'trusted'), 'protocol_only': True}, c.store.root/'tasks/lead/sessions')
         outcome = runner.run(CodexAdapter(), request, timeout=transport.UNHURRIED_SECONDS)
         result, receipt = outcome['result'], outcome['receipt']
-        self.assertGreater(receipt['pid'], 0); self.assertEqual(receipt['exit_code'], 0)
+        self.assertIsNone(receipt['pid'], 'a request that lacks required history bytes starts no model session')
         self.assertEqual(receipt['evidence_kind'], 'protocol_only')
-        self.assertEqual(result['payload'], {'verdict': 'PASS'})
-        events = [json.loads(line) for line in Path(receipt['artifacts']['stdout']['path']).read_text().splitlines()]
-        self.assertTrue(any(event.get('type') == 'turn.completed' for event in events))
         self.assertEqual(result['status'], 'BLOCKED')
         self.assertEqual(result['blocker'], 'SOURCE_COVERAGE_MISSING')
         self.assertIn(next(reason for reason in root['coverage']['missing']

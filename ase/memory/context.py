@@ -1,5 +1,4 @@
 """Durable task context, kept separate from source-verified business facts."""
-from datetime import datetime
 import json
 
 from ..state import read_record, write_record
@@ -46,30 +45,9 @@ class ContextService:
         """Join the closing session's unit of work; never commit independently."""
         if not self.store.db.in_transaction:
             raise ValueError('Task context must join a session closure transaction')
-        from ..knowledge import Knowledge
         key = self.store.workspace_id + ':' + task_id
         previous = read_record(self.store.db, 'task_context', key)
-        claim_id = (previous['payload'] or {}).get('claim_id')
-        knowledge = Knowledge(self.store)
-        topic = 'task-summary:' + task_id
-        predecessor = None
-        for claim in knowledge.query(topic)['claims']:
-            if claim['id'] == claim_id and not claim['superseded_by']:
-                metadata = knowledge._metadata(claim_id) or {}
-                # A clock rollback retains separate dated history rather than
-                # inventing a later observation or preventing session closure.
-                if (metadata.get('workspace_id') == self.store.workspace_id
-                        and metadata.get('kind') == 'task_summary'
-                        and datetime.fromisoformat(claim['observed_at']) <= datetime.fromisoformat(context['updated_at_utc'])):
-                    predecessor = claim_id
-        payload = {'topic': topic, 'statement': context['summary'],
-            'observed_at': context['updated_at_utc'], 'task_id': task_id,
-            'source_refs': ['journal:' + str(summary_event['sequence'])],
-            'kind': 'task_summary', 'scope': {'resource_ids': ['task:' + task_id]}}
-        if predecessor:
-            payload['supersedes'] = predecessor
-        claim = knowledge.record(payload)
-        value = {**context, 'claim_id': claim['id'], 'finish_reason': finish_reason,
-            'journal_ref': payload['source_refs'][0], 'authority': 'HISTORICAL_TASK_CONTEXT'}
+        value = {**context, 'finish_reason': finish_reason,
+            'journal_ref': 'journal:' + str(summary_event['sequence']), 'authority': 'HISTORICAL_TASK_CONTEXT'}
         write_record(self.store.db, 'task_context', key, value, expected_revision=previous['revision'])
         return value

@@ -81,11 +81,51 @@ class ProtectedAuthorizationTests(unittest.TestCase):
         self.assertEqual(read_record(self.store.db, "protected_approval", "guarded")["payload"]["paths"], ["AGENTS.md"])
         self.assertEqual(self.protected_reasons(), [])
 
+    def test_verification_starts_no_session_before_the_owner_allowed_the_file(self):
+        tasks = TaskService(self.store)
+        task = tasks.snapshot("guarded")
+        stages = [stage["id"] for stage in task["contract"]["stages"]]
+        task = tasks.revise("guarded", {**task["contract"], "unknowns": [], "stages": [
+            {**stage, "unknown_ids": []} for stage in task["contract"]["stages"]]}, expected_revision=task["revision"])
+        task = tasks.propose("guarded", {"summary": "Change", "stage_ids": stages}, expected_revision=task["revision"])
+        tasks.approve("guarded", proposal_hash=task["proposal_hash"], user_message_ref="test:approved", approved_stage_ids=stages)
+        controller = WorkflowController(self.store, runner=None)
+        self.change()
+        with mock.patch("ase.review.service._build_backend_chains", side_effect=RuntimeError("sessions follow")), \
+                mock.patch("ase.review.service._refuse_early"):
+            for stage in (None, stages[0]):
+                with self.assertRaisesRegex(ValueError, "AGENTS.md. No session was started.*`ase task authorize-protected guarded --path"):
+                    controller.verify("guarded", stage)
+            self.authorize("AGENTS.md")
+            for stage in (None, stages[0]):
+                with self.assertRaisesRegex(RuntimeError, "sessions follow"):
+                    controller.verify("guarded", stage)
+
     def test_source_change_after_authorization_stales_it(self):
         self.change()
         self.authorize("AGENTS.md")
         self.change("guide.md", "new source revision")
         self.assertEqual(self.protected_reasons(), ["Unauthorized protected file changes: AGENTS.md"])
+
+    def test_an_update_of_the_framework_keeps_the_owners_approvals_until_the_project_changes(self):
+        def reasons():
+            return [reason for reason in GateService(self.store).gate("guarded")["reasons"]
+                    if reason.startswith("Unauthorized protected") or reason.startswith("HIGH risk")]
+
+        tasks = TaskService(self.store)
+        task = tasks.snapshot("guarded")
+        tasks.revise("guarded", {**task["contract"], "risk": "HIGH"}, expected_revision=task["revision"])
+        self.change()
+        self.assertEqual(len(reasons()), 2)
+        self.authorize("AGENTS.md")
+        code, result = self.cli("task", "approve-high-risk", "guarded", "--reason", "Reviewed the risk",
+                                "--user-message-ref", "chat:high-risk")
+        self.assertEqual(code, 0, result)
+        self.assertEqual(reasons(), [])
+        with mock.patch("ase.runtime_policy.policy_fingerprint", return_value="b" * 64):
+            self.assertEqual(reasons(), [])
+            self.change("guide.md", "new source revision")
+            self.assertEqual(len(reasons()), 2)
 
     def test_exact_scope_leaves_other_protections(self):
         self.change()

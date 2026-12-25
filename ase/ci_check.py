@@ -6,11 +6,14 @@ requires this job. Findings are FAIL (blocks), REVIEW (blocks unless an owner ov
 passed by the protected workflow) or INFO (reported only).
 """
 import fnmatch
+import os
 import re
 import subprocess
+import tempfile
+from functools import lru_cache
 from pathlib import Path
 
-from .core import PROTECTED, PROJECT_PROTECTED_FILE, parse_protected_paths
+from .core import KEY_FILE, PROTECTED, PROJECT_PROTECTED_FILE, SECRET, parse_protected_paths, redact
 
 DEFAULT_MAX_LINES = 2000
 DEFAULT_MAX_FILES = 60
@@ -21,13 +24,36 @@ SKIP_MARKER = re.compile(
 ASSERTION = re.compile(r'\bassert|\bexpect\(|\bAssert\.|\bshould\b|\bt\.(Error|Fatal|Fail)')
 MANIFESTS = re.compile(r'(^|/)(requirements[^/]*\.txt|pyproject\.toml|setup\.cfg|Pipfile|package\.json|go\.mod|Cargo\.toml|'
                        r'pom\.xml|build\.gradle(\.kts)?|[^/]+\.csproj|Directory\.Packages\.props|Gemfile|composer\.json)$')
+KEY_START = re.compile(r'(?i)sk-|gh[pousr]_')
+PRIVATE_KEY = re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----(\s*$|(\\r)?\\n([A-Za-z0-9+/]{16}|["\'`]\s*\+?\s*$))')
+KEY_TEXT = re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----.*|(?=[a-z0-9+/]{0,39}[A-Z])(?=[A-Za-z+/]{0,39}\d)[A-Za-z0-9+/]{40,}=*')
 
 
-def _git(repo, *args):
-    done = subprocess.run(['git', '-C', str(repo), *args], capture_output=True, timeout=120)
+def _hidden(text):
+    return redact(KEY_TEXT.sub('[REDACTED]', text))
+
+
+def _git(repo, *args, output=subprocess.PIPE, **environment):
+    done = subprocess.run(['git', '-C', str(repo), *args], stdout=output, stderr=subprocess.PIPE, timeout=120,
+                          env={**os.environ, **environment})
     if done.returncode != 0:
         raise ValueError('git ' + ' '.join(args[:2]) + ' failed: ' + done.stderr.decode('utf-8', 'replace').strip()[:400])
-    return done.stdout.decode('utf-8', 'replace')
+    return (done.stdout or b'').decode('utf-8', 'replace')
+
+
+@lru_cache
+def _empty_tree(repo):
+    return _git(repo, 'hash-object', '-t', 'tree', '/dev/null').strip()
+
+
+def _log(repo, base, head, *options, output=subprocess.PIPE):
+    return _git(repo, '-c', 'core.quotePath=false', 'log', '--cc', '--find-renames', *options, base + '..' + head,
+                output=output, GIT_ATTR_SOURCE=_empty_tree(repo))
+
+
+def _diff(repo, base, head, *options, paths=()):
+    return _git(repo, 'diff', *options, '--no-color', '--no-ext-diff', '--no-textconv', base + '...' + head, '--', *paths,
+                GIT_ATTR_SOURCE=base)
 
 
 def _base_file(repo, base, path):
@@ -37,13 +63,13 @@ def _base_file(repo, base, path):
 
 def _diff_files(repo, base, head):
     rows = []
-    for line in _git(repo, 'diff', '--numstat', '--no-renames', '-z', base + '...' + head).split('\0'):
+    for line in _diff(repo, base, head, '--numstat', '--no-renames', '-z').split('\0'):
         parts = line.split('\t', 2)
         if len(parts) == 3:
             added, removed, path = parts
             rows.append({'path': path, 'added': int(added) if added.isdigit() else 0,
                          'removed': int(removed) if removed.isdigit() else 0, 'binary': added == '-'})
-    status = _git(repo, 'diff', '--name-status', '--no-renames', '-z', base + '...' + head).split('\0')
+    status = _diff(repo, base, head, '--name-status', '--no-renames', '-z').split('\0')
     states = {status[i + 1]: status[i] for i in range(0, len(status) - 1, 2) if status[i]}
     for row in rows:
         row['status'] = states.get(row['path'], 'M')[:1]
@@ -52,7 +78,7 @@ def _diff_files(repo, base, head):
 
 def _renamed_from(repo, base, head):
     """{old path: new path} for renames, so a moved test is not reported as deleted."""
-    parts = _git(repo, 'diff', '--name-status', '--find-renames', '-z', base + '...' + head).split('\0')
+    parts = _diff(repo, base, head, '--name-status', '--find-renames', '-z').split('\0')
     renames, i = {}, 0
     while i < len(parts) - 1:
         status = parts[i]
@@ -68,12 +94,43 @@ def _added_removed(repo, base, head, path, source=None):
     """Changed lines of one file; for a move, relative to its source so carried lines are not 'added'."""
     added, removed = [], []
     paths = [source, path] if source else [path]
-    for line in _git(repo, 'diff', '--unified=0', '--find-renames', base + '...' + head, '--', *paths).splitlines():
+    for line in _diff(repo, base, head, '--unified=0', '--find-renames', paths=paths).splitlines():
         if line.startswith('+') and not line.startswith('+++'):
             added.append(line[1:])
         elif line.startswith('-') and not line.startswith('---'):
             removed.append(line[1:])
     return added, removed
+
+
+def _holds_key(line):
+    values = [SECRET.match(line, start.start()) for start in KEY_START.finditer(line)]
+    runs = [run for value in values if value for run in re.findall(r'[A-Za-z0-9]{16,}', value[0])]
+    return any(len(set(run)) > 9 for run in runs)
+
+
+def _keys(repo, base, head):
+    keys, blocks, commit, path, added = set(), set(), '', '', ''
+    with tempfile.TemporaryFile() as log:
+        _log(repo, base, head, '--patch', '--text', '--unified=0', '--no-color', '--no-ext-diff', '--no-textconv',
+             '--dst-prefix=b/', '--format=commit %h', output=log)
+        log.seek(0)
+        for line in log:
+            line = line.decode('utf-8', 'replace').rstrip('\n')
+            if line.startswith('commit '):
+                commit = line[7:]
+            elif line.startswith('diff '):
+                added = ''
+            elif line.startswith('@@'):
+                added = '+' * (len(line) - len(line.lstrip('@')) - 1)
+            elif not added:
+                path = line[6:].rstrip() if line.startswith('+++ ') else path
+            elif line.startswith(added):
+                place, line = path + ' (commit ' + commit + ')', line[len(added):]
+                if _holds_key(line):
+                    keys.add(place)
+                if PRIVATE_KEY.search(line):
+                    blocks.add(place)
+    return keys, blocks
 
 
 def comment_patterns(repo, base):
@@ -101,7 +158,7 @@ def _text(data):
 
 def _tip(repo):
     born = subprocess.run(['git', '-C', str(repo), 'rev-parse', '--verify', '--quiet', 'HEAD'], capture_output=True, timeout=60)
-    return 'HEAD' if born.returncode == 0 else _git(repo, 'hash-object', '-t', 'tree', '/dev/null').strip()
+    return 'HEAD' if born.returncode == 0 else _empty_tree(repo)
 
 
 def _names(repo, *args):
@@ -164,7 +221,7 @@ def comment_violations(repo, merge_base, stages, patterns, head='HEAD'):
                 continue
             files.append((path, before, after))
         found, missing = comments.added(files, patterns, None if stage == 'commit' else branch(stage, files))
-        violations += [{**row, 'stage': stage} for row in found]
+        violations += [{**row, 'text': _hidden(row['text']), 'stage': stage} for row in found]
         limits += [row + ' (' + stage + ')' for row in missing]
     return violations, limits
 
@@ -203,13 +260,13 @@ def repeated_code(repo, merge_base, head, patterns):
     before, after = texts(merge_base, changed), texts(head, changed)
     hunks = [hunk for path in changed for hunk in file_hunks(path, before.get(path), after.get(path))]
     things, totals = count(hunks, patterns)
-    if not things:
+    if not hunks:
         return []
     after = texts(head, _names(repo, 'ls-tree', '-r', '-z', '--name-only', '--full-tree', head))
     paths = {hunk['id']: hunk['path'] for hunk in hunks}
     findings = []
-    repeated = [paths[thing['hunk']] + ': ' + thing['line'] + ' repeats ' + hit['at'] + ' '
-                + hit['excerpt'][0].partition(': ')[2]
+    repeated = [paths[thing['hunk']] + ': ' + _hidden(thing['line']) + ' repeats ' + hit['at'] + ' '
+                + _hidden(hit['excerpt'][0].partition(': ')[2])
                 for thing in existing_code(things, hunks, after, patterns) for hit in thing.get('hits', [])]
     if repeated:
         findings.append({'level': 'INFO', 'check': 'repeated_code', 'paths': repeated,
@@ -275,6 +332,17 @@ def _checks(repo, base, head, findings, *, max_lines, max_files, allow_protected
         add('INFO' if allow_protected else 'REVIEW', 'protected_paths',
             'Protected paths (rules read from the base revision) changed; owner review required.', protected)
 
+    keys, blocks = _keys(repo, base, head)
+    if keys:
+        add('FAIL', 'keys', 'Added lines hold a key. Take it out of these commits (a later commit still publishes it) and have it '
+            'replaced where it was issued; let a test build its invented key from two parts.', keys)
+    key_files = {path for path in _log(repo, base, head, '--diff-filter=A', '--name-only', '--format=', '-z').split('\0')
+                 if KEY_FILE.search(path)} | blocks
+    if key_files:
+        add('INFO' if allow_protected else 'REVIEW', 'key_files',
+            'Private-key blocks, or new files of a kind that holds keys or passwords; take them out of the commits, or ask the '
+            'owner to allow them (--allow-protected).', key_files)
+
     tests = [row for row in files if TEST_PATH.search(row['path'])]
     renamed = _renamed_from(repo, base, head) if any(row['status'] == 'D' for row in tests) else {}
     renamed = {old: new for old, new in renamed.items() if TEST_PATH.search(old) and TEST_PATH.search(new)}
@@ -307,7 +375,7 @@ def _checks(repo, base, head, findings, *, max_lines, max_files, allow_protected
     for row in files:
         if MANIFESTS.search(row['path']) and row['status'] != 'D':
             added, _ = _added_removed(repo, base, head, row['path'])
-            dependencies.extend({'manifest': row['path'], 'line': line.strip()} for line in added if line.strip())
+            dependencies.extend({'manifest': row['path'], 'line': _hidden(line.strip())} for line in added if line.strip())
     if dependencies:
         add('INFO', 'dependency_manifest_changes', 'Dependency manifests changed; verify each new package exists and is maintained.',
             {row['manifest'] for row in dependencies})

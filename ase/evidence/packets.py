@@ -226,8 +226,6 @@ def _drop_caller_excerpts(packet):
                 change.setdefault('excerpt_omitted', {})['OMITTED_PACKET_BUDGET'] = sorted(dropped)
         row['content'] = encode(impact)
         row['sha256'] = hashlib.sha256(row['content'].encode()).hexdigest()
-        packet.setdefault('coverage', {}).setdefault('missing', []).append(
-            'Caller excerpts dropped to fit the packet bound; callers outside the packet are a stated coverage limit')
 
 
 def _bound_packet(packet, historical_paths=(), *, lossless=False, max_bytes=1048576):
@@ -289,7 +287,7 @@ class PacketService:
         must_review = {Path(item["path"]).as_posix() for item in stage_checks(task["contract"], plan["checks"], stage_id)
                        if item["kind"] == "artifact" and item.get("required", True)}
         artifact_paths = set(must_review)
-        from .representation import changed_sizes, parts as review_parts, represent, overflow_advice
+        from .representation import changed_sizes, other_files_advice, parts as review_parts, represent, overflow_advice
         if part_id is not None and part_id not in {part["id"] for part in review_parts(task["contract"])}:
             raise ValueError("Unknown review part: " + str(part_id))
 
@@ -683,9 +681,7 @@ class PacketService:
                 paths = ", ".join(sorted(required_context)[:5])
                 context_note = " Required whole-file review context (" + str(len(required_context)) + "): " + paths + "."
             if not changed_paths:
-                if context_note:
-                    raise PacketTooLarge(str(error) + context_note) from None
-                raise
+                raise PacketTooLarge(str(error) + ". " + other_files_advice(files) + context_note) from None
             from ..protocol import canonical
             advice = overflow_advice(contract, files, sizes, limit, len(canonical(packet)),
                                      required_context=required_context)

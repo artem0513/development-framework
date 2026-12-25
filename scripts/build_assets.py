@@ -12,6 +12,8 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from scripts.install import HELPER_RULE, LOOK_FIRST_RULE, OUT_OF_SCOPE_RULE, SOURCE_FIRST_RULE
+
 OWNED_SKILLS = (
     'task-orchestrator', 'task-intake', 'task-discovery', 'project-context-manager',
     'project-bootstrap', 'independent-ac-verifier', 'independent-code-reviewer',
@@ -31,25 +33,10 @@ ROLE_NOTES = {
 # Native subagents may not load the workspace instruction file, so its decisive rules are repeated here.
 SHARED_RULES = ('Obey the workspace\'s framework instruction file (AGENTS.md, AGENTS.override.md, CLAUDE.md, '
                 'CLAUDE.local.md or Copilot instructions); outside the framework\'s own repository never stage, commit '
-                'or mention framework files. When investigating or recommending a fix, first read how the callee/source '
-                'already handles the condition and treat a lead\'s suggested fix as a hypothesis; no consumer-side retry, '
-                'wait, timeout or compensation as the fix for a source fault unless a requirement or documented contract '
-                'prescribes it. A defect outside the ticket that this change did not cause is reported in one line asking '
-                'whether it is needed at all; without the owner\'s explicit permission for that defect it is never fixed, '
-                'committed, given the ticket key or put in any branch or PR, current or separate. If it blocks a check of '
-                'a denial goal and a working control refuses with a 4xx (never 5xx, timeout or empty 200), judge the goal '
-                'while still testing the task\'s own code; otherwise it is a blocker for the owner. An exact status code '
-                'counts when it is itself the requirement. Each new domain conversion or magic value (date/code formats, '
-                'units, external-system numbers or keys) uses an existing helper or constant, goes into the existing '
-                'helper class of its domain, or becomes a named constant with a reason; self-checks, reviews and cleanup '
-                'passes check every one, not only duplicates. A plain internal status or kind value that sibling checks '
-                'already compare inline, with no constant or helper for it, stays inline (never a conversion or an '
-                'external-system code or number). When asked whether something exists, search '
-                'first and answer with the fact. Add no code comment: the runtime finds each one by the language\'s '
-                'syntax and only the project\'s rules exempt one. Before code and before handing over, compare the '
-                'whole PR diff with the simplest correct variant; a simplification keeps access checks, validation, '
-                'responses, order, limits, partial failures and side effects, and no fault hides behind a retry, timer, '
-                'swallowed error, weaker type or disabled test. ')
+                'or mention framework files. ' + LOOK_FIRST_RULE + SOURCE_FIRST_RULE + OUT_OF_SCOPE_RULE + HELPER_RULE +
+                'Before code and before handing over, compare the whole PR diff with the simplest correct variant; a '
+                'simplification keeps access checks, validation, responses, order, limits, partial failures and side effects, '
+                'and no fault hides behind a retry, timer, swallowed error, weaker type or disabled test. ')
 READ_ONLY_ROLES = ('ase-ac-verifier', 'ase-code-reviewer')
 READ_ONLY_RULE = 'Stay read-only: do not edit, create or delete files; use the shell only for inspection, tests and ase commands. '
 # Codex custom agents cannot narrow sandbox_mode (the parent session's policy applies), so only the rule above.

@@ -130,6 +130,7 @@ else:
             local.mkdir(parents=True, exist_ok=True)
             (local / 'intent.json').write_text(json.dumps({
                 'problem': 'Users hit the item limit of 10 through every entry point.',
+                'pattern': 'limits -> a constant, app/limits.py:1',
                 'requirements': [{'id': 'R1', 'text': 'The item limit is 50 everywhere.'}],
                 'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files'],
                 'trace': {'path': ['app/limits.py:1 the item limit is a constant of 10',
@@ -705,7 +706,7 @@ class BacktestInputs(unittest.TestCase):
     def approved_task(self, repo, env, ase, task_id='t'):
         """A quick task whose one requirement lists no category, approved; then a login change that touches access."""
         (repo / '.devframework' / 'local' / 'intent.json').write_text(json.dumps({
-            'problem': 'p', 'requirements': [{'id': 'R1', 'text': 'Login refuses a suspended user.'}],
+            'problem': 'p', 'pattern': 'user checks -> none found: app', 'requirements': [{'id': 'R1', 'text': 'Login refuses a suspended user.'}],
             'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files'],
             'trace': LOGIN_TRACE}), encoding='utf-8')
         quick = ase('task', 'quick', '--id', task_id, '--request', 'Refuse suspended users.', '--resource', 'app', '--test',
@@ -798,8 +799,9 @@ class BacktestInputs(unittest.TestCase):
                                       ('second', [{'id': 'R1', 'text': 'Login refuses a suspended user.'},
                                                   {'id': 'R2', 'text': 'Every request refuses a missing profile.',
                                                    'changes': ['access']}])):
-            (local / (task_id + '.json')).write_text(json.dumps({'problem': 'p', 'requirements': requirements,
-                                                                 'unchanged': unchanged, 'trace': LOGIN_TRACE}),
+            (local / (task_id + '.json')).write_text(json.dumps({'problem': 'p', 'pattern': 'user checks -> none found: app',
+                                                                 'requirements': requirements, 'unchanged': unchanged,
+                                                                 'trace': LOGIN_TRACE}),
                                                      encoding='utf-8')
             quick = ase('task', 'quick', '--id', task_id, '--request', 'Refuse suspended users.', '--resource', 'app',
                         '--test', 'python -m unittest', '--summary', 's', '--user-message-ref', backtest.REQUEST_REF,
@@ -832,7 +834,7 @@ class BacktestInputs(unittest.TestCase):
                          ('awaiting owner approval', [('current, not approved', False)]))
         other, base2, env2, ase2 = self.gated_repo('never')
         (other / '.devframework' / 'local' / 'intent.json').write_text(json.dumps({
-            'problem': 'p', 'requirements': [{'id': 'R1', 'text': 'r'}],
+            'problem': 'p', 'pattern': 'user checks -> none found: app', 'requirements': [{'id': 'R1', 'text': 'r'}],
             'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files'],
             'trace': LOGIN_TRACE}), encoding='utf-8')
         ase2('task', 'quick', '--id', 'u', '--request', 'r', '--resource', 'app', '--test', 'python -m unittest',
@@ -910,7 +912,7 @@ class BacktestInputs(unittest.TestCase):
         (repo / 'assets' / 'before.bin').write_bytes(b'\x00\x01')
         (home / 'local').mkdir(exist_ok=True)
         (home / 'local' / 'intent.json').write_text(json.dumps({
-            'problem': 'p', 'requirements': [{'id': 'R1', 'text': 'Login refuses a suspended user.'}],
+            'problem': 'p', 'pattern': 'user checks -> none found: app', 'requirements': [{'id': 'R1', 'text': 'Login refuses a suspended user.'}],
             'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files'],
             'trace': LOGIN_TRACE}), encoding='utf-8')
         quick = ase('task', 'quick', '--id', 'late', '--request', 'Refuse suspended users.', '--resource', 'app', '--test',

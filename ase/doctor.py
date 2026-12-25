@@ -4,13 +4,10 @@ An update counts as complete only when every check passes. Each check is PASS, F
 UNAVAILABLE (it could not run here, for example without the framework source); any FAIL makes
 the update INCOMPLETE and an UNAVAILABLE check leaves it UNVERIFIED, never a success.
 """
-import hashlib
 import json
-import os
 import sqlite3
 from pathlib import Path
 import subprocess
-import sys
 
 from .framework import UNKNOWN, open_tasks_with_stale_verdicts, policy_file_sha256, short, source_commit, stamp
 from .protocol import sha256
@@ -18,12 +15,6 @@ from .protocol import sha256
 INSTALLATION = Path('autonomous-se/installation.json')
 SKILL_MIRRORS = ('.agents/skills', '.claude/skills', '.github/skills')
 POLICY = Path('ase/data/runtime_policy.json')
-# The deterministic review-quality gate: answer-key fixtures run against both policy variants.
-FIXTURE_TESTS = 'test_production_reasoning_scenarios.py'
-CHECK_TIMEOUT_SECONDS = 1800
-# Passed source checks per exact source tree, inside the ignored outputs/ folder of the checkout:
-# every install from an unchanged source would otherwise rerun minutes of identical fixture tests.
-SOURCE_CHECK_CACHE = Path('outputs/doctor-checks')
 GIT_TIMEOUT_SECONDS = 60
 PASS, FAIL, UNAVAILABLE = 'PASS', 'FAIL', 'UNAVAILABLE'
 MAX_DETAILS = 20
@@ -69,6 +60,8 @@ def check_installed_files(home):
                 problems.append('missing: ' + str(path))
             elif _sha(path) != item['sha256']:
                 problems.append('differs from the manifest: ' + str(path))
+        problems += ['changed here and no longer part of the framework; move or delete it: ' + item['path']
+                     for item in record.get('edited_files_left', []) if Path(item['path']).is_file()]
     except (KeyError, TypeError, AttributeError, OSError) as error:
         problems.append(f'installation record could not be checked: {type(error).__name__}: {error}')
     return _check('installed files match the install manifest', FAIL if problems else PASS, problems)
@@ -118,35 +111,8 @@ def check_policy(package_root):
     return _check('runtime policy matches the skill text', PASS)
 
 
-def _run(name, command, cwd):
-    try:
-        result = subprocess.run(command, cwd=cwd, capture_output=True, timeout=CHECK_TIMEOUT_SECONDS, check=False)
-    except (OSError, subprocess.SubprocessError) as error:
-        return _check(name, FAIL, [str(error)])
-    output = (result.stdout + result.stderr).decode('utf-8', 'replace').strip().splitlines()
-    return _check(name, PASS if result.returncode == 0 else FAIL, output[-8:] if result.returncode else output[-1:])
-
-
-def source_tree_key(source_root):
-    """A hash of the source checkout exactly as it is now: HEAD, tracked edits and untracked files.
-
-    Read-only (no index or object writes); None when it cannot be computed, so nothing is reused."""
-    def git(*args):
-        return subprocess.run(['git', '-c', 'core.quotepath=false', *args], cwd=source_root, capture_output=True,
-                              timeout=GIT_TIMEOUT_SECONDS, check=True).stdout
-    try:
-        digest = hashlib.sha256(git('rev-parse', 'HEAD'))
-        digest.update(git('diff', '--binary', '--no-ext-diff', '--no-textconv', 'HEAD'))
-        for name in sorted(git('ls-files', '--others', '--exclude-standard', '-z').split(b'\0')):
-            if name:
-                digest.update(b'\0' + name + b'\0' + (source_root / os.fsdecode(name)).read_bytes())
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return digest.hexdigest()
-
-
 def vouching_source(candidate, installed_commit, installed_dirty=False):
-    """(source, note): the checkout whose tests may vouch for the installed files, else None and why.
+    """(source, note): the checkout for the installed files, else None and why.
 
     Only a checkout at the installed commit with no uncommitted or untracked changes describes the
     installed files; commit equality alone would test edits that were never installed."""
@@ -164,7 +130,7 @@ def vouching_source(candidate, installed_commit, installed_dirty=False):
     except (OSError, subprocess.SubprocessError) as error:
         return None, 'framework source state could not be read: ' + str(error)
     if status.returncode or status.stdout.strip():
-        return None, 'framework source has uncommitted changes: its tests do not describe the installed files'
+        return None, 'framework source has uncommitted changes: it does not describe the installed files'
     return Path(candidate), None
 
 
@@ -174,49 +140,6 @@ def failed_report(previous_commit, new_commit, error):
     return {'status': 'INCOMPLETE', 'old_commit': previous_commit or UNKNOWN, 'new_commit': new_commit or UNKNOWN,
             'policy_file_sha256': UNKNOWN, 'checks': [_check(name, FAIL, [f'{type(error).__name__}: {error}'])],
             'failing': [name], 'unavailable': [], 'stale_tasks': [], 'memory_reverify': []}
-
-
-def cached_source_checks(source_root, checks):
-    """Run the source checks, reusing ones that already passed on this exact source tree."""
-    key = source_tree_key(source_root) if source_root is not None and (source_root / '.git').exists() else None
-    path = source_root / SOURCE_CHECK_CACHE / (key + '.json') if key else None
-    try:
-        passed = json.loads(path.read_text(encoding='utf-8')) if path else {}
-    except (OSError, ValueError):
-        passed = {}
-    results = []
-    for name, check in checks:
-        if passed.get(name, {}).get('status') == PASS:
-            results.append({**passed[name], 'details': [*passed[name]['details'],
-                                                        f'reused: passed on this exact source tree ({short(key)})']})
-            continue
-        result = check(source_root)
-        results.append(result)
-        if result['status'] == PASS and path is not None:
-            passed[name] = result
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                temporary = path.with_suffix(f'.{os.getpid()}.tmp')
-                temporary.write_text(json.dumps(passed), encoding='utf-8')
-                os.replace(temporary, path)
-            except OSError:
-                pass
-    return results
-
-
-def check_fixtures(source_root):
-    if source_root is None or not (source_root / 'tests').is_dir():
-        return _check('review-quality fixture tests pass', UNAVAILABLE, ['framework source with tests is not available'])
-    return _run('review-quality fixture tests pass',
-                [sys.executable, '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', FIXTURE_TESTS], source_root)
-
-
-def check_public_content(source_root):
-    script = source_root / 'scripts/check_public_content.py' if source_root else None
-    if script is None or not script.is_file() or not (source_root / '.git').exists():
-        return _check('public-content generic checks pass', UNAVAILABLE, ['framework source checkout is not available'])
-    return _run('public-content generic checks pass',
-                [sys.executable, '-B', str(script), '--repo', str(source_root), '--no-denylist'], source_root)
 
 
 def open_project_store(project, state_home=None):
@@ -332,8 +255,8 @@ def check_hooks(project, state_home=None):
     return check, report(folder, prompts)
 
 
-def run(*, home=None, package_root=None, source_root=None, project=None, previous_commit=None, run_tests=True,
-        state_home=None, source_note=None):
+def run(*, home=None, package_root=None, source_root=None, project=None, previous_commit=None, state_home=None,
+        source_note=None):
     """Check one installation (home) or a framework source checkout and report the update status."""
     package_root = Path(package_root or Path(__file__).resolve().parents[1])
     record = installation(home) if home else None
@@ -357,12 +280,8 @@ def run(*, home=None, package_root=None, source_root=None, project=None, previou
         if policy_file_sha256(source_root / POLICY) != current['policy_file_sha256']:
             checks.append(_check('installed policy is the source policy', FAIL,
                                  ['installed runtime_policy.json differs from the framework source']))
-    if run_tests and source_root is None and source_note:
-        checks.extend(_check(name, UNAVAILABLE, [source_note])
-                      for name in ('review-quality fixture tests pass', 'public-content generic checks pass'))
-    elif run_tests:
-        checks.extend(cached_source_checks(source_root, [('fixtures', check_fixtures),
-                                                         ('public content', check_public_content)]))
+    if source_note:
+        checks.append(_check('installed policy is the source policy', UNAVAILABLE, [source_note]))
     selected = project or (record or {}).get('project')
     hook_check, hooks = check_hooks(selected, state_home) if selected else (None, [])
     if hook_check:

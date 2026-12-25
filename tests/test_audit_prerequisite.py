@@ -20,7 +20,7 @@ from ase.gates import GateService, source_snapshot, verification_context_hash
 from ase.profiles import evaluate_contract_profiles
 from ase.runner import Runner
 from ase.state import read_record
-from ase.store import Store
+from ase.store import Store, now
 from ase.tasks import TaskService
 from ase.workflow import AC_SCHEMA, EDIT_SCHEMA, REVIEW_SCHEMA, WorkflowController
 from test_runner import FIXTURE, UNHURRIED_SECONDS
@@ -275,6 +275,52 @@ else:
         self.assertCountEqual(self.implementation_stages(task["task_id"]), ["prepare", "dependent"])
         budget = read_record(self.store.db, "budget", task["task_id"])["payload"]
         self.assertEqual(budget["stages"][task["task_id"] + ":dependent"], 1)
+
+    def test_a_prerequisite_that_is_still_approved_is_not_tested_and_judged_again(self):
+        controller, task = self.fixture()
+        self.dependent_file_candidate(controller)
+        actual_gate, actual_check, actual_verify = GateService.gate, controller.check, controller.verify
+        approved, checked, judged = [self.scheduler_only_approved(task)], [], []
+
+        def scheduler_only_gate(service, task_id, stage_id=None):
+            current = self.scheduler_only_approved(task)
+            return current if stage_id == "prepare" and current == approved[-1] else actual_gate(service, task_id, stage_id=stage_id)
+
+        def counted_check(task_id, stage_id=None):
+            checked.append(stage_id)
+            return actual_check(task_id, stage_id)
+
+        def scheduler_only_judgment(task_id, stage_id=None):
+            if stage_id != "prepare":
+                return actual_verify(task_id, stage_id)
+            judged.append((self.store.repo / "dependent.txt").exists())
+            approved.append(self.scheduler_only_approved(task))
+            return approved[-1]
+
+        with (patch.object(GateService, "gate", scheduler_only_gate), patch.object(controller, "check", side_effect=counted_check),
+              patch.object(controller, "verify", side_effect=scheduler_only_judgment)):
+            result = controller.run(task["task_id"], resume=True)
+        self.assertEqual((self.store.repo / "dependent.count").read_text(), "1", result)
+        self.assertEqual(judged, [True, True], "once for the applied edits and once right before the external action")
+        self.assertEqual(checked.count("prepare"), 2)
+
+    def test_check_and_verify_settle_the_record_of_a_call_whose_process_died(self):
+        controller, task = self.fixture()
+        task_id = task["task_id"]
+        dead = {"task_id": task_id, "started": now(), "timeout": 1200, "owner_nonce": "dead", "pid": 1}
+        for command in (controller.check, controller.verify):
+            controller._save("active_call", task_id, dead)
+            command(task_id, "prepare")
+            self.assertIsNone(read_record(self.store.db, "active_call", task_id)["payload"])
+        controller._save("active_call", task_id, dead)
+        controller._save("active_workflow", task_id, {"task_id": task_id, "session_id": "dead"})
+        for command in (controller.check, controller.verify, lambda task_id, _: controller.run(task_id)):
+            with self.assertRaisesRegex(ValueError, "`ase task resume " + task_id + "`"):
+                command(task_id, "prepare")
+        controller._save("active_workflow", task_id, None)
+        with patch.object(controller, "_run", return_value={"status": "BLOCKED", "blocked_reasons": ["The run started"]}):
+            self.assertEqual(controller.run(task_id)["blocked_reasons"], ["The run started"])
+        self.assertIsNone(read_record(self.store.db, "active_call", task_id)["payload"])
 
     def test_prerequisite_drift_during_candidate_blocks_dependent_file_write(self):
         controller, task = self.fixture(independent=True)
@@ -755,6 +801,21 @@ class PrerequisiteDelegationClosureTests(unittest.TestCase):
                 coordinator='test:closure', summary='Compared the advisory with its original context')
         return registry
 
+    def test_an_external_action_runs_the_live_checks_of_its_prerequisite_again(self):
+        service = self.fx.base / 'service-is-up'
+        service.write_text('up')
+        contract = self.fx.task['contract']
+        contract['evidence'].append({'id': 'health', 'kind': 'command', 'argv': [sys.executable, '-c',
+            'import sys;from pathlib import Path;sys.exit(not Path(' + repr(str(service)) + ').exists())']})
+        contract['acceptance'][0]['evidence_ids'] = ['proof', 'health']
+        controller, _, task, stage = self.fixture()
+        service.unlink()
+        with patch.object(controller, 'check', side_effect=AssertionError('the saved proof is current')):
+            self.assertEqual(controller._revalidate_prerequisites(task, stage)[0], [])
+        with self.assertRaisesRegex(ValueError, 'Prerequisite a requires current verification'):
+            controller.execute_actions(task['task_id'], stage)
+        self.assertFalse((self.store.repo / 'dependent.count').exists())
+
     def late_effect_work(self, *, inherited=False, transitive=False, sibling=False):
         from ase.core import execute
         controller, parent, task, stage = self.fixture(inherited=inherited, transitive=transitive)
@@ -802,16 +863,26 @@ class PrerequisiteDelegationClosureTests(unittest.TestCase):
         controller.execute_actions(task['task_id'], stage)
         self.assertEqual((self.store.repo / 'dependent.count').read_text(), '1')
 
-    def test_dispatch_after_verifier_return_blocks_prerequisite_capture(self):
+    def test_current_prerequisite_proof_starts_no_session_and_a_changed_source_does(self):
         controller, parent, task, stage = self.fixture()
-        actual_verify = controller.verify
-        def verify_then_dispatch(task_id, stage_id=None):
-            verdict = actual_verify(task_id, stage_id)
-            if task_id == parent['task_id'] and stage_id == 'a':
+        sessions = self.store.root / 'tasks' / parent['task_id'] / 'sessions'
+        before = len(list(sessions.iterdir()))
+        self.assertEqual(controller._revalidate_prerequisites(task, stage)[0], [])
+        self.assertEqual(len(list(sessions.iterdir())), before)
+        (self.store.repo / 'dependent.txt').write_text('changed after the proof')
+        self.assertEqual(controller._revalidate_prerequisites(task, stage)[0], [])
+        self.assertGreater(len(list(sessions.iterdir())), before)
+
+    def test_dispatch_after_the_prerequisite_verdict_blocks_prerequisite_capture(self):
+        controller, parent, task, stage = self.fixture()
+        actual_gate, dispatched = GateService.gate, []
+        def gate_then_dispatch(service, task_id, stage_id=None):
+            verdict = actual_gate(service, task_id, stage_id=stage_id)
+            if task_id == parent['task_id'] and stage_id == 'a' and not dispatched:
                 self.assertEqual(verdict['status'], 'APPROVED', verdict)
-                self.dispatch(parent)
+                dispatched.append(self.dispatch(parent))
             return verdict
-        with patch.object(controller, 'verify', side_effect=verify_then_dispatch):
+        with patch.object(GateService, 'gate', gate_then_dispatch):
             blockers, binding = controller._revalidate_prerequisites(task, stage)
         self.assertTrue(any('Delegated work is unsettled' in reason for reason in blockers), blockers)
         self.assertIsNone(binding)

@@ -17,6 +17,7 @@ from .protocol import canonical, decode_json, sha256, validate_payload
 from .runner import _read, verify_receipt
 from .state import encode, hash_value, identifier, read_record, text, transaction, write_record
 from .store import now
+from .tasks import run_command
 
 POLICY = {'version': 1, 'required': True, 'additional_passes': 3}
 # Review depth scales with risk: one whole-solution pass for LOW/MEDIUM, three focused passes for HIGH.
@@ -362,7 +363,8 @@ class LeadReview:
         if (not checks or checks.get('contract_hash') != task['contract_hash']
                 or checks.get('plan_hash') != plan['plan_hash'] or checks.get('workspace_id') != self.store.workspace_id
                 or checks.get('fingerprint') != source['fingerprint'] or checks.get('source_changed_during_checks')):
-            raise _StaleLeadChecks('Current executed source/check evidence is missing or stale')
+            raise _StaleLeadChecks('Current executed source/check evidence is missing or stale; '
+                                   + run_command(self.store, task) + ' refreshes it')
         profile = evaluate_contract_profiles(task['contract'], plan['checks'], checks['results'])
         if profile['status'] != 'PASS':
             raise ValueError('Required checks are not passing')
@@ -446,6 +448,23 @@ class LeadReview:
             value['classification'] = {**copy.deepcopy(payload), 'base': base}
             return write_record(self.store.db, 'lead_review', task_id, value, expected_revision=expected_revision)
 
+    def before_first_critique(self, task_id):
+        value = self.snapshot(task_id)['payload'] or {}
+        return self.configured(task_id) and not (
+            value.get('passes') and value['anchor_sha256'] == self.requirements(task_id)['anchor_sha256'])
+
+    def changed_stage(self, task_id):
+        from .gates import source_snapshot
+        if not self.before_first_critique(task_id) or self.gate(task_id)['status'] == 'READY':
+            return None
+        task, receipt = self.tasks.snapshot(task_id), read_record(self.store.db, 'implementation', task_id)['payload']
+        for stage in task['contract']['stages'] if receipt else ():
+            proof = (read_record(self.store.db, 'stage', task_id + ':' + stage['id'])['payload'] or {}).get('proof') or {}
+            if (proof.get('roles', {}).get('implementation') == receipt
+                    and (proof['checks']['plan_hash'] != self.tasks.execution_plan(task_id)['plan_hash'] or proof['checks']['fingerprint']
+                         != source_snapshot(self.store, task['contract'], task_id=task_id)['fingerprint'])):
+                return stage['id']
+
     def _require_initial_capture(self, task_id, base, receipt):
         from .evidence.check_inputs import captured_hashes
         from .evidence.compact import expand_packet
@@ -470,7 +489,8 @@ class LeadReview:
         identity = {'contract_sha256': base['contract_hash'], 'proposal_sha256': base['proposal_hash'],
                     'plan_sha256': base['plan_hash'], 'workspace_id': base['workspace_id']}
         if actual['result']['status'] != 'COMPLETE' or any(bindings.get(k) != v for k, v in identity.items()):
-            raise ValueError('Initial implementation capture is stale')
+            raise ValueError('Initial implementation capture is stale; ' + run_command(self.store, task)
+                             + ' captures and verifies the stage for the current plan')
         if actual['policy_current'] and bindings == {**identity, 'fingerprint': base['fingerprint'],
                                                      'check_sha256': base['check_hash']}:
             return
@@ -507,7 +527,8 @@ class LeadReview:
             historical = fingerprint_with_check_inputs(source, entry.get('check_inputs'))
             if checks['fingerprint'] == base['fingerprint'] or checks['fingerprint'] == historical:
                 return
-        raise ValueError('Initial implementation capture is stale')
+        raise ValueError('Initial implementation capture is stale; ' + run_command(self.store, task)
+                         + ' verifies the stage for the current source')
 
     def prepare(self, task_id, *, thread_id, expected_revision):
         if self.store.db.in_transaction:
@@ -964,13 +985,12 @@ class LeadReview:
                 except (ValueError, OSError, KeyError, TypeError) as capture_error:
                     result['blocked_reasons'].append(str(capture_error))
                     result['initial_capture_blocked'] = True
-                    result['next_action'] = ('Restore valid implementation or completed-stage evidence for the current source '
-                        'before starting lead review. Record a framework blocker if the current approved workflow cannot supply it.')
+                    result['next_action'] = (run_command(self.store, task) + ' first: it verifies the stage for the current '
+                        'source. Record a framework blocker if the lead review stays blocked after that run.')
             return result
 
     def _pending_action(self, task, coordinator, receipt, base):
         """The concrete command that advances a pending lead review of a bound root task."""
-        from .tasks import run_command
         task_id = task['task_id']
         if not receipt:
             return (run_command(self.store, task) + ' first: it records the implementation receipt and current checks '

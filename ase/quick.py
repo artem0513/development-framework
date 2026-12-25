@@ -112,7 +112,7 @@ def start(store, *, task_id, request, resources, test_command, summary, user_mes
     if intent is not None:
         # The plan rests on the traced path; the task does not exist yet, so it is written from a plain text search of
         # the repository (what `ase task find` runs), and propose checks it against the tree.
-        from .review.justification import require_in_place, require_trace, validate_intent
+        from .review.justification import require_in_place, require_pattern, require_trace, validate_intent
         try:
             require_trace(intent)
         except ValueError as error:
@@ -120,6 +120,7 @@ def start(store, *, task_id, request, resources, test_command, summary, user_mes
                              "repository's files (literal text or a regular expression, every line it matches as "
                              'path:line, as `git grep -n` prints them)') from None
         require_in_place(validate_intent(intent))
+        require_pattern(intent)
     # AC judges against the request; with a captured prompt the owner's own words travel with it.
     source = user_message_ref
     if captured:
@@ -138,7 +139,7 @@ def start(store, *, task_id, request, resources, test_command, summary, user_mes
         task = tasks.propose(task_id, {'summary': summary, 'stage_ids': ['implement']}, expected_revision=task['revision'])
     except Exception as error:
         hint = (' (correct the intent with `ase task find` and `ase task revise` first)'
-                if 'intent.trace' in str(error) or 'intent in_place' in str(error) else '')
+                if any(name in str(error) for name in ('intent.trace', 'intent in_place', 'intent.pattern')) else '')
         raise ValueError(f'Quick task {task_id} was created but setup stopped: {error}. Continue it with '
                          f'`ase task discover/propose/approve` instead of creating it again{hint}') from error
     tell = list(task.get('tell_owner_in_plan') or [])
@@ -160,7 +161,10 @@ def start(store, *, task_id, request, resources, test_command, summary, user_mes
 def steps_after_approval(task_id, resources, backend, justified=False):
     """Each entry is an `ase` command (parseable as written, placeholders aside), then `  # ` and why."""
     ledger = [
-        f'ase task hunks {task_id}  # every diff hunk with its id and the unchanged categories it touches',
+        f'ase task hunks {task_id}  # after your native edits, before the paid sessions of the run (when the run makes the '
+        'edits, do this and the next three steps right after it, then run it again): reread the whole diff; existing_code '
+        'names places in the repository that already hold these lines, calls or values: reuse them and delete the new part, '
+        'and delete what nothing needs',
         f'ase task find {task_id} --query <name of the changed function>  # every place the gate\'s search finds, for '
         'the callers list of a hunk that changes an existing function or a failure line',
         f'ase task ledger {task_id} --file <ledger.json>  # one reason per hunk: implements:Rk or required_by:<hunk id>, '
@@ -177,6 +181,7 @@ def steps_after_approval(task_id, resources, backend, justified=False):
         f'ase events bind-local {task_id} --backend <codex|claude|copilot> --user-message-ref <the owner reply> '
         '--expected-revision 0  # binds this chat (its own backend) as the original lead once per task; use '
         '`ase events bind --file` instead when the host exposes the native chat id. Keep payload.destination.thread_id',
+        *ledger,
         f'ase task run {task_id}  # the only command that records the implementation capture. Make the edits '
         f'within {", ".join(resources)} either natively after approval or by letting this run: the {backend} '
         'implementer session proposes the edits against the current tree (none if the change is already there), '
@@ -188,7 +193,6 @@ def steps_after_approval(task_id, resources, backend, justified=False):
         '# then perform the critique in handoff.prompt and write handoff.capture_template filled in',
         f'ase lead-review record {task_id} --attempt <handoff.attempt_id> --file <assessment.json> '
         '--thread-id <thread_id> --expected-revision <revision returned by prepare>',
-        *ledger,
         f'ase task verify {task_id}  # final independent AC/review against the lead pass. After any later fix, '
         'run `ase task run` again before verify: verify alone blocks on stale evidence',
         *answers,

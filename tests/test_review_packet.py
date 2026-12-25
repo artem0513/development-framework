@@ -17,7 +17,7 @@ from ase.evidence.representation import (DIFF_PREFIX, MANIFEST_PATH, owners, par
                                          validate_review_packet)
 from ase.evidence.check_inputs import CHECK_INPUT_DIRECTORY, validate_check_inputs
 from ase.gates import GateService, source_snapshot
-from ase.protocol import DEFAULT_PACKET_BYTES, canonical
+from ase.protocol import DEFAULT_PACKET_BYTES, PacketTooLarge, canonical
 from ase.runner import Runner, verify_receipt
 from ase.state import read_record
 from ase.store import Store
@@ -141,6 +141,9 @@ class PacketFixture(unittest.TestCase):
         self.store = Store(self.root, self.base / "state")
         self.addCleanup(self.store.close)
         self.tasks = TaskService(self.store)
+        finished = patch("ase.review.service.open_stages", return_value=[])
+        finished.start()
+        self.addCleanup(finished.stop)
 
     def approve(self, task_id, **fields):
         task = self.tasks.create(contract(task_id, **fields))
@@ -326,6 +329,57 @@ class BranchDiffCoverageTests(PacketFixture):
         with patch("ase.evidence.packets._branch_diff", side_effect=AssertionError("Whole patch is redundant")):
             packet = WorkflowController(self.store)._packet("compact", role="implementation")
         self.assertEqual(packet["coverage"]["missing"], [])
+
+
+class LoudCheckTests(PacketFixture):
+    FILES_PER_FOLDER = 1
+    LINES_PER_FILE = 14
+
+    def test_a_check_that_prints_too_much_is_named_instead_of_a_question_that_cannot_help(self):
+        loud = {"id": "lint", "kind": "command", "argv": [sys.executable, "-c", "print('warning\\n' * 140000)"]}
+        for task_id, representation in (("full", None), ("compact", {"version": 1, "changed_files": "diff_context"})):
+            task = self.tasks.create({**contract(task_id, review_packet=representation), "evidence": [loud]})
+            task = self.tasks.propose(task_id, {"summary": "Rename", "stage_ids": ["change"]}, expected_revision=task["revision"])
+            self.tasks.approve(task_id, proposal_hash=task["proposal_hash"], user_message_ref="test:owner-approved",
+                               approved_stage_ids=["change"])
+            record_baseline(self.store, task_id, task["contract"])
+            self.controller(task_id).check(task_id)
+            with self.subTest(representation=representation), self.assertRaises(PacketTooLarge) as raised:
+                WorkflowController(self.store)._packet(task_id)
+            self.assertIn("The largest is _ase_context/logs/lint.txt", str(raised.exception))
+            self.assertIn("this check must print less", str(raised.exception))
+            self.assertNotIn("Ask the owner to approve", str(raised.exception))
+        self.run_git(self.repo, "checkout", "-q", "master")
+        self.controller("full").check("full")
+        with self.assertRaisesRegex(PacketTooLarge, "logs/lint.txt.*this check must print less"):
+            WorkflowController(self.store)._packet("full")
+
+
+    def test_the_advice_names_the_largest_log_and_not_a_file_made_from_the_change(self):
+        from ase.evidence.representation import overflow_advice
+
+        files = [{"path": "a.py", "content": "x"}, {"path": "_ase_context/change_impact.json", "content": "i" * 90},
+                 {"path": "_ase_context/logs/lint.txt", "content": "l" * 60}]
+        self.assertIn("The largest is _ase_context/logs/lint.txt with 60 bytes: this check must print less",
+                      overflow_advice(contract("logs"), files, {"a.py": 1}, 100, 400))
+
+    def test_logs_that_fill_the_packet_together_are_named_before_a_file_made_from_the_change(self):
+        from ase.evidence.representation import overflow_advice
+
+        policy = contract("logs", review_packet={"version": 1, "changed_files": "diff_context"})
+        for logs, impact, largest in ((5, 200000, "logs/c4.txt with 180000 bytes: this check must print less"),
+                                      (1, 900000, "change_impact.json with 900000 bytes")):
+            files = [{"path": "a.py", "content": "x" * 200000}, {"path": "_ase_context/change_impact.json", "content": "i" * impact},
+                     *({"path": f"_ase_context/logs/c{number}.txt", "content": "l" * 180000} for number in range(logs))]
+            with self.subTest(logs=logs):
+                self.assertIn("The largest is _ase_context/" + largest,
+                              overflow_advice(policy, files, {"a.py": 200000}, 1048576, len(canonical(files))))
+
+    def test_a_large_patch_of_the_change_itself_still_asks_for_another_form(self):
+        from ase.evidence.representation import WHOLE_DIFF_PATH, overflow_advice
+
+        files = [{"path": "a.py", "content": "x" * 40}, {"path": WHOLE_DIFF_PATH, "content": "y" * 300}]
+        self.assertIn("Ask the owner to approve review_packet", overflow_advice(contract("patch"), files, {"a.py": 40}, 200, 500))
 
 
 class RequiredReviewContextTests(PacketFixture):

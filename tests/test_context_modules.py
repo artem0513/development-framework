@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from ase.journal import Journal
 from ase.knowledge import Knowledge
-from ase.state import transaction, write_record
+from ase.state import read_record, transaction, write_record
 from ase.store import Store
 from ase.tasks import TaskService
 
@@ -47,19 +47,13 @@ class ContextModuleTests(unittest.TestCase):
         self.assertEqual(value['task_context_count'],2)
         self.assertEqual(by_task['alpha']['authority'],'HISTORICAL_TASK_CONTEXT')
 
-    def test_task_summary_is_dated_history_and_explicitly_superseded(self):
+    def test_a_closure_keeps_dated_task_context_and_records_no_claim(self):
         self.finish('alpha','first','First observation')
-        first = Knowledge(self.store).query('task-summary:alpha')['claims']
-        self.assertEqual(len(first),1)
         self.finish('alpha','second','Revised observation',revision=1)
-        claims = Knowledge(self.store).query('task-summary:alpha')['claims']
-        self.assertEqual(len(claims),2)
-        self.assertEqual(claims[1]['supersedes'],claims[0]['id'])
-        self.assertEqual(claims[1]['statement'],'Revised observation')
-        current = Knowledge(self.store).retrieve(topic='task-summary:alpha',scope={})
-        self.assertEqual(current['claims'][-1]['validity'],'UNKNOWN')
-        self.assertIn('journal:',current['claims'][-1]['source_refs'][0])
-
+        self.assertEqual(Knowledge(self.store).query()['claims'],[])
+        kept = read_record(self.store.db,'task_context',self.store.workspace_id+':alpha')['payload']
+        self.assertEqual((kept['summary'],kept['finish_reason']),('Revised observation','paused'))
+        self.assertIn('journal:',kept['journal_ref'])
     def test_replay_does_not_duplicate_context_or_knowledge(self):
         result=self.finish('alpha','first','One observation')
         count=self.store.db.execute('SELECT COUNT(*) FROM knowledge_claims').fetchone()[0]

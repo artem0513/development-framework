@@ -27,7 +27,6 @@ LABELS = {BLIND: 'justification_blind', AUTHOR: 'justification_author', COMPLEXI
 TITLES = {BLIND: 'Blind reader', AUTHOR: 'Ticket-author view', COMPLEXITY: 'Complexity check'}
 ANSWERS_KIND = 'justification_author_answers'
 CANNOT_JUSTIFY = 'cannot justify'
-NONE_FOUND = 'none found'
 WORKAROUNDS = ('consumer compensates for a source fault', 'flag compensates for the change\'s own side effect',
                'patches a symptom instead of the cause')
 PATTERN_GAPS = ('value hardcoded or repeated where the codebase has a configuration or settings pattern for its class',
@@ -69,17 +68,16 @@ INSTRUCTIONS = {
              'you can cite the existing pattern as path:line, one question may also be: ' + ELSEWHERE + ' ' + IN_PLACE
              + ' Leave findings empty.' + UNVERIFIED_NOTE),
     COMPLEXITY: ('Complexity and workaround check. handoff.new_things lists what the diff adds (types, exceptions, '
-                 'functions, parameters, flags, conditions, endpoints, extension points), counted by a script that '
+                 'functions, parameters, flags, conditions, endpoints, extension points, and as lines any other added '
+                 'lines that repeat a place), counted by a script that '
                  'also searched the whole repository: hits are places that repeat its lines, literals or calls, '
-                 'similar_names only a hint. For each, cite as path:line the existing mechanism (a hit or another place in the '
-                 'supplied code) that already does the same, or answer "' + NONE_FOUND + '". Answer every hit in '
+                 'similar_names only a hint. Answer every hit in '
                  'hit_answers: fits is true when that place could replace the new thing, else false with the concrete reason '
-                 'in why. Cite one only when it could replace '
-                 'the new thing; when the new thing already uses or extends that existing mechanism (a field added to the '
-                 'existing settings record, a condition derived from the existing mapping), answer "' + NONE_FOUND + '" '
-                 'and say so in reason. List in existing_alternatives any '
-                 'hunk that an existing way in the codebase (a sibling endpoint, guard, helper or pattern) does more '
-                 'simply, citing it as path:line; that includes shared code changed for one place when a change at that '
+                 'in why. List in existing_alternatives any '
+                 'hunk that an existing way in the codebase (a sibling endpoint, guard, helper or pattern) already does or does '
+                 'more simply, citing it as path:line. In both, a new thing that already uses or extends that existing '
+                 'mechanism (a field added to the existing settings record, a condition derived from the existing mapping) is '
+                 'no repeat. Alternatives include shared code changed for one place when a change at that '
                  'place (its own code, configuration or styles, an option the shared code already has) meets the '
                  'requirement without copying the shared code, unless the shared code itself gave a wrong result. '
                  'Read the diff as a whole for duplicated rules, repeated traversals or '
@@ -134,16 +132,13 @@ def schema(base, purpose, hunk_ids, requirement_ids, new_things=()):
         fields['author_questions'] = ({'hunk_id': hunk, 'question': bounded},
                                       {'minItems': 1 if hunk_ids else 0, 'maxItems': MAX_QUESTIONS})
     else:
-        fields['existing_mechanisms'] = ({'item': {'type': 'integer', 'minimum': 1, 'maximum': max(1, len(new_things))},
-                                          'existing': bounded, 'reason': bounded},
-                                         {'minItems': len(new_things), 'maxItems': len(new_things)})
         hits = [hit['at'] for thing in new_things for hit in thing.get('hits', [])]
         if hits:
             fields['hit_answers'] = ({'item': {'type': 'integer', 'minimum': 1, 'maximum': len(new_things)},
                                       'at': {'type': 'string', 'enum': sorted(set(hits))}, 'fits': {'type': 'boolean'},
                                       'why': bounded}, {'minItems': len(hits), 'maxItems': len(hits)})
         fields['existing_alternatives'] = ({'hunk_id': hunk, 'existing': bounded, 'reason': bounded},
-                                           {'maxItems': len(hunk_ids)})
+                                           {'maxItems': len(hunk_ids) + len(new_things)})
         fields['workarounds'] = ({'hunk_id': hunk, 'kind': {'type': 'string', 'enum': list(WORKAROUNDS)}, 'reason': bounded},
                                  {'maxItems': len(hunk_ids)})
         fields['pattern_gaps'] = ({'hunk_id': hunk, 'kind': {'type': 'string', 'enum': list(PATTERN_GAPS)},
@@ -219,19 +214,9 @@ def complexity_gate(receipt, new_things, entries=None, store=None):
     from .justification import _approval_problem
     payload = _payload(receipt)
     rows = []  # (hunk id, finding)
-    cited = set()
-    for row in payload.get('existing_mechanisms') or []:
-        if not isinstance(row, dict) or str(row.get('existing', '')).strip().lower().startswith(NONE_FOUND):
-            continue
-        index = row.get('item')
-        cited.add(index)
-        thing = new_things[index - 1] if isinstance(index, int) and 1 <= index <= len(new_things) else {}
-        rows.append((thing.get('hunk'), 'Complexity check: new ' + str(thing.get('kind', 'item')) + ' in '
-                     + str(thing.get('hunk')) + ' could use the existing ' + str(row.get('existing'))[:200] + ': '
-                     + str(row.get('reason', ''))[:200]))
     answers = {(row.get('item'), row.get('at')): row for row in payload.get('hit_answers') or [] if isinstance(row, dict)}
     for index, thing in enumerate(new_things, 1):
-        for hit in thing.get('hits', []) if index not in cited else ():
+        for hit in thing.get('hits', []):
             answer = answers.get((index, hit['at'])) or {}
             why = str(answer.get('why', '')).strip()
             if answer.get('fits') is not False or not why:

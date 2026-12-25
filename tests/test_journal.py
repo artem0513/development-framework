@@ -278,6 +278,19 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(self.tasks.snapshot("one")["state"], "PAUSED")
         self.assertEqual(len(self.store.db.execute("SELECT * FROM checkpoints WHERE task_id='one'").fetchall()), 2)
 
+    def test_an_automatic_closure_keeps_the_decisions_of_the_last_checkpoint(self):
+        from ase.workflow import WorkflowController
+        api = Continuity(self.store)
+        decided = ["Keep the comma in the header"]
+        api.checkpoint("one", 0, {"stage": "draft", "summary": "s", "next_action": "n", "decisions": decided, "remaining": ["r"]})
+        WorkflowController(self.store).request_stop("one", reason="Pause")
+        self.assertEqual(api.brief("one")["checkpoint"]["payload"]["decisions"], decided)
+        self.assertNotIn("remaining", api.snapshot("one")["payload"])
+        for number, given in enumerate((["Use a semicolon"], [])):
+            self.finish(session="given-" + str(number), key="given-" + str(number), revision=2 + number,
+                        context_revision=self.journal.context()["revision"], payload={**self.payload, "decisions": given})
+            self.assertEqual(api.snapshot("one")["payload"]["decisions"], given)
+
     def test_git_session_finish_preserves_continuity_observation(self):
         subprocess.run(["git", "init", "-b", "feature/session", str(self.repo)], check=True, capture_output=True)
         (self.repo / "guide.txt").write_text("draft", encoding="utf-8")

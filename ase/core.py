@@ -65,6 +65,7 @@ def parse_protected_paths(content):
 # A key prefix inside a word ("task-...") is not a key; after escapes (\n, \u0022, %3D), ANSI colour codes or _/- it still is.
 # One literal pattern, like discovery._SECRET, so the publication scanner treats it as regex metadata.
 SECRET = re.compile(r"(?i)(?:(?:(?<![a-z0-9])|(?<=\\[nrt])|(?<=\\u[0-9a-f]{4})|(?<=%[0-9a-f]{2})|(?<=\[m)|(?<=[\[;][0-9]m)|(?<=[\[;][0-9]{2}m)|(?<=[\[;][0-9]{3}m))(?:sk-[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9_]{16,})|Bearer\s+[a-z0-9._-]{12,}|(?:password|api[_-]?key|token|secret)\s*[=:]\s*[^\s,;]{8,})")
+KEY_FILE = re.compile(r"(?i)(^|/)(\.env|id_rsa|id_ed25519|[^/]+\.(pfx|p12|pem|key))$")
 
 
 def redact(value, sensitive_values=()):

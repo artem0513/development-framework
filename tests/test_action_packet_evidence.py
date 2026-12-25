@@ -597,7 +597,7 @@ payload = {'criteria':[]} if 'criteria' in schema['properties'] else {'findings'
             return {**verdict, "status": "APPROVED"}
         def scheduler_recheck(task, selected):
             calls.append(selected["id"])
-            if len(calls) == 3:
+            if len(calls) == 2:
                 self.assertEqual(target.read_text(), content)
                 if inspect:
                     inspect()
@@ -608,7 +608,7 @@ payload = {'criteria':[]} if 'criteria' in schema['properties'] else {'findings'
                 patch.object(self.controller, "_revalidate_prerequisites", side_effect=scheduler_recheck):
             result = self.controller._run_stage(self.tasks.snapshot("evidence"), stage, runner, get_adapter("codex"), resume=False)
         self.assertEqual(result["status"], "BLOCKED")
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 2)
         return read_record(self.store.db, "implementation", "evidence")["payload"]
 
     def test_prerequisite_packet_discloses_inflight_other_stage_proposal_without_action_logs(self):

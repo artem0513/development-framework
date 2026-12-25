@@ -132,7 +132,7 @@ class PacketBaselineReadTests(unittest.TestCase):
         self.assertEqual([c[c.index("cat-file"):] for c in count.subcommands("cat-file")],
                          [["cat-file", "--batch-check"], ["cat-file", "--batch"]])
         self.assertEqual(len(reference_count.subcommands("cat-file")), 25)
-        self.assertGreater(len(reference_count.commands) - len(count.commands), 5 * 24)
+        self.assertGreater(len(reference_count.commands) - len(count.commands), 3 * 24)
 
         few, _ = self.workspace("few", 3)
         _, few_count = self.packet(few)

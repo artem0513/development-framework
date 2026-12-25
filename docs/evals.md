@@ -123,8 +123,8 @@ first parent), the lead's `review_items` and `allowed_commands` (Bash permission
 
 - Blind implementer: every run gets a fresh copy holding only the parent's history (fetched by
   commit id: no remote, tags, reflog, borrowed objects or merged commit), with the framework
-  installed project-locally from a detached checkout of the old or new commit. The first install
-  per version runs that commit's fixture tests, and a canary session must quote the installed
+  installed project-locally from a detached checkout of the old or new commit. The installer of
+  an older commit may first run that commit's fixture tests. A canary session must quote the installed
   routing before any run starts. The merged diff is written to the output folder only when
   judging starts. Git options that read or write outside the copy are denied, and a post-run
   audit of the tool calls leaves out any run that reached a protected folder (the repositories,

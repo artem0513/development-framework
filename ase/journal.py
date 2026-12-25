@@ -284,11 +284,13 @@ class Journal:
                     target = task["state"]
                 self.tasks.transition(task_id, target, expected_revision=task["revision"], reason=value["summary"])
             stamp = now()
+            from .continuity import Continuity, _observation
+            kept = (Continuity(self.store).snapshot(task_id)["payload"] or {}).get("decisions")
             checkpoint = {"stage": value.get("stage", task["state"].lower()), "summary": value["summary"],
-                          "next_action": value["next_action"], "blockers": [b["reason"] for b in value["blockers"]]}
+                          "next_action": value["next_action"], "blockers": [b["reason"] for b in value["blockers"]],
+                          **({"decisions": kept} if kept else {})}
             checkpoint.update({k: value[k] for k in ("source_refs", "tests", "decisions", "remaining", "changed_paths") if k in value})
             if (self.store.repo / ".git").exists():
-                from .continuity import _observation
                 observation = _observation(self.store.repo)
             else:
                 # A non-Git project does not trigger an unscoped content scan.

@@ -1,6 +1,7 @@
 """Dependency-free command interface. All output is structured JSON."""
 import argparse
 import codecs
+from contextlib import suppress
 from dataclasses import asdict
 import json
 import os
@@ -21,9 +22,15 @@ from .gates import GateService, source_snapshot
 from .journal import Journal
 from .discovery import discover_capabilities, record_discovery, discovery_refresh_scope
 from .transfer import export_project, import_project
+from .operations import OperationLedger
+from .prompts import current_session
 from .publishing import Publisher
 from .state import read_record, text, transaction, write_record
 from .credentials import CredentialError, CredentialVault, _json, _read, _safe_path
+
+
+BINDS_NO_CHAT = {"status", "report", "gate", "open-items", "findings", "hunks", "find", "list", "coverage", "continuity-snapshot",
+                 "time", "decision", "session-summary", "knowledge-record", "publish", "recover"}
 
 
 class UsageError(ValueError):
@@ -237,18 +244,18 @@ def parser():
             command.add_argument("--path", default="/")
             command.add_argument("--method", choices=("GET", "HEAD"), default="GET")
     doctor = commands.add_parser("doctor", help="Self-check after a framework update: installed files, skill mirrors, "
-                                 "policy, fixture tests and public-content checks; lists stale verdicts and notes to re-verify")
+                                 "policy and hooks; lists stale verdicts and notes to re-verify")
     doctor.add_argument("--install-home", type=Path, help="Tooling home of the installation (default: this package's)")
-    doctor.add_argument("--source", type=Path, help="Framework source checkout for the fixture and public-content checks")
+    doctor.add_argument("--source", type=Path, help="Framework source checkout whose policy the installed one must match")
     doctor.add_argument("--previous-commit", help="Framework commit before the update, for the report")
-    doctor.add_argument("--skip-tests", action="store_true", help="Skip the fixture and public-content checks")
+    doctor.add_argument("--skip-tests", action="store_true", help=argparse.SUPPRESS)
     doctor.add_argument("--text", action="store_true", help="Print a human summary instead of JSON")
     ci = commands.add_parser("ci-check", help="Deterministic merge checks for a trusted CI runner (rules from the base revision)")
     ci.add_argument("--base", required=True, help="Base revision, e.g. origin/main")
     ci.add_argument("--head", default="HEAD")
     ci.add_argument("--max-lines", type=int, default=None)
     ci.add_argument("--max-files", type=int, default=None)
-    ci.add_argument("--allow-protected", action="store_true", help="Owner override for protected-path changes")
+    ci.add_argument("--allow-protected", action="store_true", help="Owner override for protected-path changes, new key files and private-key blocks")
     ci.add_argument("--allow-large", action="store_true", help="Owner override for the diff size budget")
     ci.add_argument("--allow-test-removal", action="store_true", help="Owner override for deleted tests or removed assertions")
     ci.add_argument("--allow-test-skip", action="store_true", help="Owner override for added skip/xfail markers")
@@ -436,7 +443,10 @@ def parser():
     brief.add_argument("--repository", help="Needed when the task has several repositories on another machine")
     items = task.add_parser("open-items", help="What keeps managed tasks from being done: recorded evidence and e2e clauses, "
                             "BLOCKED results, plan steps and, when the repositories are here, the gate")
-    items.add_argument("task_id", nargs="?", help="Default: every approved task that is not finished")
+    chosen = items.add_mutually_exclusive_group()
+    chosen.add_argument("task_id", nargs="?", help="Default: every approved task that is not finished")
+    chosen.add_argument("--session", help="Only tasks this chat session worked on or restored, or whose request or approval "
+                        "cites an owner message captured in it; the others are only named")
     items.add_argument("--no-gate", action="store_true", help="Skip the full gate run: last check run and stored gate status only")
     hunks = task.add_parser("hunks", help="List current diff hunks with stable ids, detected categories and ledger status")
     hunks.add_argument("task_id")
@@ -527,7 +537,7 @@ def _task_command(store, action, args):
                      backend=args.backend, base=args.base, intent=load(args.intent))
     if action == "open-items":
         from .obligations import report
-        return report(store, args.task_id, run_gate=not args.no_gate)
+        return report(store, args.task_id, run_gate=not args.no_gate, session=args.session)
     if action == "create":
         contract=_new_contract(args.file)
         if args.bugfix:
@@ -623,10 +633,10 @@ def _task_command(store, action, args):
         remote = task_elsewhere(store, args.task_id)
         if remote and action == "authorize-protected":
             raise ValueError("The code is on another machine: its protected files are not checked here")
-        fingerprint = (judged_commits(store, args.task_id, remote) if remote
-                       else source_snapshot(store, task["contract"], task_id=args.task_id)["fingerprint"])
-        payload = {"fingerprint": fingerprint, "contract_hash": task["contract_hash"],
-                   "reason": args.reason, "user_message_ref": args.user_message_ref}
+        source = ({"fingerprint": judged_commits(store, args.task_id, remote)} if remote
+                  else source_snapshot(store, task["contract"], task_id=args.task_id))
+        payload = {**{name: source[name] for name in ("fingerprint", "runtime_policy_sha256") if name in source},
+                   "contract_hash": task["contract_hash"], "reason": args.reason, "user_message_ref": args.user_message_ref}
         kind = "high_risk_approval"
         if action == "authorize-protected":
             from .workflow import _target
@@ -694,7 +704,9 @@ def _justification_command(store, tasks, task, action, args):
         with transaction(store.db) as db:
             old = read_record(db, justification.LEDGER_KIND, task_id)
             write_record(db, justification.LEDGER_KIND, task_id, {"ledger": value}, expected_revision=old["revision"])
-    baseline = read_record(store.db, "baseline", task_id)["payload"]
+    from .tasks import matching_approval_baseline
+    baseline = (read_record(store.db, "baseline", task_id)["payload"]
+                or matching_approval_baseline(store, task_id, task["contract"]))
     source = source_snapshot(store, task["contract"], task_id=task_id)
     hunks, files, problems = justification.current_hunks(store, task["contract"], task_id, baseline, source)
     if action == "ablate":
@@ -706,7 +718,6 @@ def _justification_command(store, tasks, task, action, args):
         from .review.tracing import validate_enumeration
         validate_enumeration({"query": args.queries, "places": []}, "find")
         if versions is None:
-            # Before the first run: the base the owner approved, else the contract's base ref, else the tree.
             versions = justification.base_versions(store, task["contract"], task_id)
         corpus = versions[1] if args.before else versions[0]
         return {"task_id": task_id, "version": "base" if args.before else "current", "query": args.queries,
@@ -775,14 +786,13 @@ def _doctor_inputs(args):
     if source is None and (package / ".git").exists():
         source = package
     if record and (source is None or args.source is not None):
-        # Only a clean checkout at the installed commit can vouch for this installation's tests,
-        # an explicitly named checkout included.
         candidate = args.source or record.get("framework_source_root")
         source, note = vouching_source(Path(candidate) if candidate else None, record.get("framework_commit"),
                                        record.get("framework_dirty"))
     project = args.project or (args.repo if args.repo != "." or record is None else None)
     return {"home": home, "package_root": package, "source_root": source.resolve() if source else None,
-            "source_note": note, "project": project, "previous_commit": args.previous_commit, "state_home": args.home}
+            "source_note": note if args.source else None, "project": project, "previous_commit": args.previous_commit,
+            "state_home": args.home}
 
 
 def _state_project(args):
@@ -883,6 +893,13 @@ def _dumps(value, **options):
     return json.dumps(value, ensure_ascii=not utf8, **options)
 
 
+def _bind_chat(store, task_id, action):
+    session = current_session()
+    if task_id and session and action not in BINDS_NO_CHAT:
+        with suppress(sqlite3.Error, ValueError):
+            Journal(store).start_session(OperationLedger(store).root_task_id(task_id), session)
+
+
 def main(argv=None):
     _safe_output()
     store = None
@@ -901,7 +918,7 @@ def main(argv=None):
                 return 0 if result["status"] == "PASS" else 2
         elif cmd == "doctor":
             from . import doctor
-            result = doctor.run(**_doctor_inputs(args), run_tests=not args.skip_tests)
+            result = doctor.run(**_doctor_inputs(args))
             if args.text:
                 print(doctor.text(result))
                 return 0 if result["status"] == "COMPLETE" else 2
@@ -923,6 +940,8 @@ def main(argv=None):
                 store = Store(selected)
             else:
                 store = Store(args.repo, args.home)
+            named, action = getattr(args, "task_id", None), getattr(args, "action", cmd)
+            _bind_chat(store, named, action)
             if cmd == "prompt":
                 from . import prompts
                 if args.action == "capture":
@@ -1057,6 +1076,8 @@ def main(argv=None):
                 elif cmd == "decision": result = records.decision(args.context, args.decision, args.rationale, args.task_id)
                 elif cmd == "time": result = records.record_time(args.task_id, args.activity, args.start, args.end, args.source, args.confirmed)
                 else: raise ValueError("Unsupported command: " + cmd)
+            if not named:
+                _bind_chat(store, result.get("task_id"), action)
         print(_dumps(result, indent=2, default=str))
         status = result.get("status") or result.get("quality_gate", {}).get("status")
         # verify reports its substantive verdict in JSON; successful execution is

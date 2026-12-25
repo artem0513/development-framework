@@ -87,6 +87,16 @@ class InspectionTests(unittest.TestCase):
         inspection.safe_snapshot(self.repo)
         self.assertFalse(marker.exists())
 
+    def test_only_status_and_diff_look_up_the_filter_settings(self):
+        inspection.safe_snapshot(self.repo)
+        with mock.patch.object(inspection.subprocess, 'run', side_effect=subprocess.run) as started:
+            inspection.safe_snapshot(self.repo)
+            self.assertEqual(started.call_count, 3)
+            started.reset_mock()
+            inspection.safe_git(self.repo, 'status', '--porcelain')
+            inspection.safe_git(self.repo, 'diff', 'HEAD')
+            self.assertEqual(started.call_count, 4)
+
     def test_safe_reads_do_not_execute_repository_index_hook(self):
         marker, command = self.program('index-hook', '')
         hook = self.repo / '.git/hooks/post-index-change'

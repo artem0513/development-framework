@@ -13,8 +13,12 @@ from .profiles import evaluate_contract_profiles, has_software, stage_evidence_s
 from .runner import verify_receipt
 from .state import hash_value, read_record, transaction, write_record
 from .store import now
-from .tasks import TaskService, _within, validate_child_obligations
+from .tasks import TaskService, _within, matching_approval_baseline, validate_child_obligations
 from .native_paths import logical_path, state_io
+
+
+HIGH_RISK_BLOCKER = ("HIGH risk requires current explicit approval: "
+                     "`ase task approve-high-risk TASK --reason TEXT --user-message-ref REF`")
 
 
 def evaluate_gate(contract, current, receipts, judgments):
@@ -144,7 +148,7 @@ def evaluate_gate(contract, current, receipts, judgments):
         from .lead_review import disposition_errors
         blocked.extend(disposition_errors(roles.get('ac', {})))
     if contract.get("risk") == "HIGH" and not current.get("high_risk_approved"):
-        blocked.append("HIGH risk requires current explicit approval")
+        blocked.append(HIGH_RISK_BLOCKER)
     for unknown in contract.get("unknowns", []):
         if selected_stage is not None and selected_stage["id"] not in unknown.get("blocking_stage_ids", []) and unknown["id"] not in selected_stage.get("unknown_ids", []):
             continue
@@ -576,6 +580,13 @@ def fingerprint_with_check_inputs(source, check_inputs, *, runtime_policy=None):
                                      runtime_policy or source["runtime_policy_sha256"], check_inputs)
 
 
+def open_stages(store, task):
+    records = {stage["id"]: read_record(store.db, "stage", task["task_id"] + ":" + stage["id"])["payload"] or {}
+               for stage in task["contract"]["stages"]}
+    return [name for name, done in records.items() if done.get("state") != "COMPLETED"
+            or any(done.get(field) != task[field] for field in ("contract_hash", "proposal_hash"))]
+
+
 class GateService:
     def __init__(self, store):
         self.store = store
@@ -644,6 +655,37 @@ class GateService:
             except ValueError as ex:
                 blocked.append("Inherited parent approval invalid: " + str(ex))
         return blocked
+
+    def _baseline(self, task):
+        return (read_record(self.store.db, "baseline", task["task_id"])["payload"]
+                or matching_approval_baseline(self.store, task["task_id"], task["contract"]))
+
+    def unauthorized_protected(self, task, source):
+        from .core import protected_patterns
+        baseline = self._baseline(task)
+        if not baseline or not (has_software(task["contract"]) or "protected_files" in baseline):
+            return []
+        patterns = protected_patterns(self.store.repo, task["contract"])
+        if has_software(task["contract"]):
+            before, after, observed = baseline["files"], source["files"], None
+        else:
+            # Only the protected files were recorded; a file under a pattern added after the
+            # baseline has no before state. A baseline from before this record is not compared.
+            before, after = baseline["protected_files"], source["protected_files"]
+            observed = baseline.get("protected_patterns", [])
+        changed = [p for p in set(before) | set(after) if before.get(p) != after.get(p) and (
+            observed is None or p in before or any(fnmatch.fnmatchcase(p, pattern) for pattern in observed))]
+        authorization = read_record(self.store.db, "protected_approval", task["task_id"])["payload"]
+        allowed = authorization.get("paths", []) if self._approved_source(task, source, authorization) else []
+        return [p for p in changed if p not in allowed and any(fnmatch.fnmatchcase(p, pattern) for pattern in patterns)]
+
+    def _approved_source(self, task, source, approval):
+        if not approval or approval.get("contract_hash") != task["contract_hash"]:
+            return False
+        policy, fingerprint = approval.get("runtime_policy_sha256", source["runtime_policy_sha256"]), source["fingerprint"]
+        if policy != source["runtime_policy_sha256"]:
+            fingerprint, = fingerprint_under_policy(self.store, task["contract"], task["task_id"], policy)
+        return approval.get("fingerprint") == fingerprint
 
     def _access_checker(self):
         access_cache = {}
@@ -769,26 +811,12 @@ class GateService:
                 if not path.is_relative_to(self.store.root.resolve()):
                     continue
                 receipts.append(record)
-        baseline = read_record(self.store.db, "baseline", task_id)["payload"]
+        baseline = self._baseline(task)
         changed_paths = ([p for p in set(baseline["files"]) | set(source["files"]) if baseline["files"].get(p) != source["files"].get(p)]
                          if baseline else [])
-        if baseline and (has_software(task["contract"]) or "protected_files" in baseline):
-            from .core import protected_patterns
-            patterns = protected_patterns(self.store.repo, task["contract"])
-            if has_software(task["contract"]):
-                before, after, observed = baseline["files"], source["files"], None
-            else:
-                # Only the protected files were recorded; a file under a pattern added after the
-                # baseline has no before state. A baseline from before this record is not compared.
-                before, after = baseline["protected_files"], source["protected_files"]
-                observed = baseline.get("protected_patterns", [])
-            changed = [p for p in set(before) | set(after) if before.get(p) != after.get(p) and (
-                observed is None or p in before or any(fnmatch.fnmatchcase(p, pattern) for pattern in observed))]
-            authorization = read_record(self.store.db, "protected_approval", task_id)["payload"]
-            allowed = authorization.get("paths", []) if authorization and authorization.get("fingerprint") == source["fingerprint"] and authorization.get("contract_hash") == task["contract_hash"] else []
-            current["protected_changed"] = [p for p in changed if p not in allowed and any(fnmatch.fnmatchcase(p, pattern) for pattern in patterns)]
+        current["protected_changed"] = self.unauthorized_protected(task, source)
         high = read_record(self.store.db, "high_risk_approval", task_id)["payload"]
-        current["high_risk_approved"] = bool(high and high.get("fingerprint") == source["fingerprint"] and high.get("contract_hash") == task["contract_hash"])
+        current["high_risk_approved"] = self._approved_source(task, source, high)
         from .findings import Findings
         findings = Findings(self.store)
         current["finding_dispositions"] = findings.current(task_id)
@@ -901,10 +929,7 @@ class GateService:
                 if not valid:
                     extra.append("Command evidence outside selected task/workspace: " + spec["id"])
         if stage_id is None:
-            for s in task["contract"]["stages"]:
-                done = read_record(self.store.db, "stage", task_id + ":" + s["id"])["payload"]
-                if not done or done.get("state") != "COMPLETED" or done.get("contract_hash") != task["contract_hash"] or done.get("proposal_hash") != task["proposal_hash"]:
-                    extra.append("Stage incomplete: " + s["id"])
+            extra.extend("Stage incomplete: " + name for name in open_stages(self.store, task))
             from .obligations import child_items
             extra.extend("Child obligation incomplete: " + item["id"] + " (" + item["problem"] + ")"
                          for item in child_items(self.store, task))

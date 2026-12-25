@@ -63,6 +63,7 @@ FREE_FORM_WHY = re.compile(r'(?i)^\W*(cleanup|clean[- ]up|consistency|while (i w
 MAX_WHY_CHARACTERS = 300
 # intent.pattern: one line naming the concern's class and two or three `path:line` references, not a document.
 MAX_PATTERN_CHARACTERS = 500
+NO_PATTERN = re.compile(r'(?i)(?:^|->)\s*none found\W+\w')
 MAX_TEXT_CHARACTERS = 2000
 MAX_REQUIREMENTS = 50
 MAX_ENTRIES = 2000
@@ -79,7 +80,8 @@ EVIDENCE_INSTRUCTION = (
     'key), in missing the places you saw in the packet that the list leaves out (path:line and why; trace lists use '
     'lines of the base version, as in _ase_before/, callers lists those of the current version), then verdict and '
     'reason. The gate runs your queries over the whole repository, which you cannot search: a place they find that the '
-    'list does not hold sends the work back.')
+    'list does not hold sends the work back, except that for a trace list you judge complete it is only reported to the '
+    'owner.')
 IN_PLACE_CATEGORIES = ('shared_files', 'signatures')
 LEGACY_TRACE = 'intent.trace not recorded: the contract predates the requirement, so no path walk backs the analysis'
 
@@ -157,6 +159,26 @@ def require_in_place(value):
                          'When the requirement is itself this change of a signature or of shared code (the ticket demands '
                          'the result, not only suggests where to write it), say so and cite that code as path:line. '
                          'Otherwise a change at that place that touches neither is the plan')
+
+
+def _in_workspace(root, citation):
+    from ..source_coverage import source_path
+    found = tracing.place(citation)
+    try:
+        return bool(found and source_path(root, found[0])) and tracing.read_corpus(root, [found[0]]).exists(*found)
+    except ValueError:
+        return False
+
+
+def require_pattern(value, root=None, *versions):
+    pattern = value.get('pattern', '')
+    if not tracing.cites(pattern) and not NO_PATTERN.search(pattern):
+        raise ValueError('intent.pattern is required: search the repository for code that already does this or part of it '
+                         '(helpers, siblings of the place you change) and name the nearest one as path:line, or write '
+                         '"none found: " and where you looked')
+    missing = [item for item in tracing.missing_citations(pattern, *versions) if not _in_workspace(root, item)] if root else []
+    if missing:
+        raise ValueError('intent.pattern cites lines that do not exist: ' + ', '.join(missing) + '; name existing code')
 
 
 def shared_code_notes(value):
@@ -339,7 +361,8 @@ def evidence_problems(store, hunk, entry, current=None, before=None):
                                     'or registration, reflection, another repository)')
     if current is not None and isinstance(entry.get('search'), dict):
         missing = [item for text_value in entry['search'].get('checked') or [] if isinstance(text_value, str)
-                   for item in tracing.missing_citations(text_value, current, *filter(None, [before]))]
+                   for item in tracing.missing_citations(text_value, current, *filter(None, [before]))
+                   if not _in_workspace(store.repo, item)]
         if missing:
             problems.append('search checked cites lines that do not exist: ' + ', '.join(missing[:10]))
     return problems
@@ -399,7 +422,13 @@ def trace_problems(intent, before, current, changed_paths=()):
         problems.append('does not reach the code the diff changes: cite at least one changed file ('
                         + ', '.join(sorted(changed_paths)[:5]) + ') in its path or places')
     for field in ('entry_points', 'consumers'):
-        problems += tracing.enumeration_problems(trace[field], field, before, current)
+        value = trace[field]
+        if field == 'consumers' and not value['places'] and not any(v.hits(value['query']) for v in (before, current)):
+            if not value.get('unverified'):
+                problems.append('consumers query finds no place in any version: search for text that is there, or, when '
+                                "nothing uses the result yet, say so in the list's own unverified")
+            continue
+        problems += tracing.enumeration_problems(value, field, before, current)
     return located + ['Change justification: intent.trace ' + item for item in problems]
 
 
@@ -519,8 +548,6 @@ def evidence_check_schema(schema, list_ids):
 
 
 def evidence_check_problems(store, contract, task_id, receipt, versions):
-    """(blocked, unverified) from the review's evidence_check: its searches run over the repository, and a place they
-    or the reviewer find that a list leaves out, or a list judged incomplete, sends the work back."""
     from ..evidence.representation import BEFORE_PREFIX
     from .justification_sessions import _payload
     lists = evidence_lists(store, contract, task_id)
@@ -534,6 +561,8 @@ def evidence_check_problems(store, contract, task_id, receipt, versions):
             blocked.append(label + ' was not checked by the independent review; run verification again')
             continue
         corpus = versions[1] if version == 'base' else versions[0]
+        remedy = ': add each with ' + ('`ase task revise`, then run `ase task run ' + task_id + '` again'
+                                       if list_id.startswith('trace.') else 'its effect and why, and verify again')
         listed = {tracing.at_key(place['at']) for place in value['places']}
         for query in row.get('queries') or []:
             try:
@@ -551,9 +580,12 @@ def evidence_check_problems(store, contract, task_id, receipt, versions):
                 continue
             left_out = [key for key in found if key not in listed]
             if left_out:
-                blocked.append(label + ' leaves out ' + str(len(left_out)) + ' place(s) the reviewer\'s search '
-                               + query + ' finds (' + ', '.join(left_out[:10]) + '): add each with its effect and '
-                               'why, extend the list\'s query, and verify again')
+                problem = (label + ' leaves out ' + str(len(left_out)) + ' place(s) the reviewer\'s search ' + query + ' finds ('
+                           + ', '.join(left_out[:10]) + ')')
+                if list_id.startswith('trace.') and row.get('verdict') == 'complete':
+                    notes.append(problem + '; the reviewer judges the list complete')
+                else:
+                    blocked.append(problem + remedy)
         cited = [(path.removeprefix(BEFORE_PREFIX), line) for item in row.get('missing') or []
                  for path, line in filter(None, map(tracing.place, tracing.citations(item)))]
         named = [found for found in cited if corpus.exists(*found) and found[0] + ':' + str(found[1]) not in listed]
@@ -562,8 +594,8 @@ def evidence_check_problems(store, contract, task_id, receipt, versions):
             notes.append(label + ': places the reviewer names that do not exist in the ' + version + ' version: '
                          + ', '.join(unknown[:10]))
         if named:
-            blocked.append(label + ' leaves out places the reviewer names: '
-                           + ', '.join(path + ':' + str(line) for path, line in named[:10]))
+            blocked.append(label + ' leaves out places the reviewer names ('
+                           + ', '.join(path + ':' + str(line) for path, line in named[:10]) + ')' + remedy)
         elif row.get('verdict') == 'incomplete':
             blocked.append(label + ' is judged incomplete by the independent review: ' + str(row.get('reason'))[:300])
     return blocked, notes

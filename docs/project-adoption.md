@@ -77,6 +77,6 @@ The runtime checks that fingerprint independently of the installer flag.
 The installer reports the policy change locally. The upgrade workflow obtains the open PR
 inventory through authorized repository access.
 
-## Upgrade limitation: obsolete runtime files
+## Obsolete files after an update
 
-Reinstallation updates the current owned inventory; it does not yet delete obsolete runtime files. An older installed runtime may therefore retain `ase/host.py` even though a fresh source package/wheel omits it. Do not interpret a successful fresh-package check as proof that an old installation's module was removed. Plan any cleanup separately using the previous installation inventory, exact hashes and backups; paths with unknown ownership must not be deleted automatically. Active launchers, user databases and existing MCP registrations remain unchanged until migration is explicitly authorized. The deprecated registration flag still fails without writing, and unrelated integrations such as `node_repl` are preserved.
+Reinstallation removes the runtime, skill and role files that the recorded installation owned and the new version no longer has, and backs them up. A file changed since that install and a file the record does not name stay; plan their cleanup separately. Active launchers, user databases and existing MCP registrations remain unchanged until migration is explicitly authorized. The deprecated registration flag still fails without writing, and unrelated integrations such as `node_repl` are preserved.

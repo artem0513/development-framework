@@ -1,5 +1,6 @@
 """Owner dispositions of review findings: P0/P1 cannot be waived, contract changes need a new decision."""
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -188,10 +189,12 @@ class FindingServiceTests(unittest.TestCase):
         self.assertFalse([r for r in self.service.list('t')['findings'] if r['id'] == finding_id(P1)][0]['blocking'])
 
     def test_with_prompt_capture_in_use_p0_p1_disproof_needs_the_captured_prompt(self):
+        from ase.prompts import capture
         from ase.state import write_record
-        for source in ('request', 'approval'):
+        for source in ('request', 'approval', 'this chat'):
             with self.subTest(source=source):
                 store = _Store()
+                capture(store, {'prompt': 'Go on', 'session_id': 's'})
                 write_record(store.db, 'verification', 't:review', {'ended_at_utc': '2026-11-21T10:00:00+00:00'}, expected_revision=0)
                 binding = {'contract_hash': self.contract_hash, 'proposal_hash': 'proposal'}
                 if source == 'approval':
@@ -201,8 +204,9 @@ class FindingServiceTests(unittest.TestCase):
                     write_record(store.db, 'approval', 't', {**binding, 'approved_stage_ids': ['draft', 'publish'],
                         'earlier_stage_grants': {'draft': 1}, 'user_message_ref': 'chat:publish'}, expected_revision=1)
                 task = {**binding, 'task_id': 't', 'contract': {'sources': [
-                    {'id': 'REQUEST', 'locator': 'prompt:abc' if source == 'request' else 'chat:1'}]}}
-                with patch('ase.tasks.TaskService.snapshot', side_effect=lambda task_id: task):
+                    {'id': 'TICKET', 'locator': 'prompt:abc' if source == 'request' else 'chat:1'}]}}
+                with patch('ase.tasks.TaskService.snapshot', side_effect=lambda task_id: task), \
+                        patch.dict(os.environ, {'CLAUDE_CODE_SESSION_ID': 's' if source == 'this chat' else 'other'}):
                     service = Findings(store)
                     with self.assertRaisesRegex(ValueError, 'uses prompt capture'):
                         service.dispose('t', finding_id(P1), 'disprove', evidence=EVIDENCE, reason='guarded', user_message_ref='chat:9',

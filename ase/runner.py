@@ -261,6 +261,11 @@ def _parse(adapter, request, stdout, final_data):
     return result
 
 
+def _unstarted(request, blocker):
+    gaps = request["source_packet"]["coverage"]["missing"] if blocker == "SOURCE_COVERAGE_MISSING" else []
+    return {**normalized(blocker=blocker), "missing_coverage": list(dict.fromkeys(gaps))}
+
+
 class Runner:
     def __init__(self, config, artifact_root):
         self.config = decode_json(canonical(config))
@@ -322,6 +327,8 @@ class Runner:
         artifacts = {"request": _write(root / "request.json", request_data),
                      "schema": _write(root / "schema.json", canonical(request["schema"]))}
         caps = adapter.probe(self.config, deadline=deadline, cancel_requested=cancel_requested)
+        if caps.get("available") and request["source_packet"]["coverage"]["missing"]:
+            caps.update(available=False, blocker="SOURCE_COVERAGE_MISSING")
         caps["artifact_paths"] = {"schema": str(root / "schema.json"), "final": str(root / "final.json")}
         receipt = {"receipt_version": 2, "execution_id": execution_id, "backend": adapter.name, "role": request["role"],
                    "bindings": bindings, "request_sha256": sha256(request_data), "artifact_root": str(root),
@@ -333,7 +340,7 @@ class Runner:
         from .framework import STAMP_FIELD, stamp
         receipt[STAMP_FIELD] = stamp()  # the framework commit and policy this verdict is produced under
         if not caps.get("available"):
-            result = normalized(blocker=caps.get("blocker") or "BACKEND_UNAVAILABLE")
+            result = _unstarted(request, caps.get("blocker") or "BACKEND_UNAVAILABLE")
             receipt.update(pid=None, exit_code=None, status="BLOCKED", error=result["blocker"],
                            timed_out=caps.get("timed_out", False), output_limited=caps.get("output_limited", False), cancelled=caps.get("cancelled", False),
                            terminal=None, session_id=None, argv=[], cwd=str(cwd), permission_description={}, duration_seconds=0)
@@ -468,7 +475,7 @@ def _verify_capture(receipt, *, expected_bindings, require_current_policy, requi
         if failure:
             result.update(status='BLOCKED', blocker=failure)
     else:
-        result = normalized(blocker=receipt['error'])
+        result = _unstarted(request, receipt['error'])
     if ((require_success and result['status'] != 'COMPLETE') or result['status'] != receipt['status']
             or canonical(result) != canonical(decode_json(data["result"]))
             or canonical(result["terminal"]) != canonical(receipt["terminal"]) or result["session_id"] != receipt["session_id"]):

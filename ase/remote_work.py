@@ -39,6 +39,9 @@ IMPLEMENT_RULES = (
     "each.",
     "Do not hide a fault behind a retry, timer, fallback, swallowed error or skipped test.",
     "If the plan does not fit the code or a requirement is unclear, stop and ask.",
+    "Before the commit reread the whole diff. For each new function, field, branch or text search the project for what "
+    "already does that job, by what it does and not by its name; delete what exists elsewhere or what nothing would miss, "
+    "then run the checks again.",
     "Commit on a task branch. No push unless told, never to the default branch, no force push, merge or skipped hook.",
 )
 REVIEW_POINTS = (
@@ -362,9 +365,9 @@ def _text(store, task, plan, role, repository, others):
                 *_to_fix(store, task, plan, repository),
                 "RULES", *_numbered([*([BUGFIX_RULE] if bugfix else []), *IMPLEMENT_RULES]), "RUN AFTER THE COMMIT",
                 *_checks([spec for spec in checks if spec["id"] not in later], repository),
-                report + "branch and full commit id; each changed file with its reason; for each check the command, its "
-                         "own result line and what you saw; what you did not check; questions. A check that could not "
-                         "reach its expected result is BLOCKED, not passed."]
+                report + "branch and full commit id; each changed file with its reason; what you searched for repeats and "
+                         "what you removed; for each check the command, its own result line and what you saw; what you did "
+                         "not check; questions. A check that could not reach its expected result is BLOCKED, not passed."]
     opening = f"Read only, change nothing. Judge {_commit(store, task_id, repository)} of {repository} for task {task_id}. "
     if role == "ac":
         return [opening + "You did not write it: trust nothing in its description.", *goal, *_requirements(task),

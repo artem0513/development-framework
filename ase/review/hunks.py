@@ -53,6 +53,7 @@ VALUE_NUMBER = r'(?!-?[01](?![\d.]))-?\d[\d_]*(?:\.\d+)?(?:\s*[-+*/]\s*\d[\d_]*(
 MODIFIERS = r'(?:(?:export|public|private|protected|internal|static|readonly|final|const|let|var|val)\s+)*'
 # A type annotation (number | null, Optional[int]); no spaces inside a name, so a run of spaces has one reading.
 TYPE = r'[\w<>\[\]?.]+(?:\s*\|\s*[\w<>\[\]?.]+)*'
+TYPE_PARAMETERS = r'<(?:=>|(?!=>)[^<>()]|\([^()]*\)|<(?:=>|(?!=>)[^<>])*>)*>\s*'
 # A statement that sets a field or property to a value, (target, value): not a local declaration (var, const, a
 # type), an argument or an entry (a trailing comma), which read a value rather than hold a default.
 ASSIGNED = re.compile(r'^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:public|private|protected|internal|readonly|static|override)\s+)*'
@@ -118,9 +119,14 @@ DEFAULT_PATTERNS = {
     'visibility': [r'\*ngIf\b', r'@if\s*\(', r'\bv-(if|show)\b', r'\[hidden\]', r'\{#if\b', r'\bng-show\b',
                    r'\b[Ss]how_?\w*\s*[:=]', r'\b(is)?[Vv]isible\w*\s*[:=]', r'display\s*:\s*none'],
     'signatures': [r'@Input\s*\(', r'@Output\s*\(', r'\[From(Query|Route|Body|Header|Form)\]', r'@(Query|Param|Body)\s*\('],
-    'definitions': [r'^\s*(?:async\s+)?def\s+(\w+)\s*\((.*)', r'^\s*(?:export\s+)?(?:async\s+)?function\s+(\w+)\s*\((.*)',
-                    r'^\s*(?:public|private|protected|internal)\b[^=;(]*?\b(\w+)\s*\((.*)',
-                    r'^\s*(?:public\s+|private\s+|protected\s+)?(?:async\s+)?(\w+)\s*\(([^()]*\))\s*(?::\s*[\w<>\[\]|. ]+)?\s*\{'],
+    'definitions': [r'^\s*(?:async\s+)?def\s+(\w+)\s*\((.*)',
+                    r'^\s*(?:export\s+)?(?:async\s+)?function\s+(\w+)\s*(?:' + TYPE_PARAMETERS + r')?\((.*)',
+                    r'^\s*(?:public|private|protected|internal)\b[^=;(]*?\b(\w+)\s*(?:' + TYPE_PARAMETERS + r')?\((.*)',
+                    r'^\s*(?:public\s+|private\s+|protected\s+)?(?:async\s+)?(\w+)\s*(?:' + TYPE_PARAMETERS
+                    + r')?\(([^()]*\))\s*(?::\s*[\w<>\[\]|. ]+)?\s*\{',
+                    r'^(?:export\s+)?(?:const|let|var)\s+(\w+)\s*(?::(?:=>|[^=])+)?=\s*(?:(?:async\s*)?(?:' + TYPE_PARAMETERS
+                    + r')?(?:\((?:[^()]|\([^()]*\))*\)\s*(?::[^=]+)?=>|\w+\s*=>|\(\s*\{\s*$)|(?:async\s*(?:' + TYPE_PARAMETERS
+                    + r')?|' + TYPE_PARAMETERS + r')\(\s*$)', r'^export\s+const\s+(\w+)\s*=\s*\(\s*$'],
     'error_types': [r'\b(?:class|record|interface)\s+\w*(?:Exception|Error)\b', r'\bextends\s+\w*(?:Exception|Error)\b'],
     'messages': [r'"[^"\n]*[A-Za-z][^"\n]*\s[^"\n]*"', r"'[^'\n]*[A-Za-z][^'\n]*\s[^'\n]*'"],
     'statuses': [r'\b(?:StatusCode|status_code|status|Status)\w*\s*[:=(]\s*[1-5]\d\d\b', r'\breturn\s+[1-5]\d\d\b'],
@@ -294,13 +300,14 @@ def _matches(patterns, lines):
     return any(re.search(pattern, line) for pattern in patterns for line in lines)
 
 
-def _definitions(patterns, lines):
+def _definitions(patterns, lines, arrow_heads=False):
     found = {}
     for line in lines:
         for pattern in patterns:
             match = re.search(pattern, line)
             if match and match.group(1) not in NOT_NAMES:
-                found.setdefault(match.group(1), set()).add(line.strip())
+                head = match.group(0) if arrow_heads and match.group(0).endswith('=>') else line
+                found.setdefault(match.group(1), set()).add(head.strip())
                 break
     return found
 
@@ -665,8 +672,9 @@ def categorize(hunks, patterns, *, new_file=False, before=None, after=None):
             found.add('visibility')
         if hunk['id'] in reordered:
             found.add('order')
-        before, after = _definitions(patterns['definitions'], hunk['removed']), _definitions(patterns['definitions'], hunk['added'])
-        if (_matches(patterns['signatures'], changed) and not new_file) or any(
+        before, after = (_definitions(patterns['definitions'], hunk[side], arrow_heads=True) for side in ('removed', 'added'))
+        if (_matches(patterns['signatures'], changed) and not new_file) or not (
+                TEST_PATH.search(hunk['path']) or hunk['path'].endswith('.vue')) and any(
                 name in before and before[name] != lines for name, lines in after.items()):
             found.add('signatures')
         if _matches(patterns['error_types'], hunk['added']):

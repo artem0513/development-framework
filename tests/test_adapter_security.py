@@ -2,7 +2,7 @@
 import os
 from pathlib import Path
 from test_runner import TransportFixture, UNHURRIED_SECONDS
-from ase.runner import Runner
+from ase.runner import Runner, verify_capture
 from ase.adapters.codex import CodexAdapter
 from ase.adapters.claude import ClaudeAdapter
 from ase.adapters.copilot import CopilotAdapter
@@ -99,5 +99,7 @@ class AdapterSecurityTests(TransportFixture):
         request = self.request()
         request['source_packet']['coverage']['missing'] = ['integration configuration']
         result = Runner(self.config(), self.base / 'artifacts').run(CodexAdapter(), request, timeout=UNHURRIED_SECONDS)
-        self.assertEqual(result['result']['status'], 'BLOCKED')
+        self.assertEqual((result['result']['status'], result['result']['blocker']), ('BLOCKED', 'SOURCE_COVERAGE_MISSING'))
         self.assertIn('integration configuration', result['result']['missing_coverage'])
+        self.assertIsNone(result['receipt']['pid'], 'no session starts for a packet whose gap is known')
+        self.assertEqual(verify_capture(result['receipt'])['result'], result['result'])

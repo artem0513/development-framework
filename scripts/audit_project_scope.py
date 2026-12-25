@@ -67,7 +67,7 @@ def audit_install_manifest(manifest):
     mismatched = []
     for item in files:
         path = Path(item["path"])
-        if (not path.is_file() or path.is_symlink() or path.stat().st_nlink > 1
+        if (path.exists() if item.get("delete") else not path.is_file() or path.is_symlink() or path.stat().st_nlink > 1
                 or hashlib.sha256(path.read_bytes()).hexdigest() != item["sha256"]):
             mismatched.append(str(path))
     checks = {"owned_inventory_present": bool(files), "owned_file_hashes_match": not mismatched,

@@ -2,11 +2,8 @@
 
 ## Principle
 
-Solve the confirmed problem the way the codebase's own authors would: with existing mechanisms,
-at the place where the code already handles this condition, with the smallest change that fully
-solves it. Add something new (a type, layer, parameter, flag, branch or endpoint) only when nothing
-existing is sufficient, and say why it is not. Every line in the diff must be one the ticket author
-would understand and accept from the ticket alone.
+The rules for the solution itself are in the [orchestrator skill](../SKILL.md#solution-rules); this page
+says how to record it.
 
 Discover how the codebase handles the concern before designing. Classify it (a tunable value or
 limit, a permission, a validation rule, a message, a data filter, a mapping) and read two or three
@@ -38,17 +35,6 @@ set (a shared component, an options default).
   chooses (the hunk touches `signatures`).
 - Discovery is read-only and short: a few searches and the two or three references. It adopts
   what exists and never by itself justifies a new abstraction.
-
-You have judgment and are held accountable for the result. You may:
-- ask the ticket author when something is unclear;
-- propose a larger or smaller solution as an open decision for the owner, never silently in the diff.
-
-Risks and failure modes are considerations limited to what the change itself introduces, not
-triggers to build handling. A new edge case the ticket did not mention goes to the owner as a
-question, unless neighbouring code in the same flow already answers it: follow that and report it. A defect outside the ticket is reported, never fixed without the owner's explicit permission. Reuse an existing query or
-component; expose it to another area through a thin endpoint in the controller of the area that
-owns the required role, never by widening another area's endpoint; give a reused view a generic
-display option (read-only, active only), not one tied to a business rule.
 
 The runtime holds the result to this: an intent contract with its traced path before code, a change
 ledger with the callers of every changed function during implementation, and validators that do not
@@ -94,11 +80,15 @@ on (`change_justification: {"version": 1}`); the quick lane takes `--intent FILE
   not listed. `task propose` checks the trace against the
   base, and the gate again on the final diff: a found place left out, a cited line that does not
   exist, a search that finds nothing, or (at the gate) no cited file the diff changes blocks it.
+  Only `consumers` may find nothing, when the list's own `unverified` says why nothing uses the
+  result yet.
   A contract from before this requirement is reported as unverified.
 
-- `pattern` records the discovery in one line: `<class> -> <where the codebase handles it>`, with
-  two or three references (`path:line`), or `none found` with where you looked. The validators do
-  not see it; they find the pattern themselves.
+- `pattern` records the discovery in one line: `<class> -> <the nearest existing code that handles
+  it>`, with two or three references (`path:line`, also in another clone of the workspace), or `none found: ` and where you looked.
+  `task propose` and `task quick` refuse a plan without it or with a cited line that does not
+  exist, and return it in `tell_owner_in_plan` as "Nearest existing code"; show it with the plan.
+  The validators do not see it; they find the pattern themselves.
 
 - `requirements` hold only the behaviour changes the ticket asks for. A requirement that itself
   changes an unchanged category names it in `changes` (`"changes": ["messages"]` for "show this
@@ -111,7 +101,8 @@ on (`change_justification: {"version": 1}`); the quick lane takes `--intent FILE
   `task propose` refuses the plan without it and returns it in
   `tell_owner_in_plan`, because the plan the owner reads names the shared change and this reason. The
   same list holds open questions, places the trace marks `changed` and what was not checked; pass all of
-  it on. `already_recorded` in that answer holds decisions recorded earlier about the same files. If
+  it on. `already_recorded` in that answer holds decisions recorded earlier about the same files and
+  answers given in earlier tasks on them; do not ask those again. If
   a change at that place that touches neither shared files nor signatures meets the requirement, plan it and drop the
   category. A contract from
   before this requirement is reported as unverified.
@@ -121,9 +112,13 @@ on (`change_justification: {"version": 1}`); the quick lane takes `--intent FILE
 
 ## 2. Change ledger (implementation)
 
+After your own edits and before `ase task run` starts paid sessions, reread the whole diff, reuse what
+`existing_code` names and delete what nothing needs; when the run makes the edits, do it right after, then run `ase task run TASK` again: it verifies the cleaned source before the first lead critique.
 `ase task hunks TASK` lists each hunk with its stable id (`path#hash`, `.2` for a repeated edit),
 the categories it touches and, in `existing_code`, the places anywhere in the repository that repeat
-its new lines, literals or calls (`hits`; `similar_names` are only a hint). Record
+its new lines, literals or calls (`hits`; `similar_names` are only a hint). Added lines that belong to
+no new function, type or condition are listed as `lines` when three or more of them repeat one place.
+Style files and project files (`.csproj`, `.props`, `.targets`) are not searched. Record
 `ase task ledger TASK --file ledger.json`, keeping the file outside the repository or in an ignored
 folder (it is not part of the diff):
 
@@ -218,107 +213,23 @@ folder (it is not part of the diff):
   A binary or otherwise unreadable whole-file change always needs one.
 - `coverage_gap` names a requirement no automated check covers (see ablation).
 
-## 3. Validators (independent of the implementer's reasoning)
+## 3. Independent checks
 
-1. **Deterministic gate** (`ase` script, part of the whole-task gate): every hunk has a valid
-   entry; hunks in unchanged categories carry an approval. Heuristics: authorization attributes
-   and role checks, visibility conditions, moved statements, signature and parameter changes,
-   new exception types, shared-file globs; a new file, registration, global handler or change to a
-   project's shape (SDK, target framework, framework reference, internals exposed to a non-test
-   assembly) without an implements chain is named as such; a new value, member condition, defensive
-   clause, task-named shared helper member or block of another language in a string without a
-   search record, and one new value or member condition repeated in several consumers, are blocked.
-   A code comment the change adds, commented-out code included, is blocked by the gate's own
-   no-new-comments check, for every software task and whatever the ledger says: comments are found
-   by each language's syntax; generated code, tool directives such as build constraints and lint or
-   type pragmas, a test's Arrange/Act/Assert markers and a comment that was kept, moved or edited in
-   place are left out, and no `owner_approval` lifts it. So is a hunk that changes an existing function or a
-   failure line without its `callers`, a callers list or trace that leaves out a place its own search
-   finds, a `changed` place without `owner_approval`, and a citation (`path:line` in a trace, a
-   search record, a held finding or an author answer) that names no existing line: the gate reruns
-   each search on the version it describes. It cannot tell whether a search was the right one;
-   the independent code review judges that (validator 6). Tuned per project
-   in `.devframework/config.toml` under `[change_justification]`; never skipped. Keys (regular
-   expressions unless noted): `access`, `access_predicates`, `conditions`, `visibility`,
-   `signatures`, `definitions`, `error_types`, `messages`, `statuses`, `registrations`,
-   `global_handlers`, `new_values`, `member_conditions` (group 1 holds the members),
-   `enum_definitions` (group 1 holds the enum type's name), `defensive`, `failure_contract`,
-   `slash_comments`, `hash_comments`, `markup_comments`, `sql_comments`, `template_comments`, `test_markers`,
-   `comment_directives`, `embedded_code`, `project_shapes` (an empty list turns a check off; for
-   `test_markers` and `comment_directives` it removes the exemption);
-   `shared_files`, `helper_files` and `ablation_links` (globs and folders);
-   `similar_line_ratio` (0.5-1; 1 means only exact moves count as reordering); and the complexity
-   counters `new_types`, `new_flags`, `new_conditions`, `new_endpoints`, `new_extension_points`.
-2. **Blind reader** (session): explains each hunk from the ticket alone. `cannot justify`
-   (unrequested restructuring included) is a finding; so is a mismatch with the ledger. It also
-   asks whether the codebase owner would expect the hunk's value or rule to live, or be enforced,
-   elsewhere given the existing pattern for that class; a yes (`expected_elsewhere`) with a cited
-   `path:line` in `elsewhere` is a finding, a yes without a citation or a cited no is not.
-3. **Ablation** (`ase task ablate TASK`): reverts each ledger chain, and each chain member alone,
-   in a disposable copy and reruns the acceptance checks. A hunk the checks pass without is
-   unnecessary. What no
-   automated check covers is recorded as `coverage_gap` and reported. Ablation is relative to the
-   task's own tests.
-4. **Ticket-author view** (session): asks the most uncomfortable questions about the diff,
-   including "would the codebase owner expect this value or rule to live or be enforced elsewhere?"
-   when it can cite the existing pattern as `path:line`. First try to prove each question right;
-   then answer it with `ase task author-answers TASK --file answers.json` (`grounds`: the hunk's
-   own `Rk` or an owner approval; `evidence`: the `path:line` lines that settle it). An answer
-   without grounds or with no existing cited line blocks; the questions and answers go into the
-   final report.
-5. **Complexity and workarounds**: a script counts what is new (types, exceptions, functions,
-   parameters, flags, conditions, endpoints, extension points) and searches the whole repository for
-   places that repeat it; a session cites an existing mechanism that could replace each, says of every
-   found place why it does not fit (without that reason "none found" is a finding), and flags
-   workarounds (a consumer compensating for a source fault, a flag that compensates for the change's
-   own side effect, a symptom patched instead of its cause). It also flags pattern gaps, each citing
-   the existing pattern as `path:line`: a value hardcoded or repeated where the codebase has a
-   configuration or settings pattern for its class, and a rule enforced on one tier where the
-   pattern enforces it on the server too. A condition derived from
-   an existing mapping or single source of truth is reuse, not a finding. A finding the owner
-   decides otherwise is recorded as `owner_approval` on that hunk's entry and reported, not
-   blocking.
+The gate reruns your searches and checks the records. Closed sessions that never see your reasoning
+explain each hunk from the ticket alone, ask the ticket author's hardest questions, look for an existing
+mechanism that could replace what is new, and check whether a list leaves something out. Each message
+names what to do. How every check works, what it may miss and the configuration keys:
+`.devframework/autonomous-se/runtime/docs/change-justification-validators.md` (in the framework's own
+repository under `docs/`); read it only to tune a check.
 
-   The blind reader, ticket-author view and complexity check never see the ledger, so what they
-   list as unverified material is reported under "Not verified" before a push, not blocking; the
-   fields each of them fills, as described above, still block.
-6. **Evidence check** (the whole-task independent code review): gets the trace and the ledger as
-   `_ase_context/change_evidence.json` after its own reading of the code. For each list it returns
-   an `evidence_check` row: its own searches for what the list may miss (an interface or base
-   method, a registration key, an event or message name, a configuration key), the places it saw
-   the list leave out, and a verdict. The review cannot search the repository; the gate runs its
-   searches there, and a place they find or the reviewer names that the list does not hold, or a
-   list judged incomplete, blocks: the work returns. A place marked `unchanged` or `unrelated`
-   whose behaviour does change is a P1 finding. The gate also blocks while the review judged other
-   records than the current ones, so evidence edited after the review is reviewed again. A later
-   review closes a finding about the trace or the ledger by citing
-   `_ase_context/change_evidence.json`, and only after those records changed. In a task split into
-   review parts, the whole-task review also follows up each finding it raised with those records in
-   view, beside the part that reviews the file the finding names. Either review can close it; a
-   part that still sees the defect reports it again, and the finding stays open.
+- Answer the questions with `ase task author-answers TASK --file answers.json` after first trying to prove each one right
+  (`grounds`: the hunk's own `Rk` or an owner approval; `evidence`: the `path:line` lines that settle it).
+- Run `ase task ablate TASK`: a hunk the checks pass without is unnecessary; what no automated check covers is recorded as
+  `coverage_gap`.
 
-Findings of the sessions 2, 4 and 5 end `ase task verify` before the acceptance, test adequacy and
-code review sessions start (`change_justification.open_findings`); unanswered author questions do not.
+Findings of the blind reader, the ticket-author view and the complexity check end `ase task verify` before
+the acceptance, test adequacy and code review sessions start (`change_justification.open_findings`);
+unanswered author questions do not.
 Fix each finding yourself, or raise it openly to the owner, then validate again. A human sees the
 PR only after every validator passes. What the records list as unverified reaches the owner in
 `ase task finish` before a push.
-
-## Examples of hunks this catches
-
-- a visibility, role or authorization change the ticket did not ask for, or a flag that hides what it exposed;
-- checks reordered to make room for another change;
-- a refactoring the owner did not ask for, however small or behaviour-preserving;
-- a typed exception, status mapping or error code for a text-only ticket, where an existing guard takes a message;
-- a parameter threaded through several layers for a server-side concern;
-- an edit to a controller base, root component, shared guard or job infrastructure in a feature task;
-- a role added to another area's endpoint instead of a thin endpoint in the owning area's controller;
-- a new mechanism for an unclear message, built before locating where the exact string is produced;
-- a value repeated as a literal in each consumer where the codebase keeps values of its class in
-  configuration exposed to other tiers, or a rule enforced on one tier where the codebase enforces
-  such rules on the server;
-- an inline exclusion of one member of a set added in several places where an existing mapping or
-  list already defines that set;
-- code that departs from the code it joins without a recorded reason: handling the callee path
-  already provides, a shared helper's member named for one feature, or what callers see on failure
-  changed without the owner's decision;
-- handling of an edge case (partial results, new UI states) the ticket did not name and the change did not introduce.

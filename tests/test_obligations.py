@@ -1,15 +1,19 @@
+import io
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
 from ase import obligations, prompts
+from ase.__main__ import main
 from ase.gates import GateService, verification_context_hash
 from ase.profiles import validate_evidence_spec
 from ase.state import hash_value, read_record
@@ -49,15 +53,15 @@ class ObligationTestCase(unittest.TestCase):
         self.log = self.base / "excerpt.log"
         self.log.write_text("POST /orders -> 201 Created; order row stored", encoding="utf-8")
 
-    def prompt(self, words):
+    def prompt(self, words, session="owner"):
         time.sleep(0.002)
-        return prompts.capture(self.store, {"prompt": words, "session_id": "owner"})["id"]
+        return prompts.capture(self.store, {"prompt": words, "session_id": session})["id"]
 
-    def approved(self, value=None, steps=("Implement the flow", "Post the operations write-up after the owner's OK")):
+    def approved(self, value=None, steps=("Implement the flow", "Post the operations write-up after the owner's OK"), session="owner"):
         task = self.tasks.create(value or contract())
         task = self.tasks.propose(task["task_id"], {"summary": "Order flow", "stage_ids": ["draft"], "steps": list(steps)},
                                   expected_revision=task["revision"])
-        self.tasks.approve(task["task_id"], proposal_hash=task["proposal_hash"], user_message_ref=self.prompt("Approved"),
+        self.tasks.approve(task["task_id"], proposal_hash=task["proposal_hash"], user_message_ref=self.prompt("Approved", session),
                            approved_stage_ids=["draft"])
         return task["task_id"]
 
@@ -235,6 +239,38 @@ class LocalRepositoryTests(ObligationTestCase):
         self.assertIn("plan step S1 open", "\n".join(obligations.report(self.store, "orders")["summary"]))
         fast = "\n".join(obligations.report(self.store, "orders", run_gate=False)["summary"])
         self.assertIn("- last gate run: BLOCKED;", fast)
+
+    def test_a_task_that_cannot_be_checked_is_one_open_item_and_hides_no_other(self):
+        self.git("init", "-q")
+        self.git("add", "guide.txt")
+        self.git("commit", "-q", "-m", "initial")
+        value = {**contract(repository="."), "profile": "software"}
+        value["evidence"][0] = {"id": "guide", "kind": "test", "argv": [sys.executable, "-m", "unittest"], "parser": "unittest"}
+        self.approved(value)
+        self.approved(contract("refunds"))
+        self.git("worktree", "add", "-q", "-b", "helper", ".claude/worktrees/helper")
+        for chosen in ({}, {"session": "owner"}):
+            with self.subTest(chosen=chosen):
+                report = obligations.report(self.store, **chosen)
+                rows = {row["task_id"]: row["items"] for row in report["tasks"]}
+                self.assertEqual((report["status"], sorted(rows)), ("NOT_READY", ["orders", "refunds"]))
+                self.assertEqual([item["status"] for item in rows["orders"]], ["UNCHECKED"])
+                self.assertIn("clause flow/C1: not recorded", "\n".join(report["summary"]))
+                self.assertRegex("\n".join(report["summary"]), "task orders: could not be checked .*requires separate verified project")
+        with self.assertRaisesRegex(ValueError, "Unknown task"):
+            obligations.report(self.store, "missing")
+
+    def test_a_task_whose_gate_meets_a_locked_database_is_one_open_item(self):
+        value = contract()
+        self.approved({**value, "acceptance": value["acceptance"][:1], "evidence": value["evidence"][:1],
+                       "stages": [{"id": "draft", "acceptance_ids": ["AC1"], "depends_on": []}]})
+        other = sqlite3.connect(self.store.root / "memory.sqlite3", isolation_level=None)
+        self.addCleanup(other.close)
+        other.execute("BEGIN IMMEDIATE")
+        self.store.db.execute("PRAGMA busy_timeout=1")
+        report = obligations.report(self.store, session="owner")
+        self.assertEqual((report["status"], [item["status"] for item in report["tasks"][0]["items"]]), ("NOT_READY", ["UNCHECKED"]))
+        self.assertIn("could not be checked (database is locked)", "\n".join(report["summary"]))
 
 
 class ReviewScenarioTests(ObligationTestCase):
@@ -460,6 +496,49 @@ class PlanStepTests(ObligationTestCase):
         self.assertEqual(obligations.active_task_ids(self.store), ["orders"])
 
 
+class SessionTests(ObligationTestCase):
+    def shown(self, session):
+        report = obligations.report(self.store, run_gate=False, session=session)
+        self.assertEqual({row["task_id"] for row in report["tasks"] if not row["items"]}, set())
+        return report["status"], sorted(row["task_id"] for row in report["tasks"]), report.get("others", "")
+
+    def test_a_session_sees_its_own_tasks_in_full_and_the_others_by_name(self):
+        self.approved()
+        self.approved(contract("refunds"), session="second")
+        request = self.prompt("Sort the invoices", "second")
+        self.approved({**contract("invoices"), "sources": [{"id": "REQUEST", "locator": request + " (owner wrote: Sort them)"}]})
+        self.assertEqual(self.shown("owner")[:2], ("NOT_READY", ["invoices", "orders"]))
+        self.assertIn(": refunds (", self.shown("owner")[2])
+        self.assertEqual(self.shown("second")[:2], ("NOT_READY", ["invoices", "refunds"]))
+        report = obligations.report(self.store, run_gate=False, session="third")
+        self.assertEqual((report["status"], report["tasks"], report["summary"]), ("READY", [], []))
+        self.assertIn(": invoices, refunds, orders (", report["others"])
+        everything = obligations.report(self.store, run_gate=False)
+        self.assertEqual((len(everything["tasks"]), "others" in everything), (3, False))
+
+    def test_a_task_nobody_worked_on_in_the_chat_is_only_named_also_where_no_message_was_captured(self):
+        task = self.tasks.create(contract())
+        task = self.tasks.propose("orders", {"summary": "Order flow", "stage_ids": ["draft"]}, expected_revision=task["revision"])
+        self.tasks.approve("orders", proposal_hash=task["proposal_hash"], user_message_ref="chat:yes", approved_stage_ids=["draft"])
+        self.assertEqual(self.shown("any")[:2], ("READY", []))
+        self.assertIn(": orders (", self.shown("any")[2])
+
+    def test_a_changed_plan_stays_with_the_session_that_approved_the_earlier_one(self):
+        self.approved()
+        task = self.tasks.snapshot("orders")
+        self.tasks.propose("orders", {"summary": "Changed", "stage_ids": ["draft"]}, expected_revision=task["revision"])
+        self.assertEqual(self.shown("owner"), ("NOT_READY", ["orders"], ""))
+
+    def test_a_plan_waiting_for_the_owner_is_named_where_it_was_asked_for(self):
+        for number in range(5):
+            request = self.prompt("Order flow", "asked" if number == 4 else "owner")
+            task = self.tasks.create({**contract(f"plan{number}"), "sources": [{"id": "REQUEST", "locator": request}]})
+            self.tasks.propose(task["task_id"], {"summary": "s", "stage_ids": ["draft"]}, expected_revision=task["revision"])
+        report = obligations.report(self.store, run_gate=False, session="asked")
+        self.assertEqual((report["status"], report["waiting"]), ("READY", ["plan4"]))
+        self.assertIn(": plan3, plan2, plan1, plan0 (", report["others"])
+
+
 class OpenItemsCliTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="ase-open-items-")
@@ -476,6 +555,87 @@ class OpenItemsCliTests(unittest.TestCase):
         self.assertEqual(run.returncode, code, run.stdout + run.stderr)
         return json.loads(run.stdout)
 
+    def chat(self, session, *arguments):
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": session}), redirect_stdout(io.StringIO()) as out:
+            main(["--home", str(self.base / "state"), "--repo", str(self.repo), *arguments])
+        return json.loads(out.getvalue())
+
+    def owned(self, session):
+        report = self.chat("", "task", "open-items", "--no-gate", "--session", session)
+        return [task["task_id"] for task in report["tasks"]] + report.get("waiting", [])
+
+    def test_a_chat_answers_for_the_tasks_it_changed_or_restored(self):
+        def saved(name, value):
+            (self.base / name).write_text(json.dumps(value), encoding="utf-8")
+            return str(self.base / name)
+        task = self.chat("creator", "task", "create", "--file", saved("contract.json", contract()))
+        self.assertEqual(task["state"], "DRAFT")
+        proposal = saved("proposal.json", {"summary": "s", "stage_ids": ["draft"], "steps": ["Implement"]})
+        task = self.chat("", "task", "propose", "orders", "--file", proposal, "--expected-revision", str(task["revision"]))
+        self.assertEqual((self.owned("creator"), self.owned("reader")), (["orders"], []))
+        self.chat("approver", "task", "approve", "orders", "--proposal-hash", task["proposal_hash"], "--stage", "draft",
+                  "--user-message-ref", "chat:approved")
+        for command in (("status",), ("report",), ("gate",), ("coverage",), ("continuity-snapshot",), ("events", "list"),
+                        *(("task", name) for name in ("status", "gate", "open-items", "findings", "hunks"))):
+            with self.subTest(command=command):
+                self.assertNotIn("error", self.chat("reader", *command, "orders"))
+                self.assertEqual(self.owned("reader"), [])
+        self.assertEqual(self.owned("approver"), ["orders"])
+        for session in ("later", "later"):
+            self.assertEqual(self.chat(session, "restore", "orders")["task_id"], "orders")
+            self.assertEqual(self.owned(session), ["orders"])
+        store = Store(self.repo, self.base / "state")
+        self.addCleanup(store.close)
+        rows = store.db.execute("SELECT key,revision FROM runtime_records WHERE kind='work_session' ORDER BY key")
+        self.assertEqual([tuple(row) for row in rows], [("orders:approver", 1), ("orders:creator", 1), ("orders:later", 1)])
+
+    def approved(self):
+        store = Store(self.repo, self.base / "state")
+        tasks = TaskService(store)
+        task = tasks.create(contract())
+        task = tasks.propose("orders", {"summary": "s", "stage_ids": ["draft"], "steps": ["Implement"]}, expected_revision=task["revision"])
+        tasks.approve("orders", proposal_hash=task["proposal_hash"], user_message_ref="chat:approved", approved_stage_ids=["draft"])
+        store.close()
+
+    def test_a_command_beside_the_task_does_not_bind_the_chat_to_it(self):
+        self.approved()
+        claim = self.base / "claim.json"
+        claim.write_text(json.dumps({"topic": "orders", "statement": "Orders are stored once", "observed_at": "2026-01-05T10:00:00Z",
+                                     "source_refs": ["guide.txt"], "task_id": "orders"}), encoding="utf-8")
+        for command in (("time", "orders", "--activity", "writing", "--start", "2026-01-05T10:00:00Z", "--end", "2026-01-05T11:00:00Z"),
+                        ("decision", "--task-id", "orders", "--context", "c", "--decision", "d", "--rationale", "r"),
+                        ("session-summary", "orders", "--summary", "s"), ("knowledge-record", "--file", str(claim)),
+                        ("lead-review", "recover", "orders"), ("publish", "orders")):
+            with self.subTest(command=command):
+                self.assertNotIn("error", self.chat("beside", *command))
+                self.assertEqual(self.owned("beside"), [])
+
+    def test_a_chat_is_recorded_before_its_command_runs(self):
+        self.approved()
+        with patch("ase.__main__._task_command", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.chat("ended", "task", "check", "orders")
+        step = ("--step", "S9", "--status", "open")
+        self.assertIn("S9", self.chat("refused", "task", "step", "orders", *step)["error"])
+        self.assertEqual((self.owned("ended"), self.owned("refused")), (["orders"], ["orders"]))
+        self.assertEqual(self.chat("refused", "task", "step", "missing", *step), self.chat("", "task", "step", "missing", *step))
+
+    def test_a_chat_that_works_on_a_subtask_answers_for_its_root_task(self):
+        self.approved()
+        path = self.base / "child.json"
+        path.write_text(json.dumps({**contract("pictures"), "parent_task_id": "orders", "parent_stage_id": "draft"}), encoding="utf-8")
+        self.assertEqual(self.chat("creator", "task", "create", "--file", str(path))["task_id"], "pictures")
+        self.assertEqual(self.chat("later", "restore", "pictures")["task_id"], "pictures")
+        self.assertEqual((self.owned("creator"), self.owned("later")), (["orders"], ["orders"]))
+
+    def test_the_answer_of_a_command_is_not_lost_when_its_chat_cannot_be_recorded(self):
+        path = self.base / "contract.json"
+        path.write_text(json.dumps(contract()), encoding="utf-8")
+        with patch("ase.journal.Journal.start_session", side_effect=sqlite3.OperationalError("database is locked")) as record:
+            self.assertEqual(self.chat("one", "task", "create", "--file", str(path))["task_id"], "orders")
+            self.assertEqual(self.chat("one", "restore", "orders")["task_id"], "orders")
+        self.assertEqual(record.call_count, 2)
+        self.assertEqual(self.chat("no id", "restore", "orders")["task_id"], "orders")
+
     def test_cli_records_and_reports_open_items(self):
         self.assertEqual(self.cli("task", "open-items")["status"], "READY")
         path = self.base / "contract.json"
@@ -486,6 +646,13 @@ class OpenItemsCliTests(unittest.TestCase):
         task = self.cli("task", "propose", "orders", "--file", str(proposal), "--expected-revision", str(task["revision"]))
         self.cli("task", "approve", "orders", "--proposal-hash", task["proposal_hash"], "--stage", "draft",
                  "--user-message-ref", "chat:approved")
+        store = Store(self.repo, self.base / "state")
+        prompts.capture(store, {"prompt": "Sort the invoices", "session_id": "one"})
+        store.close()
+        other = self.cli("task", "open-items", "--session", "one")
+        self.assertEqual((other["status"], other["tasks"]), ("READY", []))
+        self.assertIn("orders", other["others"])
+        self.assertEqual(self.cli("task", "open-items", "orders", "--session", "one", code=2)["status"], "USAGE_ERROR")
         report = self.cli("task", "open-items", "--no-gate", code=2)
         self.assertEqual(report["status"], "NOT_READY")
         self.assertIn("plan step S1 open: Implement", "\n".join(report["summary"]))

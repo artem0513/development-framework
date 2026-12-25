@@ -1,10 +1,12 @@
 """Quick lane: one step to a proposed LOW-risk task the owner approves; misuse and growth go to the full path."""
 import copy
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from ase.quick import contract, start
 from ase.store import Store
@@ -49,7 +51,7 @@ class QuickLaneTests(unittest.TestCase):
         places = [{'at': 'src/app.py:1', 'effect': 'requested', 'why': 'The value the request names.'}]
         listed = {'query': ['X = 1'], 'places': places}
         requirement = {'id': 'R1', 'text': 'X is 2.', 'changes': ['shared_files']}
-        intent = {'problem': 'Readers see 1 where X is shown.', 'requirements': [requirement],
+        intent = {'problem': 'Readers see 1 where X is shown.', 'pattern': 'constants -> src/app.py:1', 'requirements': [requirement],
                   'unchanged': list(CATEGORIES), 'trace': {'path': ['src/app.py:1 holds the value'], 'entry_points': listed,
                                                            'consumers': listed, 'unverified': []}}
         begin = lambda task_id, value: start(
@@ -64,7 +66,31 @@ class QuickLaneTests(unittest.TestCase):
             begin('missing-line', {**intent, 'requirements': [{**requirement, 'in_place': 'src/app.py:90 is wrong.'}]})
         reason = 'src/app.py:1 is wrong for every reader of X.'
         result = begin('shared', {**intent, 'requirements': [{**requirement, 'in_place': reason}]})
-        self.assertEqual(result['tell_owner_in_plan'], ['R1 changes shared_files; in place: ' + reason])
+        self.assertEqual(result['tell_owner_in_plan'], ['Nearest existing code: constants -> src/app.py:1',
+                                                        'R1 changes shared_files; in place: ' + reason])
+
+    def test_the_plan_names_the_nearest_existing_code_or_where_it_looked(self):
+        import json
+        from ase.review.hunks import CATEGORIES
+        subprocess.run(['git', '-C', str(self.store.repo), 'add', '-A'], check=True)
+        listed = {'query': ['X = 1'], 'places': [{'at': 'src/app.py:1', 'effect': 'requested', 'why': 'The value the request names.'}]}
+        intent = {'problem': 'Nobody is reminded before an order expires.',
+                  'requirements': [{'id': 'R1', 'text': 'The owner is reminded.'}], 'unchanged': list(CATEGORIES),
+                  'trace': {'path': ['src/app.py:1 holds the value'], 'entry_points': listed, 'unverified': [],
+                            'consumers': {'query': ['schedule_reminder('], 'places': [], 'unverified': 'A new function, no caller yet'}}}
+        begin = lambda task_id, **extra: start(self.store, task_id=task_id, request='Remind the owner', resources=['src'],
+                                               test_command='pytest', summary='Add a reminder', user_message_ref='chat:owner-1',
+                                               intent={**intent, **extra})
+        template = json.loads((Path(__file__).parents[1] / 'templates' / 'task.json').read_text(encoding='utf-8'))['intent']['pattern']
+        for extra in ({}, {'pattern': template}, {'pattern': 'reminders -> none found'}):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, 'intent.pattern is required: search'):
+                begin('unnamed', **extra)
+        with self.assertRaisesRegex(ValueError, r'(?s)do not exist: src/app.py:90; .*correct the intent with'):
+            begin('invented', pattern='reminders -> src/app.py:90')
+        for number, pattern in enumerate(('reminders -> src/app.py:1', 'none found: src and the settings')):
+            with self.subTest(pattern=pattern):
+                self.assertEqual(begin('named-' + str(number), pattern=pattern)['tell_owner_in_plan'],
+                                 ['Nearest existing code: ' + pattern, 'Not checked: consumers: A new function, no caller yet'])
 
     def test_next_steps_are_parseable_commands_in_a_working_order(self):
         import re
@@ -82,6 +108,36 @@ class QuickLaneTests(unittest.TestCase):
             argv = shlex.split(re.sub(r'<([^>]*)>', lambda m: m[1].split('|')[0] if '|' in m[1] else '1', command))
             with self.subTest(command=command):
                 parser().parse_args(argv[1:])
+
+    def test_the_repeated_code_is_listed_before_the_first_run_and_the_steps_say_so(self):
+        import argparse
+        from ase.__main__ import _justification_command
+        from ase.quick import steps_after_approval
+        from ase.review.hunks import CATEGORIES
+        body = ('def order_total(rows):\n    total = 0\n    for row in rows:\n        total += row.price * row.count\n'
+                '    return round(total, 2)\n')
+        source = self.store.repo / 'src'
+        (source / 'totals.py').write_text(body, encoding='utf-8')
+        for args in (('add', '-A'), ('-c', 'user.email=q@example.invalid', '-c', 'user.name=q', 'commit', '-qm', 'base')):
+            subprocess.run(['git', '-C', str(self.store.repo), *args], check=True)
+        listed = {'query': ['X = 1'], 'places': [{'at': 'src/app.py:1', 'effect': 'requested', 'why': 'The page reads it.'}]}
+        intent = {'problem': 'The page shows no sum.', 'pattern': 'sums -> none found: src',
+                  'requirements': [{'id': 'R1', 'text': 'The page shows the sum.'}], 'unchanged': list(CATEGORIES),
+                  'trace': {'path': ['src/app.py:1 the page'], 'entry_points': listed, 'consumers': listed, 'unverified': []}}
+        result = start(self.store, task_id='sum', request='Show the sum', resources=['src'], test_command='pytest',
+                       summary='Add the sum', user_message_ref='chat:1', intent=intent)
+        tasks = TaskService(self.store)
+        tasks.approve('sum', proposal_hash=result['proposal_hash'], user_message_ref='chat:2', approved_stage_ids=['implement'])
+        (source / 'app.py').write_text('X = 1\n\n\n' + body.replace('order_total', 'sum_of_order'), encoding='utf-8')
+        listing = _justification_command(self.store, tasks, tasks.snapshot('sum'), 'hunks', argparse.Namespace(task_id='sum'))
+        self.assertEqual(listing['problems'], [])
+        hunk, = listing['hunks']
+        self.assertEqual(hunk['existing_code'][0]['hits'][0]['at'], 'src/totals.py:1')
+        steps = steps_after_approval('sum', ['src'], 'claude', justified=True)
+        order = [step.split('  # ')[0].split()[2] for step in steps]
+        self.assertEqual(order[:6], ['bind-local', 'hunks', 'find', 'ledger', 'ablate', 'run'])
+        for words in ('reread the whole diff', 'existing_code', 'reuse them and delete the new part'):
+            self.assertIn(words, steps[1])
 
     def test_approval_guard_variants_preapproval_and_captured_prompts(self):
         from ase.prompts import capture
@@ -111,7 +167,7 @@ class QuickLaneTests(unittest.TestCase):
         write_record(self.store.db, 'user_prompt', earlier['id'][len('prompt:'):],
                      {**old['payload'], 'captured': '2000-01-01T00:00:00+00:00'}, expected_revision=old['revision'])
         self.store.db.commit()
-        for ref, message in ((request['id'], 'plan first'), ('chat:looks-fine', 'captured reply'),
+        for ref, message in ((request['id'], 'plan first'), ('chat:looks-fine', 'ase prompt list'),
                              (earlier['id'], 'given after it')):
             with self.subTest(ref=ref), self.assertRaisesRegex(ValueError, message):
                 approve_p(ref)
@@ -175,11 +231,12 @@ class QuickLaneTests(unittest.TestCase):
         # Full path: a captured prompt older than the proposal is recorded as asserted, not as a verified reply.
         start(self.store, task_id='full', request='X must be 2', resources=['src'], test_command='pytest',
               summary='Set X to 2', user_message_ref='chat:owner-9')
+        remark = capture(self.store, {'prompt': 'X is in src', 'session_id': 's'})['id']
         task = tasks.snapshot('full')
         grown = copy.deepcopy(task['contract']); grown['test_adequacy'] = {'version': 1, 'required': True}
         task = tasks.revise('full', grown, expected_revision=task['revision'])
         task = tasks.propose('full', {'summary': 'Set X to 2', 'stage_ids': ['implement']}, expected_revision=task['revision'])
-        tasks.approve('full', proposal_hash=task['proposal_hash'], user_message_ref=older, approved_stage_ids=['implement'])
+        tasks.approve('full', proposal_hash=task['proposal_hash'], user_message_ref=remark, approved_stage_ids=['implement'])
         self.assertEqual(read_record(self.store.db, 'approval', 'full')['payload']['provenance'], 'owner_asserted')
 
     def test_full_path_task_keeps_its_own_approval_rules(self):
@@ -218,26 +275,229 @@ class QuickLaneTests(unittest.TestCase):
         approved = tasks.approve('a', proposal_hash=task['proposal_hash'], user_message_ref=answer, approved_stage_ids=['implement'])
         self.assertEqual(approved['state'], 'READY')
 
-    def test_the_captured_request_is_no_approval_on_the_full_path_either(self):
+    def test_a_message_older_than_the_task_is_no_approval_on_the_full_path_either(self):
         from ase.prompts import capture
         from ase.tasks import approval_words
         tasks = TaskService(self.store)
-        request = capture(self.store, {'prompt': 'X must be 2', 'session_id': 's'})['id']
-        between = capture(self.store, {'prompt': 'What is this column for?', 'session_id': 's'})['id']
-        start(self.store, task_id='f', request='X must be 2', resources=['src'], test_command='pytest',
-              summary='Set X to 2', user_message_ref=request)
-        task = tasks.snapshot('f')
-        grown = copy.deepcopy(task['contract']); grown['test_adequacy'] = {'version': 1, 'required': True}
-        task = tasks.revise('f', grown, expected_revision=task['revision'])
-        task = tasks.propose('f', {'summary': 'Set X to 2', 'stage_ids': ['implement']}, expected_revision=task['revision'])
-        approve = lambda ref, **how: tasks.approve('f', proposal_hash=task['proposal_hash'], user_message_ref=ref,
-                                                   approved_stage_ids=['implement'], **how)
-        with self.assertRaisesRegex(ValueError, 'not the request message'):
-            approve(request)
-        approve(between)
-        shown, = approval_words(self.store, tasks.snapshot('f'))
-        self.assertEqual(shown['words'], 'What is this column for?')
-        self.assertIn('before the plan was recorded', shown['note'])
+        for source, locator in (('REQUEST', None), ('TICKET', 'the ticket'), ('TICKET', None)):
+            task_id = f'f{len(self.store.db.execute("SELECT id FROM tasks").fetchall())}'
+            request = capture(self.store, {'prompt': 'X must be 2', 'session_id': 's'})['id']
+            earlier = capture(self.store, {'prompt': 'Which file is it in?', 'session_id': 's'})['id']
+            start(self.store, task_id=task_id, request='X must be 2', resources=['src'], test_command='pytest',
+                  summary='Set X to 2', user_message_ref=request)
+            between = capture(self.store, {'prompt': 'What is this column for?', 'session_id': 's'})['id']
+            task = tasks.snapshot(task_id)
+            grown = copy.deepcopy(task['contract']); grown['test_adequacy'] = {'version': 1, 'required': True}
+            grown['sources'] = [{'id': source, 'locator': locator or request}]
+            task = tasks.revise(task_id, grown, expected_revision=task['revision'])
+            task = tasks.propose(task_id, {'summary': 'Set X to 2', 'stage_ids': ['implement']}, expected_revision=task['revision'])
+            approve = lambda ref, **how: tasks.approve(task_id, proposal_hash=task['proposal_hash'], user_message_ref=ref,
+                                                       approved_stage_ids=['implement'], **how)
+            with self.subTest(source=source, locator=locator):
+                for ref in (request, earlier):
+                    with self.assertRaisesRegex(ValueError, 'plan first; .*not the request message'):
+                        approve(ref)
+                with self.assertRaisesRegex(ValueError, 'ase prompt list'), patch.dict(os.environ, {'CLAUDE_CODE_SESSION_ID': 's'}):
+                    approve('ok')
+                approve(between)
+                shown, = approval_words(self.store, tasks.snapshot(task_id))
+                self.assertEqual(shown['words'], 'What is this column for?')
+                self.assertIn('before the plan was recorded', shown['note'])
+
+    def test_a_message_captured_in_another_chat_does_not_refuse_an_approval_given_in_words(self):
+        from ase.prompts import capture
+        tasks = TaskService(self.store)
+        result = start(self.store, task_id='w', request='X must be 2', resources=['src'], test_command='pytest',
+                       summary='Set X to 2', user_message_ref='chat:1')
+        capture(self.store, {'prompt': 'What does the export cost?', 'session_id': 'other'})
+        capture(self.store, {'prompt': 'Which file is it in?'})
+        approve = lambda: tasks.approve('w', proposal_hash=result['proposal_hash'], user_message_ref='chat: yes, do it',
+                                        approved_stage_ids=['implement'])
+        with patch.dict(os.environ, {'CLAUDE_CODE_SESSION_ID': 'other'}), self.assertRaisesRegex(ValueError, 'uses prompt capture'):
+            approve()
+        with patch.dict(os.environ, {'CLAUDE_CODE_SESSION_ID': ''}):
+            self.assertEqual(approve()['state'], 'READY')
+
+    def traced_plans(self):
+        from ase.prompts import capture
+        from ase.review.hunks import CATEGORIES
+        (self.store.repo / 'src' / 'page.py').write_text('from app import X\nprint(X)\n', encoding='utf-8')
+        subprocess.run(['git', '-C', str(self.store.repo), 'add', '-A'], check=True)
+        place = lambda at, effect='unchanged': {'at': at, 'effect': effect, 'why': 'It shows the value.'}
+        listed = {'query': ['X = 1'], 'places': [place('src/app.py:1', 'requested')]}
+        intent = {'problem': 'Readers see 1.', 'pattern': 'constants -> src/app.py:1',
+                  'requirements': [{'id': 'R1', 'text': 'X is 2.'}], 'unchanged': list(CATEGORIES),
+                  'trace': {'path': ['src/app.py:1 holds the value'], 'entry_points': listed, 'consumers': listed, 'unverified': []}}
+        tasks = TaskService(self.store)
+
+        def approved(task_id, intent=intent, steps=None):
+            result = start(self.store, task_id=task_id, request='X must be 2', resources=['src'], test_command='pytest',
+                           summary='Set X to 2', user_message_ref='chat:owner-1', intent=intent)
+            if steps:
+                task = tasks.snapshot(task_id)
+                full = {**copy.deepcopy(task['contract']), 'test_adequacy': {'version': 1, 'required': True}}
+                full['stages'].append({**full['stages'][0], 'id': 'later'})
+                task = tasks.revise(task_id, full, expected_revision=task['revision'])
+                result = tasks.propose(task_id, {'summary': 'Set X to 2', 'stage_ids': ['implement', 'later'], 'steps': steps},
+                                       expected_revision=task['revision'])
+            reply = capture(self.store, {'prompt': 'yes', 'session_id': 's'})['id']
+            tasks.approve(task_id, proposal_hash=result['proposal_hash'], user_message_ref=reply, approved_stage_ids=['implement'])
+            return tasks.snapshot(task_id)
+
+        def revised(task, add=(), **changes):
+            value = copy.deepcopy(task['contract'])
+            value['intent']['trace']['consumers']['places'] += add
+            value['intent'].update(changes)
+            return tasks.revise(task['task_id'], value, expected_revision=task['revision'])
+        return tasks, intent, place, approved, revised
+
+    def test_an_approved_plan_survives_places_added_to_its_trace_and_nothing_else(self):
+        from ase.action_evidence import _original_authority, _superseded_stage
+        from ase.lead_review import LeadReview
+        from ase.state import read_record, transaction, write_record
+        from ase.store import now
+        tasks, intent, place, approved, revised = self.traced_plans()
+        listed = intent['trace']['consumers']
+        first = approved('kept')
+        before = read_record(self.store.db, 'approval', 'kept')['payload']
+        captured_at = now()
+        with self.assertRaisesRegex(ValueError, 'do not exist: src/page.py:9'):
+            revised(first, [place('src/page.py:9')])
+        self.assertEqual(tasks.snapshot('kept'), first)
+        kept = revised(first, [place('src/page.py:1'), place('src/page.py:2')])
+        self.assertEqual((kept['state'], kept['approved_stage_ids'], kept['proposal']), ('READY', ['implement'], first['proposal']))
+        self.assertEqual(tasks.require_approval('kept', 'implement')['contract_hash'], kept['contract_hash'])
+        self.assertEqual(read_record(self.store.db, 'approval', 'kept')['payload'],
+                         {**before, 'contract_hash': kept['contract_hash'], 'proposal_hash': kept['proposal_hash'],
+                          'carried_from': first['contract_hash']})
+        self.assertTrue(LeadReview(self.store).requirements('kept')['eligible'])
+        self.assertEqual(_original_authority(self.store, 'kept', 'implement', kept['proposal_hash'], before=now())[2]['approval_mode'],
+                         'explicit')
+        self.assertEqual(_superseded_stage(self.store, kept, 'implement', first['contract_hash'], first['proposal_hash'],
+                                           captured_at=captured_at)[1]['superseded_by_contract_hash'], kept['contract_hash'])
+        again = revised(kept, problem='Readers see an old number.')
+        self.assertEqual((again['state'], again['approved_stage_ids']), ('DRAFT', []))
+        trace = intent['trace']
+        for name, add, changes in (('changed', [place('src/page.py:1', 'changed')], {}),
+                                   ('removed', [], {'trace': {**trace, 'consumers': {**listed, 'places': [place('src/page.py:1')]}}}),
+                                   ('reworded', [], {'trace': {**trace, 'consumers': {**listed, 'places': [place('src/app.py:1')]}}}),
+                                   ('query', [], {'trace': {**trace, 'consumers': {**listed, 'query': ['X = 1', 'print(X)'],
+                                                                                   'places': [*listed['places'], place('src/page.py:2')]}}}),
+                                   ('requirement', [place('src/page.py:1')], {'requirements': [{'id': 'R1', 'text': 'X is 3.'}]})):
+            with self.subTest(name=name):
+                self.assertEqual(revised(approved(name), add, **changes)['state'], 'DRAFT')
+        for number, (progress, state) in enumerate((({'phase': 'REJECTED'}, 'READY'), ({'phase': 'NEEDS_APPROVAL'}, 'DRAFT'),
+                                                    ({'phase': 'CANDIDATE_BLOCKED'}, 'DRAFT'),
+                                                    ({'phase': 'VERIFYING', 'diagnostic_blocker': 'stopped'}, 'DRAFT'))):
+            task = approved('settled-' + str(number))
+            with transaction(self.store.db) as db:
+                write_record(db, 'cycle', task['task_id'] + ':implement', progress, expected_revision=0)
+            with self.subTest(progress=progress):
+                self.assertEqual(revised(task, [place('src/page.py:1')])['state'], state)
+        paused = approved('paused')
+        paused = tasks.transition('paused', 'PAUSED', expected_revision=paused['revision'], reason='The owner paused it')
+        self.assertEqual(revised(paused, [place('src/page.py:1')])['state'], 'DRAFT')
+
+    def test_a_kept_approval_keeps_the_recorded_steps(self):
+        from ase.obligations import _step_items, step
+        from ase.prompts import capture
+        from ase.store import now
+        tasks, _, place, approved, revised = self.traced_plans()
+        task = approved('steps', steps=['Edit the value', 'Test it', 'Tidy the page'])
+        step(self.store, 'steps', 'S1', 'done', note='src/app.py:1')
+        step(self.store, 'steps', 'S3', 'dropped-by-owner', note='Not needed',
+             user_message_ref=capture(self.store, {'prompt': 'leave out step 3', 'session_id': 's'})['id'])
+        self.assertEqual([item['id'] for item in _step_items(self.store, task)], ['S2'])
+        kept = revised(task, [place('src/page.py:1')])
+        self.assertEqual((kept['state'], [item['id'] for item in _step_items(self.store, kept)]), ('READY', ['S2']))
+        changed = revised(kept, problem='Readers see an old number.')
+        changed = tasks.propose('steps', kept['proposal'], expected_revision=changed['revision'])
+        shown = now()
+        while now() <= shown:
+            pass
+        reply = capture(self.store, {'prompt': 'yes, that too', 'session_id': 's'})['id']
+        tasks.approve('steps', proposal_hash=changed['proposal_hash'], user_message_ref=reply, approved_stage_ids=['implement'])
+        kept = revised(tasks.snapshot('steps'), [place('src/page.py:2')])
+        self.assertEqual((kept['state'], [item['id'] for item in _step_items(self.store, kept)]), ('READY', ['S1', 'S2', 'S3']))
+
+    def test_places_are_refused_while_the_task_is_run_or_verified_or_checked_and_keep_the_approval_after_it(self):
+        from ase.state import read_record, transaction, write_record
+        from ase.workflow import WorkflowController
+        tasks, _, place, approved, revised = self.traced_plans()
+        added, control = [place('src/page.py:1')], WorkflowController(self.store)
+
+        def record(kind, key, value):
+            with transaction(self.store.db) as db:
+                write_record(db, kind, key, value, expected_revision=read_record(db, kind, key)['revision'])
+        for name in ('run', 'verify', 'check'):
+            tasks.transition(name, 'REVIEWING', expected_revision=approved(name)['revision'], reason='The stage is verified')
+
+            def judged(*_, **__):
+                record('cycle', name + ':implement', {'phase': 'IMPLEMENTING'})
+                before = tasks.snapshot(name)
+                with self.assertRaisesRegex(ValueError, 'Wait until it has ended, then add the places.* the approval stays'):
+                    revised(before, added)
+                self.assertEqual(tasks.snapshot(name), before)
+                record('cycle', name + ':implement', {'phase': 'REJECTED'})
+                return {'status': 'REJECTED', 'blocked_reasons': ['A consumer is missing']}
+            with self.subTest(name=name), patch.object(control, '_' + name, side_effect=judged):
+                self.assertEqual(getattr(control, name)(name)['status'], 'REJECTED')
+                for left in ('active_workflow', 'active_call'):
+                    record(left, name, {'task_id': name, 'session_id': 'cut-off'})
+                kept = revised(tasks.snapshot(name), added)
+                self.assertEqual((kept['state'], kept['approved_stage_ids']), ('READY', ['implement']))
+                with control._ownership(name):
+                    self.assertEqual(revised(kept, [place('src/page.py:2')], problem='Readers see an old number.')['state'], 'DRAFT')
+
+    def test_a_plan_approved_before_a_field_was_required_keeps_its_approval(self):
+        tasks, intent, place, approved, revised = self.traced_plans()
+        shared = [{**intent['requirements'][0], 'changes': ['shared_files']}]
+        for name, older, asked in (('pattern', {key: value for key, value in intent.items() if key != 'pattern'}, 'intent.pattern is required'),
+                                   ('in_place', {**intent, 'requirements': shared}, 'without in_place')):
+            with self.subTest(name=name):
+                with patch('ase.review.justification.require_' + name):
+                    task = approved(name, intent=older)
+                kept = revised(task, [place('src/page.py:1')])
+                self.assertEqual((kept['state'], kept['approved_stage_ids']), ('READY', ['implement']))
+                changed = revised(kept, problem='Readers see an old number.')
+                with self.assertRaisesRegex(ValueError, asked):
+                    tasks.propose(name, {'summary': 'Set X to 2', 'stage_ids': ['implement']}, expected_revision=changed['revision'])
+
+    def test_a_reply_to_the_plan_approves_a_further_stage_after_a_kept_revision(self):
+        from ase.prompts import capture
+        from ase.state import read_record
+        tasks, _, place, approved, revised = self.traced_plans()
+        approve = lambda task, ref: tasks.approve('two', proposal_hash=task['proposal_hash'], user_message_ref=ref,
+                                                  approved_stage_ids=['later'])
+        too_early = capture(self.store, {'prompt': 'sounds good', 'session_id': 's'})['id']
+        task = approved('two', steps=['Edit the value'])
+        reply = capture(self.store, {'prompt': 'the later one too', 'session_id': 's'})['id']
+        kept = revised(task, [place('src/page.py:1')])
+        self.assertEqual(kept['approved_stage_ids'], ['implement'])
+        with self.assertRaisesRegex(ValueError, 'plan first'):
+            approve(kept, too_early)
+        self.assertEqual(approve(kept, reply)['approved_stage_ids'], ['implement', 'later'])
+        self.assertEqual(read_record(self.store.db, 'approval', 'two')['payload']['provenance'], 'captured_prompt')
+
+    def test_free_text_is_no_approval_while_messages_are_captured_also_as_a_yes_in_advance(self):
+        from ase.prompts import capture
+        tasks = TaskService(self.store)
+        for lane in ('quick', 'full'):
+            request = capture(self.store, {'prompt': 'X must be 2, go ahead without asking', 'session_id': 's'})['id']
+            task = start(self.store, task_id=lane, request='X must be 2', resources=['src'], test_command='pytest',
+                         summary='Set X to 2', user_message_ref=request)
+            if lane == 'full':
+                task = tasks.snapshot(lane)
+                grown = {**copy.deepcopy(task['contract']), 'test_adequacy': {'version': 1, 'required': True}}
+                task = tasks.revise(lane, grown, expected_revision=task['revision'])
+                task = tasks.propose(lane, {'summary': 'Set X to 2', 'stage_ids': ['implement']}, expected_revision=task['revision'])
+            approve = lambda ref, given: tasks.approve(lane, proposal_hash=task['proposal_hash'], user_message_ref=ref,
+                                                       approved_stage_ids=['implement'], owner_preapproved=given)
+            for given in (False, True):
+                with self.subTest(lane=lane, given=given), self.assertRaisesRegex(
+                        ValueError, 'ase prompt list.*click in the question tool is not captured.*plain chat text'):
+                    approve('the owner said yes', given)
+            self.assertEqual(approve(request, True)['state'], 'READY')
 
     def test_adding_test_adequacy_moves_the_task_to_the_full_path(self):
         start(self.store, task_id='grow', request='X must be 2', resources=['src'], test_command='pytest',
@@ -381,7 +641,6 @@ class QuickLaneTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'quick lane cannot finish here'):
             start(self.store, task_id='late', request='r', resources=['src'], test_command='pytest', summary='s',
                   user_message_ref='chat:1', base='basebr')
-        from unittest.mock import patch
         with patch('ase.ci_check._diff_files', side_effect=ValueError('numstat unreadable')), \
                 self.assertRaisesRegex(ValueError, 'could not be measured against basebr: .*numstat unreadable'):
             start(self.store, task_id='unmeasured', request='r', resources=['src'], test_command='pytest', summary='s',
@@ -393,7 +652,6 @@ class QuickLaneTests(unittest.TestCase):
             validate_contract_v2({**base, 'test_adequacy': {'version': 1, 'required': True}})
 
     def test_windows_paths_survive_argv_splitting(self):
-        from unittest.mock import patch
         from ase import quick
         with patch.object(quick.os, 'name', 'nt'):
             self.assertEqual(quick._argv(r'"C:\Program Files\Python\python.exe" -m pytest tests'),

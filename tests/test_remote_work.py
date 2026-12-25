@@ -1010,6 +1010,8 @@ class BriefTests(RemoteWorkTestCase):
             self.assertIn("AC1: The newest order is the first row", texts[role]["text"])
         self.assertIn("S1: Sort the list where it is loaded", texts["implement"]["text"])
         self.assertIn("How the project does it: list order -> the query sorts", texts["implement"]["text"])
+        self.assertLess(texts["implement"]["text"].index("reread the whole diff"), texts["implement"]["text"].index("Commit on a task branch"))
+        self.assertIn("what you searched for repeats and what you removed", texts["implement"]["text"])
         self.assertIn("- unit: this project's own test command", texts["implement"]["text"])
         self.assertIn("Shared code that does what it promises stays", texts["implement"]["text"])
         for role in ("ac", "review"):

@@ -259,6 +259,10 @@ class PortableInstallTests(unittest.TestCase):
         before = snapshot(self.base)
         self.assertEqual(audit_project_scope.audit_install_manifest(manifest)['status'], 'PASS')
         self.assertEqual(snapshot(self.base), before)
+        gone = {'files': [{'path': str(self.project / 'gone.md'), 'delete': True}]}
+        self.assertEqual(audit_project_scope.audit_install_manifest(gone)['status'], 'PASS')
+        (self.project / 'gone.md').write_text('Still here')
+        self.assertEqual(audit_project_scope.audit_install_manifest(gone)['status'], 'FAIL')
         skill = self.project / '.claude/skills/task-intake/SKILL.md'
         skill.write_text('Modified after installation\n')
         result = audit_project_scope.audit_install_manifest(manifest)

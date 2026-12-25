@@ -54,15 +54,18 @@ class ChangeImpactTests(unittest.TestCase):
         self.assertIn('22: total = rate() * 3', excerpt)
         self.assertNotIn('1: from app.rates import rate', excerpt)
 
-    def test_packet_over_bound_drops_excerpts_first(self):
+    def test_packet_over_bound_drops_excerpts_first_and_still_counts_as_covered(self):
         import json
-        from ase.evidence.packets import _drop_caller_excerpts
-        impact = {'caller_paths': ['a.py'], 'caller_in_packet': [], 'changes': [{'callers': [0], 'excerpts': {'0': 'x' * 100}}]}
-        packet = {'files': [{'path': '_ase_context/change_impact.json', 'content': json.dumps(impact), 'sha256': ''}],
-                  'coverage': {'missing': []}}
-        _drop_caller_excerpts(packet)
-        self.assertEqual(callers(json.loads(packet['files'][0]['content'])), {'a.py': 'OMITTED_PACKET_BUDGET'})
-        self.assertTrue(packet['coverage']['missing'])
+        from ase.evidence.packets import _bound_packet
+        from ase.protocol import canonical, sha256
+        impact = json.dumps({'caller_paths': ['a.py'], 'caller_in_packet': [],
+                             'changes': [{'callers': [0], 'excerpts': {'0': 'x' * 2000}}]})
+        packet = {'requirements': ['r'], 'files': [{'path': '_ase_context/change_impact.json', 'content': impact,
+                                                    'sha256': sha256(impact.encode())}],
+                  'coverage': {'scope': 's', 'included': ['_ase_context/change_impact.json'], 'missing': []}}
+        bounded = _bound_packet(packet, max_bytes=len(canonical(packet)) - 1000)
+        self.assertEqual(callers(json.loads(bounded['files'][0]['content'])), {'a.py': 'OMITTED_PACKET_BUDGET'})
+        self.assertEqual(bounded['coverage']['missing'], [])
 
     def test_excerpts_respect_source_policy_redaction_and_budget(self):
         (self.repo / 'jobs/secret.py').write_text('import app.rates\nTOKEN = "sk-' + 'a' * 30 + '"\n', encoding='utf-8')

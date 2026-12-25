@@ -69,21 +69,22 @@ def completed(controller, value, *, require_current_policy=True):
 
 
 def terminal_blocked(controller, value):
-    """Authenticate a reserved capture that ended BLOCKED; it never proposed edits.
-
-    A terminal blocked attempt is a settled fact, not an interrupted call. Its
-    exact captured bytes are revalidated; it grants no acceptance and no edits.
-    """
+    folder = _session_folder(controller, value)
+    if not any(state_io(folder / name).exists() for name in ('stdout.jsonl', 'final.json', 'result.json', 'receipt.json')):
+        return {'receipt': None, 'result': {'blocker': 'The implementation session was cut off before it answered'}}
     reserved = _reserved(controller, value, lambda receipt: verify_capture(receipt, require_current_policy=False))
     if reserved['receipt'].get('status') != 'BLOCKED' or reserved['result'].get('status') != 'BLOCKED':
         raise ValueError('Candidate capture did not end blocked')
     return reserved
 
 
-def _reserved(controller, value, verify):
+def _session_folder(controller, value):
     _validate(value)
-    store = controller.store
-    root = logical_path(store.root / 'tasks' / value['task_id'] / 'sessions' / value['execution_id'])
+    return logical_path(controller.store.root / 'tasks' / value['task_id'] / 'sessions' / value['execution_id'])
+
+
+def _reserved(controller, value, verify):
+    store, root = controller.store, _session_folder(controller, value)
     receipt = decode_json(_read(state_io(root / 'receipt.json'), 8388608))
     if (not isinstance(receipt, dict) or receipt.get('execution_id') != value['execution_id']
             or logical_path(receipt.get('artifact_root', '')) != root

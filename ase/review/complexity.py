@@ -1,8 +1,6 @@
 """Count what a diff adds: types, exceptions, parameters, flags, conditions, endpoints, extension points.
 
-A deterministic script, not a model. Its list goes to the independent complexity validator, which
-must name an existing mechanism that could replace each new thing (a finding) or state that it
-found none. Patterns are generic defaults, tunable per project under
+A deterministic script, not a model. Patterns are generic defaults, tunable per project under
 `[change_justification]` with the `new_*` keys.
 """
 import re
@@ -43,7 +41,8 @@ def count(hunks, patterns):
         for name, lines in ({} if hunk.get('opaque') else _definitions(patterns['definitions'], hunk['removed'])).items():
             gone.setdefault(name, set()).update(lines)
     for hunk in hunks:
-        if hunk.get('opaque'):
+        path = hunk.get('path', '')
+        if hunk.get('opaque') or NOT_PRODUCTION.search(path) or TEST_PATH.search(path):
             continue
         added = _net_added(hunk)
         for kind, key in KIND_KEYS.items():
@@ -57,8 +56,7 @@ def count(hunks, patterns):
         for name, lines in _definitions(patterns['definitions'], hunk['added']).items():
             if name in before and before[name] != lines:
                 items.append({'hunk': hunk['id'], 'kind': 'parameters', 'line': sorted(lines)[0][:MAX_LINE_CHARACTERS]})
-            elif lines - gone.get(name, set()) and not NOT_PRODUCTION.search(hunk.get('path', '')) \
-                    and not TEST_PATH.search(hunk.get('path', '')):
+            elif lines - gone.get(name, set()):
                 items.append({'hunk': hunk['id'], 'kind': 'parameters' if name in gone and name not in before else 'functions',
                               'line': sorted(lines - gone.get(name, set()))[0][:MAX_LINE_CHARACTERS]})
         for line in added:

@@ -115,13 +115,10 @@ class UniversalCLITests(unittest.TestCase):
         self.assertTrue(worklog["events"])
         self.cli("meeting", "--start", "2026-01-01", "--until", "2027-01-01")
         knowledge = self.cli("knowledge", "retrieve", "--file", self.payload({"scope": {}}))
-        self.assertEqual(len(knowledge["claims"]), 1)
-        self.assertEqual(knowledge["claims"][0]["topic"], "task-summary:guide")
-        self.assertEqual(knowledge["claims"][0]["validity"], "UNKNOWN")
-        self.assertEqual(knowledge["claims"][0]["source_validity"], "UNKNOWN")
-        self.cli("knowledge", "observations", "--expected-revision", "0", "--file", self.payload({"observations": [], "dependencies": []}), ok=3)
+        self.assertEqual(knowledge["claims"], [])
         observations = self.cli("knowledge", "observations", "--expected-revision", str(knowledge["revision"]), "--file", self.payload({"observations": [], "dependencies": []}))
         self.assertEqual(observations["revision"], knowledge["revision"] + 1)
+        self.cli("knowledge", "observations", "--expected-revision", "0", "--file", self.payload({"observations": [], "dependencies": []}), ok=3)
 
     def test_public_legacy_execution_is_blocked_before_invocation(self):
         with closing(Store(self.root, self.home)) as store, store.db:
@@ -204,7 +201,7 @@ class UniversalCLITests(unittest.TestCase):
 
     def intent_file(self):
         path = self.root.parent / "intent.json"
-        path.write_text(json.dumps({'problem': 'Fixture problem: a user sees the old behaviour through the tested entry point.', 'requirements': [{'id': 'R1', 'text': 'Fixture requirement.'}], 'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files'], 'trace': {'path': ['guide.txt:1 the file the tested entry point reads'], 'entry_points': {'query': ['Operating guide'], 'places': [{'at': 'guide.txt:1', 'effect': 'requested', 'why': 'The guide the fixture task changes.'}]}, 'consumers': {'query': ['Operating guide'], 'places': [{'at': 'guide.txt:1', 'effect': 'requested', 'why': 'The guide the fixture task changes.'}]}, 'unverified': []}}), encoding="utf-8")
+        path.write_text(json.dumps({'problem': 'Fixture problem: a user sees the old behaviour through the tested entry point.', 'pattern': 'fixture -> none found: the fixture repository holds no such code', 'requirements': [{'id': 'R1', 'text': 'Fixture requirement.'}], 'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files'], 'trace': {'path': ['guide.txt:1 the file the tested entry point reads'], 'entry_points': {'query': ['Operating guide'], 'places': [{'at': 'guide.txt:1', 'effect': 'requested', 'why': 'The guide the fixture task changes.'}]}, 'consumers': {'query': ['Operating guide'], 'places': [{'at': 'guide.txt:1', 'effect': 'requested', 'why': 'The guide the fixture task changes.'}]}, 'unverified': []}}), encoding="utf-8")
         return str(path)
 
     def test_quick_lane_approval_answers_with_the_remaining_steps(self):

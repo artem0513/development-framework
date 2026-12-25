@@ -2,9 +2,9 @@
 import copy
 import time
 from ..adapters import get_adapter
-from ..evidence.representation import part_key, parts as review_parts
+from ..evidence.representation import owners, part_key, parts as review_parts
 from ..findings import Findings, review_followup_schema
-from ..gates import GateService, source_snapshot, verification_context_hash
+from ..gates import GateService, open_stages, source_snapshot, verification_context_hash
 from ..state import hash_value, read_record, transaction
 
 from ..execution.ports import VerificationContext
@@ -95,12 +95,19 @@ class VerificationService:
         if adequacy and (test_plan['contract_hash'] != task['contract_hash']
                 or test_plan['proposal_hash'] != task['proposal_hash']
                 or test_plan['execution_plan_hash'] != context.tasks.execution_plan(task_id)['plan_hash']):
-            raise ValueError('Refresh the stale test adequacy plan before independent verification')
+            raise ValueError('Refresh the stale test adequacy plan before independent verification: `ase adequacy plan ' + task_id + '`')
         approved = task["approved_stage_ids"] or ([task["contract"]["stages"][0]["id"]] if task["contract"].get("parent_task_id") else [])
         if not approved:
             raise ValueError("Independent verification requires current proposal approval")
         approved_stage = stage_id or approved[0]
         context.tasks.require_approval(task_id, approved_stage, allow_terminal=task["state"] == "COMPLETED")
+        protected = GateService(context.store).unauthorized_protected(task, source_snapshot(context.store, task['contract'], task_id=task_id))
+        if protected:
+            raise ValueError('Unauthorized protected file changes: ' + ', '.join(sorted(protected)) + '. No session was started. Undo them, '
+                             'or record the owner\'s permission for them: `ase task authorize-protected ' + task_id
+                             + ' --path PATH --reason TEXT --user-message-ref REF`')
+        if stage_id is None:
+            _refuse_early(context.store, task)
         authority = context._authority_binding(task_id, stage_id)
         chains = _build_backend_chains(context, task_id, task['contract'])
         # Read before any session (the blind pass included) starts: a corrupted receipt row must
@@ -135,18 +142,19 @@ class VerificationService:
             'Report a concrete coverage gap when relevant to your judgment.'
         ) if adequacy else ''
         from . import blind
+        change = _change(context, task, task_id, stage_id)
+        repeated = _repeated_code(change)
         blind_findings, blind_sha256 = [], None
         if blind.enabled(task['contract']):
             # The blind pass sees the change and its base, not the request, proposal or earlier verdicts. It runs
             # first, so the scope review can show which of its blocking findings the requirement explicitly asks for.
             blind_planned = [(blind.LABEL, chains['review'], context._request(task_id, 'review',
                 review_schema_for(task['contract'], self.review_schema),
-                {'instruction': blind.INSTRUCTION, 'stage_id': stage_id, 'purpose': blind.PURPOSE}))]
-            blind_results, blind_error = context._call(
-                task_id, lambda timeout: _run_sessions(context, task_id, blind_planned, timeout))
+                {'instruction': blind.INSTRUCTION + (REPEATED_INSTRUCTION if repeated else ''), 'stage_id': stage_id,
+                 'purpose': blind.PURPOSE, **repeated}))]
+            blind_results, blind_error = _run_unfinished(context, task_id, blind_planned, 'verification_blind',
+                                                         {blind.LABEL: blind.key(task_id, stage_id)})
             blind_receipt = (blind_results.get(blind.LABEL) or {}).get('receipt')
-            if blind_receipt and (blind_error is None or blind_receipt.get('status') == 'COMPLETE'):
-                context._save('verification_blind', blind.key(task_id, stage_id), blind_receipt)
             if blind_error is not None:
                 raise blind_error
             from ..runner import verify_receipt
@@ -155,7 +163,7 @@ class VerificationService:
                 blind_sha256 = hash_value(blind_receipt)
             except (ValueError, OSError, KeyError, TypeError):
                 blind_findings = []  # The gate reports the unusable blind receipt.
-        unsettled = _justification_passes(context, task, task_id, stage_id, chains['review'],
+        unsettled = _justification_passes(context, task, task_id, change, chains['review'],
                                           review_schema_for(task['contract'], self.review_schema))
         if unsettled:
             return unsettled
@@ -211,6 +219,9 @@ class VerificationService:
             if label == 'review':
                 schema, history = _with_finding_history(journal, task, stage_id, None, schema, handoff)
                 journal_scopes[label] = (None, history)
+                if repeated:
+                    handoff.update(repeated)
+                    handoff['instruction'] += REPEATED_INSTRUCTION
                 if blind_findings:
                     handoff.update(blind_findings=blind_findings, blind_receipt_sha256=blind_sha256)
                     handoff['instruction'] += blind.CONFLICT_INSTRUCTION
@@ -239,6 +250,11 @@ class VerificationService:
                 'limits when the schema has it; list in unverified_material each material change of this part whose necessity '
                 'or correctness the packet does not let you establish.' + peer_instruction),
                 'stage_id': stage_id, 'verification_scope': verification_scope, 'review_part': part}
+            if repeated:
+                paths = {hunk['id']: hunk['path'] for hunk in change[0]}
+                handoff.update(repeated, new_things=[thing for thing in repeated['new_things']
+                                                     if part['id'] in owners(task['contract'], paths[thing['hunk']])])
+                handoff['instruction'] += REPEATED_INSTRUCTION
             label = 'review_part:' + part['id']
             schema, history = _with_finding_history(journal, task, stage_id, part['id'],
                                                    review_schema_for(task['contract'], self.review_schema), handoff)
@@ -279,22 +295,57 @@ class VerificationService:
         return GateService(context.store).gate(task_id, stage_id=stage_id)
 
 
-def _justification_passes(context, task, task_id, stage_id, chain, base_schema):
-    """Blind justification and the skeptical-lead pass: ticket, intent and diff only (whole-task verification)."""
-    from . import justification, justification_sessions as passes
+def _refuse_early(store, task):
+    from ..lead_review import LeadReview
+    from ..tasks import run_command
+    unfinished = open_stages(store, task)
+    changed = None if unfinished else LeadReview(store).changed_stage(task['task_id'])
+    if unfinished or changed:
+        raise ValueError(('Not complete for the current contract: stage ' + ', '.join(unfinished) if unfinished else
+                          'The source, the checks or the framework changed after stage ' + changed
+                          + ' was verified and before the first lead critique')
+                         + '. No session was started: run ' + run_command(store, task) + ' first')
+    lead = LeadReview(store).gate(task['task_id'])
+    if lead['status'] == 'BLOCKED':
+        raise ValueError('Lead review: ' + '; '.join(lead['blocked_reasons']) + '. No session was started. ' + lead['next_action'])
+
+
+def _change(context, task, task_id, stage_id):
+    from . import justification
     from .existing_code import things_with_hits
     from .hunks import load_patterns
     if stage_id is not None or not justification.enabled(task['contract']):
-        return
+        return None
     baseline = read_record(context.store.db, 'baseline', task_id)['payload']
     source = source_snapshot(context.store, task['contract'], task_id=task_id)
     hunks, _, _ = justification.current_hunks(context.store, task['contract'], task_id, baseline, source)
-    ids = [hunk['id'] for hunk in hunks]
     try:
         patterns = load_patterns(context.store.repo)
     except ValueError:
-        return  # The invalid project patterns are a gate blocker; no validator session can be judged against them.
-    new_things, cut = things_with_hits(context.store.repo, hunks, source['files'], patterns)
+        return None  # The invalid project patterns are a gate blocker; no validator session can be judged against them.
+    return hunks, *things_with_hits(context.store.repo, hunks, source['files'], patterns)
+
+
+REPEATED_INSTRUCTION = (' handoff.new_things lists the added code that a script found repeated elsewhere in the repository; '
+                        'judge each place in hits as a possible existing equivalent. An empty list means that the search '
+                        'found none in the code files it reads: it does not read styles, tests, documentation, configuration, '
+                        'generated or migration files, or files over 1 MiB.')
+
+
+def _repeated_code(change):
+    if change is None:
+        return {}
+    _, new_things, cut = change
+    return {'new_things': [thing for thing in new_things if thing.get('hits')], **({'new_things_cut': cut} if cut else {})}
+
+
+def _justification_passes(context, task, task_id, change, chain, base_schema):
+    """Blind justification and the skeptical-lead pass: ticket, intent and diff only (whole-task verification)."""
+    from . import justification_sessions as passes
+    if change is None:
+        return
+    hunks, new_things, cut = change
+    ids = [hunk['id'] for hunk in hunks]
     requirements = [row['id'] for row in (task['contract'].get('intent') or {}).get('requirements', [])]
     planned = [(passes.LABELS[purpose], chain, context._request(
         task_id, 'review', passes.schema(base_schema, purpose, ids, requirements, new_things),
@@ -303,11 +354,8 @@ def _justification_passes(context, task, task_id, stage_id, chain, base_schema):
          **({'new_things_cut': cut + ' Judge the others from handoff.hunks; name what you could not judge in '
                                      'unverified_material.'} if cut and purpose == passes.COMPLEXITY else {})}))
         for purpose in passes.PURPOSES]
-    results, error = context._call(task_id, lambda timeout: _run_sessions(context, task_id, planned, timeout))
-    for purpose in passes.PURPOSES:
-        receipt = (results.get(passes.LABELS[purpose]) or {}).get('receipt')
-        if receipt and (error is None or receipt.get('status') == 'COMPLETE'):
-            context._save('verification_justification', passes.key(task_id, None, purpose), receipt)
+    _, error = _run_unfinished(context, task_id, planned, 'verification_justification',
+                               {passes.LABELS[purpose]: passes.key(task_id, None, purpose) for purpose in passes.PURPOSES})
     if error is not None:
         raise error
     verdict = GateService(context.store).gate(task_id)
@@ -354,7 +402,44 @@ def _run_first_available(chain, request, timeout, cancel_requested):
         skipped.append({'backend': backend, 'blocker': receipt['error'], 'execution_id': receipt['execution_id']})
 
 
-def _run_sessions(context, task_id, planned, timeout):
+def _finished(context, task_id, kind, key, request):
+    from ..protocol import canonical, sha256
+    from ..runner import verify_receipt
+    from ..testing.adequacy import TestAdequacy, required
+    saved, *final = (read_record(context.store.db, *place)['payload'] or {}
+                     for place in ((kind, key), ('verification', task_id + ':ac'), ('verification', task_id + ':review')))
+    bindings, stage_id = request['bindings'], request['handoff']['stage_id']
+    ended = [receipt.get('status') == 'COMPLETE' and receipt.get('bindings') == bindings for receipt in final]
+    if required(context.tasks.snapshot(task_id)['contract'], stage_id):
+        adequacy = TestAdequacy(context.store).current_receipt(task_id, stage_id) or {}
+        ended.append(adequacy.get('status') == 'COMPLETE'
+                     and adequacy.get('bindings') == {k: v for k, v in bindings.items() if k != 'lead_review_sha256'})
+    if saved.get('request_sha256') != sha256(canonical(request)) or all(ended):
+        return None
+    try:
+        verify_receipt(saved)
+    except (ValueError, OSError, KeyError, TypeError):
+        return None
+    return {'receipt': saved}
+
+
+def _run_unfinished(context, task_id, planned, kind, keys):
+    results = {label: _finished(context, task_id, kind, keys[label], request) for label, _, request in planned}
+    waiting = [row for row in planned if results[row[0]] is None]
+    if not waiting:
+        return results, None
+
+    def keep(label, receipt):
+        if receipt.get('status') == 'COMPLETE':
+            context._save(kind, keys[label], receipt)
+
+    fresh, error = context._call(task_id, lambda timeout: _run_sessions(context, task_id, waiting, timeout, keep=keep))
+    for label, result in fresh.items() if error is None else ():
+        context._save(kind, keys[label], result['receipt'])
+    return {**results, **fresh}, error
+
+
+def _run_sessions(context, task_id, planned, timeout, *, keep=None):
     """Run independent sessions concurrently in one accounted call; each stays its own process.
 
     SQLite is only touched on the owning thread: the stop request is polled here and handed to
@@ -372,6 +457,9 @@ def _run_sessions(context, task_id, planned, timeout):
         pending = set(futures.values())
         while pending:
             done, pending = concurrent.futures.wait(pending, timeout=0.5)
+            for label, future in futures.items() if keep else ():
+                if future in done and future.exception() is None:
+                    keep(label, future.result()['receipt'])
             # A failed sibling or a stop request cancels the remaining sessions.
             if pending and not stop.is_set() and (any(f.exception() for f in done) or context._stop_requested(task_id)):
                 stop.set()

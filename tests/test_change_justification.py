@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -21,6 +23,7 @@ from ase.review.hunks import CATEGORIES, DEFAULT_PATTERNS, diff_hunks, enum_type
 PATTERNS = {**DEFAULT_PATTERNS, **COMPLEXITY_PATTERNS}
 CASES = Path(__file__).with_name('fixtures') / 'change-justification-cases.json'
 INTENT = {'problem': 'A member sees a raw error when saving a draft through the editor.',
+          'pattern': 'save errors -> none found: the editor and its siblings',
           'requirements': [{'id': 'R1', 'text': 'Saving a draft shows a clear message.'}],
           'unchanged': list(CATEGORIES)}
 APPROVAL = {'ref': 'chat:owner-reply', 'quote': 'Yes, members may open it.'}
@@ -270,6 +273,110 @@ class ExtractAndRootTests(unittest.TestCase):
                 hunk, = hunks_of('start\n', 'start\n' + line + '\n')
                 self.assertEqual(count([hunk], PATTERNS)[1]['functions'], functions)
 
+    def test_arrow_and_generic_functions_are_definitions_and_other_lines_are_not(self):
+        from ase.review.hunks import _definitions
+        for name, line in (
+                ('formatDate', 'export const formatDate = (value: Date, withTime = false): string => {'),
+                ('add', 'const add = (a: number, b: number) => a + b;'), ('double', 'const double = x => x * 2;'),
+                ('save', 'const save = async (order: Order): Promise<void> => {'),
+                ('identity', 'export const identity = <T,>(value: T): T => value;'),
+                ('groupBy', 'export const groupBy = <T extends Record<string, unknown>>(rows: T[], key: keyof T) => {'),
+                ('debounce', 'export const debounce = (run: () => void, wait = 300) => {'),
+                ('onSelect', 'const onSelect: (row: Row) => void = (row) => {'),
+                ('isOrder', 'export const isOrder = (value: unknown): value is Order => {'),
+                ('Button', 'export const Button: React.FC<ButtonProps> = ({ label, onClick }) => {'),
+                ('Card', 'export const Card = ({ title, body }: { title: string; body: ReactNode }): JSX.Element => ('),
+                ('OrderTable', 'export const OrderTable = ({'), ('createOrder', 'const createOrder = async ('),
+                ('mapOrder', 'export const mapOrder = ('),
+                ('useDebounce', 'export function useDebounce<T>(value: T, delay = 300): T {'),
+                ('memoize', 'export function memoize<T extends (...args: unknown[]) => unknown>(run: T): T {'),
+                ('mapAll', '  private mapAll<T extends Row, R>(rows: T[], map: (row: T) => R): R[] {'),
+                ('load', '  async load<T>(key: string): Promise<T> {'),
+                ('GetAllAsync', '    public async Task<List<T>> GetAllAsync<T>(CancellationToken token) where T : class'),
+                ('GetAsync', '    public Task<T> GetAsync<T>(string key)'), ('Get', '    public T Get<T>(int id) => Find<T>(id);'),
+                ('SendAsync', '    public async Task<Result<TResponse>> SendAsync<TRequest, TResponse>('),
+                (None, '  const save = async (order: Order): Promise<void> => {'),
+                (None, '        var isOpen = (Order order) => order.Open;'), (None, 'const x = (a + b) * 2;'), (None, 'const rows = (await load()).map(r => r.id);'),
+                (None, 'const content = ('), (None, 'const isMore = (count(a) >= limit);'), (None, 'const ok = (a < b) && (c > d);'),
+                (None, 'const label = (kind === 1) ? first : (row) => row.id;'), (None, 'const text = (row.name);'),
+                (None, 'const names = rows.filter(row => row.open).map((row) => row.name);'),
+                (None, 'const onSave = useCallback(async (row: Row) => {'), (None, 'const ready = (async () => {'),
+                (None, 'const store = create<State>()((set) => ({'), (None, 'const first = (rows as Row[])[0];'),
+                (None, '  this.http.get<Row[]>(url).subscribe((rows) => {'), (None, '  return this.http.get<T>(url);'),
+                (None, '  if (a < b && c > (d)) {'), (None, '  public onChange: (value: string) => void;'),
+                (None, '      <Button onClick={() => save(row)}>'), (None, '      {rows.map((row) => ('),
+                (None, 'type Handler<T> = (event: T) => void;'), (None, '        var id = (int)value;'),
+                (None, '        var rows = (from order in orders where order.Open select order).Select(o => o.Id);'),
+                (None, '        var label = (state, kind) switch'), (None, '        services.AddScoped<IOrders, Orders>();'),
+                (None, '    public DbSet<Order> Orders => Set<Order>();'), (None, '        return await _orders.GetAsync<Order>(id);'),
+                (None, '    private readonly Dictionary<string, Func<int>> _map = new Dictionary<string, Func<int>>();'),
+                (None, 'key = lambda row: (row.a, row.b)'), (None, 'rows = [row for row in rows if row.size > (limit)]'),
+                (None, 'SELECT o.Id FROM Orders o WHERE o.Total > (SELECT AVG(Total) FROM Orders)'), (None, 'CREATE TABLE Orders (')):
+            with self.subTest(line):
+                self.assertEqual(list(_definitions(PATTERNS['definitions'], [line])), [name] if name else [])
+        started = time.perf_counter()
+        _definitions(PATTERNS['definitions'], [head + part * (20000 // len(part)) for part in (
+            'a<', '<a', 'a<b>', 'a<=>', '(a', '(a)', '=>', 'a b ', ' ') for head in (
+            'public ', 'public Task<', 'function a<', 'a<', 'const a = ', 'const a = (', 'const a: ', 'const a = async <')])
+        self.assertLess(time.perf_counter() - started, 5)
+
+    def test_a_changed_arrow_or_generic_function_is_a_changed_signature_with_callers(self):
+        body = '  return value.toISOString()%s;\n'
+        for head, end in (('export const formatDate = (value: Date%s): string => {\n', '};\n'),
+                          ('export function formatDate<T extends Date>(value: T%s): string {\n', '}\n'),
+                          ('export function formatDate(value: Date%s): string {\n', '}\n')):
+            before = head % '' + body % '' + end
+            for after, categories in ((head % ', withTime = false' + body % '' + end, ['signatures']),
+                                      (head % '' + body % '.slice(0, 10)' + end, [])):
+                with self.subTest(after):
+                    hunk, = hunks_of(before, after, 'web/date.ts')
+                    self.assertEqual((hunk['changed_units'], hunk['categories']), (['formatDate'], categories))
+        before = 'const close = (save: () => void) => setOpen(false);\n'
+        for after, categories in ((before.replace('false', 'null'), []),
+                                  (before.replace(') => set', ', row = 1) => set'), ['signatures'])):
+            with self.subTest(after):
+                hunk, = hunks_of(before, after, 'web/dialog.ts')
+                self.assertEqual((hunk['changed_units'], hunk['categories']), (['close'], categories))
+        own = {**PATTERNS, 'definitions': [r'^\s*sub\s+(\w+)']}
+        self.assertEqual(hunks_of('sub total(a)\n', 'sub total(a, b)\n', 'src/total.bas', own)[0]['categories'], ['signatures'])
+
+    def test_a_local_arrow_function_belongs_to_the_function_around_it(self):
+        price = ('export function priceText(order: Order): string {\n  const round = (value: number) => {\n'
+                 '    return Math.floor(value * 100) / 100;\n  };\n  return round(order.total).toFixed(2);\n}\n')
+        sort = ('export function sortOrders(rows: Order[]): Order[] {\n  const byDate = (a: Order, b: Order) => a.created - b.created;\n'
+                '  return [...rows].sort(byDate);\n}\n')
+        total = ('    public decimal Sum(IEnumerable<Order> orders)\n    {\n        var price = (Order o) => o.Net;\n'
+                 '        return orders.Sum(price);\n    }\n')
+        card = ('export function OrderCard({ order }: Props) {\n  const handleSave = () => {\n    save(order);\n  };\n'
+                '  return <Button onClick={handleSave}>Save</Button>;\n}\n')
+        steps = '  checkStock(order.lines);\n  storeOrder(order.id, order);\n  sendReceipt(order.customer);\n'
+        guarded = 'export function saveOrder(order: Order) {\n%s}\n'
+        for path, before, after, unit, categories in (
+                ('web/price.ts', price, price.replace('floor', 'round'), 'priceText', []),
+                ('web/sort.ts', sort, sort.replace('a.created - b.created', 'b.created - a.created'), 'sortOrders', []),
+                ('src/Totals.cs', total, total.replace('o.Net', 'o.Net * o.Rate'), 'Sum', []),
+                ('web/save.ts', guarded % ('  checkAccess(order.owner);\n' + steps),
+                 guarded % (steps + '  const guard = () => {\n    checkAccess(order.owner);\n  };\n  queueMicrotask(guard);\n'),
+                 'saveOrder', ['order']),
+                ('web/OrderCard.tsx', card, card.replace('= () =>', '= async () =>'), 'OrderCard', []),
+                ('web/OrderCard.tsx', card, card.replace('= () =>', '= (event: MouseEvent) =>'), 'OrderCard', [])):
+            with self.subTest(after):
+                hunk, = hunks_of(before, after, path)
+                self.assertEqual((hunk['changed_units'], hunk['categories']), ([unit], categories))
+
+    def test_a_helper_of_a_test_and_a_handler_of_a_vue_component_are_no_public_signature(self):
+        handler = '<script setup>\nconst handleSave = () => {\n  save(props.order);\n};\n</script>\n'
+        for local, source, before, after in (
+                ('web/card.spec.tsx', 'web/card.tsx', 'const make = (props = {}) => render(<Card {...props} />);\n',
+                 'const make = (props = {}, user = null) => render(<Card {...props} />);\n'),
+                ('tests/test_card.py', 'src/card.py', 'def make(props):\n    return Card(props)\n',
+                 'def make(props, user=None):\n    return Card(props)\n'),
+                ('web/OrderCard.vue', 'web/order.ts', handler, handler.replace('= () =>', '= async () =>')),
+                ('web/OrderCard.vue', 'web/order.ts', handler, handler.replace('= () =>', '= (event) =>'))):
+            for path, categories in ((local, []), (source, ['signatures'])):
+                with self.subTest(path):
+                    self.assertEqual(hunks_of(before, after, path)[0]['categories'], categories)
+
     def test_an_allman_style_extracted_helper_is_not_a_reorder(self):
         before = ('    public void Save(User user)\n    {\n        RequireConnection(user);\n        RequireName(user);\n'
                   '        Store(user);\n    }\n')
@@ -393,10 +500,9 @@ def complexity_payload(case, hunks, new_things):
     script, first = case['complexity_script'], {}
     for hunk in hunks:
         first.setdefault(hunk['path'], hunk['id'])
-    return {'existing_mechanisms': [{'item': index, 'existing': script['existing'].get(thing['kind'], 'none found'),
-                                     'reason': 'scripted'} for index, thing in enumerate(new_things, 1)],
-            'existing_alternatives': [{'hunk_id': first[path], 'existing': text, 'reason': 'scripted'}
-                                      for path, text in script['alternatives'].items()],
+    alternatives = [(thing['hunk'], script['existing'][thing['kind']]) for thing in new_things
+                    if thing['kind'] in script['existing']] + [(first[path], text) for path, text in script['alternatives'].items()]
+    return {'existing_alternatives': [{'hunk_id': hunk, 'existing': text, 'reason': 'scripted'} for hunk, text in alternatives],
             'workarounds': [{'hunk_id': first[path], 'kind': kind, 'reason': 'scripted'}
                             for path, kind in script['workarounds'].items()]}
 
@@ -754,7 +860,6 @@ class ExistingSourceTests(unittest.TestCase):
         self.assertEqual(hunk['new_values'], [])
         hunk, = hunks_of(None, 'MaxLength = 256;\n', 'src/Data/Migrations/20250101_Size.cs', PATTERNS)
         self.assertEqual(hunk['new_values'], [])
-        import time
         from ase.review.hunks import ASSIGNED, BOUND, _members, _value_name
         lines = ['a:' + ' ' * 50000 + 'x', 'x = 5' + ' ' * 50000 + 'y', 'a: b' + ' |' * 20000 + ' x',
                  'self.a = b' + ' ' * 50000 + ';x', '"' + 'a' * 50000 + '": 5' + ' ' * 50000 + 'x',
@@ -1201,9 +1306,10 @@ class EvidenceRecordTests(unittest.TestCase):
                                     'verdict': 'complete', 'reason': 'Both uses found.'}}
         self.assertEqual(check(list(rows.values())), ([], []))
         callers = rows['callers:' + hunk['id']]
-        for row, needle in (({**callers, 'queries': ['expire(']}, "the reviewer's search expire( finds (src/jobs.py:4)"),
+        again = ': add each with its effect and why, and verify again'
+        for row, needle in (({**callers, 'queries': ['expire(']}, "the reviewer's search expire( finds (src/jobs.py:4)" + again),
                             ({**callers, 'missing': ['src/jobs.py:4 the expiry job defines its own entry']},
-                             'places the reviewer names: src/jobs.py:4'),
+                             'places the reviewer names (src/jobs.py:4)' + again),
                             ({**callers, 'verdict': 'incomplete', 'reason': 'Calls through the job registry.'},
                              'judged incomplete by the independent review: Calls through the job registry.')):
             with self.subTest(needle=needle):
@@ -1215,19 +1321,37 @@ class EvidenceRecordTests(unittest.TestCase):
         blocked, notes = check([{**callers, 'queries': ['re:.']}, rows['trace.consumers']])
         self.assertEqual(blocked, [])
         self.assertIn('matches any text and was not run', notes[0])
+        trace = {**rows['trace.consumers'], 'queries': ['expire(']}
+        blocked, notes = check([callers, trace])
+        self.assertEqual(blocked, [])
+        self.assertEqual(notes, ["Evidence check: trace.consumers leaves out 1 place(s) the reviewer's search expire( finds "
+                                 '(src/jobs.py:4); the reviewer judges the list complete'])
+        blocked, notes = check([callers, {**trace, 'verdict': 'incomplete'}])
+        revise = ': add each with `ase task revise`, then run `ase task run t` again'
+        self.assertTrue(any("the reviewer's search expire( finds (src/jobs.py:4)" + revise in item for item in blocked), blocked)
+        self.assertEqual((len(blocked), notes), (2, []))
+        blocked, notes = check([callers, {**trace, 'missing': ['src/jobs.py:4 the expiry job']}])
+        self.assertEqual(blocked, ['Evidence check: trace.consumers leaves out places the reviewer names (src/jobs.py:4)' + revise])
         # A trace place named as the packet shows the base copy counts; one that does not exist is reported.
         before_copy = {**rows['trace.consumers'], 'missing': ['_ase_before/src/api.py:5 the endpoint reads the status',
                                                               'src/api.py:90 a line that is not there']}
         blocked, notes = check([callers, before_copy])
-        self.assertEqual(blocked, ['Evidence check: trace.consumers leaves out places the reviewer names: src/api.py:5'])
+        self.assertEqual(blocked, ['Evidence check: trace.consumers leaves out places the reviewer names (src/api.py:5)' + revise])
         self.assertIn('places the reviewer names that do not exist in the base version: src/api.py:90', notes[0])
 
-    def test_cited_lines_of_a_search_record_must_exist(self):
+    def test_cited_lines_of_a_search_record_must_exist_in_the_task_or_elsewhere_in_the_workspace(self):
         hunk, current, before = self.changed()
-        entry = {**IMPLEMENTS, 'callers': CALLERS, 'search': {**SEARCH, 'checked': ['src/api.py:5 calls it',
-                                                                                    'src/api.py:40 the guard']}}
-        self.assertEqual(justification.evidence_problems(None, hunk, entry, current, before),
-                         ['search checked cites lines that do not exist: src/api.py:40'])
+        with tempfile.TemporaryDirectory() as folder:
+            store = type('Store', (), {'repo': Path(folder).resolve() / 'workspace'})
+            (store.repo / 'src' / 'billing').mkdir(parents=True)
+            for path in (store.repo / 'src' / 'billing' / 'states.py', store.repo.parent / 'outside.py'):
+                path.write_text('OPEN = 1\n', encoding='utf-8')
+            for cited, missing in (('src/api.py:5', False), ('src/api.py:40', True), ('src/billing/states.py:1', False),
+                                   ('src/billing/states.py:9', True), ('../outside.py:1', True)):
+                entry = {**IMPLEMENTS, 'callers': CALLERS, 'search': {**SEARCH, 'checked': [cited + ' the guard']}}
+                with self.subTest(cited=cited):
+                    self.assertEqual(justification.evidence_problems(store, hunk, entry, current, before),
+                                     ['search checked cites lines that do not exist: ' + cited] if missing else [])
 
     def test_the_intent_trace_walks_the_path_and_lists_its_entry_points_and_consumers(self):
         justification.validate_intent({**INTENT, 'trace': TRACE})
@@ -1246,8 +1370,16 @@ class EvidenceRecordTests(unittest.TestCase):
         self.assertEqual(justification.trace_problems({**INTENT, 'trace': TRACE}, before, current, {'src/orders.py'}), [])
         empty = {**TRACE, 'consumers': {'query': ['refund('], 'places': []}}
         self.assertEqual(justification.trace_problems({**INTENT, 'trace': empty}, before, current),
-                         ['Change justification: intent.trace consumers query finds no place in any version: search '
-                          "for text that is there (the changed code's own name); a list of nothing proves nothing"])
+                         ['Change justification: intent.trace consumers query finds no place in any version: search for text '
+                          "that is there, or, when nothing uses the result yet, say so in the list's own unverified"])
+        new = {**empty, 'consumers': {**empty['consumers'], 'unverified': 'A new function; nothing calls it yet.'}}
+        self.assertEqual(justification.trace_problems({**INTENT, 'trace': new}, before, current), [])
+        for field, value in (('entry_points', new['consumers']), ('consumers', {**new['consumers'], 'places': CALLERS['places']})):
+            with self.subTest(field=field):
+                self.assertIn('a list of nothing proves nothing',
+                              justification.trace_problems({**INTENT, 'trace': {**TRACE, field: value}}, before, current)[0])
+        saved = {**INTENT, 'trace': TRACE, 'pattern': 'src/none.py:7 named before patterns were checked'}
+        self.assertEqual(justification.trace_problems(saved, before, current, {'src/orders.py'}), [])
         self.assertIn('does not reach the code the diff changes',
                       justification.trace_problems({**INTENT, 'trace': TRACE}, before, current, {'src/billing.py'})[0])
         broken = {**TRACE, 'path': ['src/api.py:9 the endpoint'], 'entry_points': {**CALLERS, 'places': CALLERS['places'][:2]}}
@@ -1544,7 +1676,7 @@ class SessionSchemaTests(unittest.TestCase):
         self.assertEqual(author['properties']['author_questions']['maxItems'], sessions.MAX_QUESTIONS)
         things = [{'hunk': 'a#1', 'kind': 'types', 'line': 'class A'}]
         complexity = sessions.schema(base, sessions.COMPLEXITY, ['a#1'], ['R1'], things)
-        self.assertEqual(complexity['properties']['existing_mechanisms']['minItems'], 1)
+        self.assertNotIn('existing_mechanisms', complexity['properties'])
         self.assertIn('workarounds', complexity['required'])
         self.assertEqual(base['required'], ['findings'])
         self.assertIn('elsewhere', rows['items']['required'])
@@ -1588,7 +1720,7 @@ class SessionSchemaTests(unittest.TestCase):
 
     def test_complexity_pattern_gap_needs_a_cited_pattern_and_the_owner_can_decide_it(self):
         gap = {'hunk_id': 'a#1', 'kind': sessions.PATTERN_GAPS[1], 'reason': 'Only the dialog checks the limit.'}
-        payload = {'existing_mechanisms': [], 'existing_alternatives': [], 'workarounds': [],
+        payload = {'existing_alternatives': [], 'workarounds': [],
                    'pattern_gaps': [{**gap, 'pattern': 'The server validates such rules.'},
                                     {**gap, 'pattern': 'src/Api/UploadsController.cs:31 rejects oversized batches'}]}
         with patch.object(sessions, '_payload', return_value=payload):
@@ -1599,20 +1731,6 @@ class SessionSchemaTests(unittest.TestCase):
         entries = {'a#1': {'hunk': 'a#1', 'reason': 'implements:R1', 'why': 'w', 'owner_approval': APPROVAL}}
         with patch.object(sessions, '_payload', return_value=payload):
             found, noted = sessions.complexity_gate({}, [], entries, None)
-        self.assertEqual((found, len(noted)), ([], 1))
-
-    def test_complexity_counts_a_none_found_answer_with_explanation_as_no_finding(self):
-        things = [{'hunk': 'a#1', 'kind': 'parameters', 'line': 'def f(a, b)'}, {'hunk': 'a#1', 'kind': 'types', 'line': 'class A'}]
-        payload = {'existing_mechanisms': [{'item': 1, 'existing': 'None found. The original f(a) had no b.', 'reason': 'r'},
-                                           {'item': 2, 'existing': 'src/b.py:3 class B already holds this', 'reason': 'r'}],
-                   'existing_alternatives': [], 'workarounds': []}
-        with patch.object(sessions, '_payload', return_value=payload):
-            found, noted = sessions.complexity_gate({}, things)
-        self.assertEqual((len(found), noted), (1, []))
-        self.assertIn('new types', found[0])
-        entries = {'a#1': {'hunk': 'a#1', 'reason': 'implements:R1', 'why': 'w', 'owner_approval': APPROVAL}}
-        with patch.object(sessions, '_payload', return_value=payload):
-            found, noted = sessions.complexity_gate({}, things, entries, None)
         self.assertEqual((found, len(noted)), ([], 1))
 
     def test_packet_carries_ticket_and_intent_but_withholds_plan_and_ledger(self):
@@ -1648,9 +1766,7 @@ PROVIDER = test_review_packet.PROVIDER.replace(
     "  payload['evidence_check'] = [{'list': name, 'queries': ['new_helper('], 'missing': [], 'verdict': 'complete',\n"
     "   'reason': 'Scripted protocol fixture, not a semantic check.'} for name in request['handoff']['evidence_lists']]\n"
     " if purpose == 'complexity_review':\n"
-    "  payload.update(existing_mechanisms=[{'item': n + 1, 'existing': 'none found', 'reason': 'searched'}\n"
-    "   for n in range(len(request['handoff']['new_things']))], existing_alternatives=[], workarounds=[], pattern_gaps=[],\n"
-    "   rejected_simplifications=[])\n")
+    "  payload.update(existing_alternatives=[], workarounds=[], pattern_gaps=[], rejected_simplifications=[])\n")
 # Review format v2 replies; the ticket-author view also lists what it could not verify.
 NOTING_PROVIDER = PROVIDER + (
     " payload.update(inspected=['src/svc'], limits=[], unverified_material=(\n"
@@ -1826,8 +1942,6 @@ class GateIntegrationTests(GateFixture):
              'coverage_gap': 'R1 is checked only by a print command, not by a test.'} for row in listed['hunks']]}),
             encoding='utf-8')
         self.command('ledger', 'cj', file=str(ledger_file))
-        self.assertTrue(self.reasons('cj', 'Hunk ablation: missing or stale'))
-        self.command('ablate', 'cj')
         self.assertEqual(self.reasons('cj', 'Hunk ablation'), [])
         self.assertTrue(self.gate_at_protocol_boundary('cj')['change_justification']['coverage_gaps'])
         self.controller('cj').verify('cj')
@@ -1863,12 +1977,107 @@ class GateIntegrationTests(GateFixture):
             {'hunk': row['id'], 'reason': 'implements:R2', 'why': 'Renames the call the ticket names.'}
             for row in listed['hunks']]}), encoding='utf-8')
         self.command('ledger', 'cj', file=str(ledger_file))
+        self.assertTrue(self.reasons('cj', 'Hunk ablation: missing or stale'))
         self.assertEqual(self.reasons('cj', 'Change justification: hunk'), [])
         # The review judged the earlier ledger: evidence changed after an independent check is checked again.
         self.assertTrue(self.reasons('cj', 'Change justification: the independent code review did not judge'))
         mismatches = self.reasons('cj', 'Blind reader')
         self.assertTrue(self.reasons('cj', 'Ticket-author view: question 1'))  # R1 no longer matches the hunk's ledger R2
         self.assertTrue(mismatches and all('derives R1' in item and 'ledger says R2' in item for item in mismatches), mismatches)
+
+    def test_before_the_first_run_the_gate_reads_the_change_from_the_source_recorded_at_approval(self):
+        self.approve('early')
+        self.record_ledger('early', 'Renames the call the ticket names.')
+        self.command('ablate', 'early')
+        PacketFixture.controller(self, 'early')._save('baseline', 'early', None)
+        reasons = self.reasons('early', '')
+        self.assertIn('Stage incomplete: change', reasons)
+        self.assertEqual([reason for reason in reasons if 'baseline missing' in reason or reason.startswith('Hunk ablation: missing')], [])
+        self.assertTrue([reason for reason in reasons if reason.startswith('Hunk ablation: no automated acceptance check')])
+
+    def test_a_cut_off_verification_keeps_the_sessions_that_ended_unless_their_inputs_change(self):
+        from ase import runtime_policy
+        from ase.obligations import DISPOSITIONS_KIND
+        from ase.review import blind, service
+        from ase.state import read_record
+        self.approve('cut', blind_review=dict(blind.POLICY))
+        self.record_ledger('cut', 'Renames the call the ticket names.')
+        controller = self.controller('cut')
+        controller.check('cut')
+        started, saved, asked, cut_off, too_slow = [], threading.Event(), {}, [True], [True]
+        actual_run, actual_save, actual_request = service._run_first_available, controller._save, controller._request
+
+        def cut_off_run(chain, request, *args):
+            started.append(request['handoff'].get('purpose') or request['role'])
+            if request['handoff'].get('purpose') == sessions.COMPLEXITY and cut_off and cut_off.pop():
+                self.assertTrue(saved.wait(60), 'the answer of the blind reader waits for its neighbour')
+                raise OSError('the session was cut off')
+            if request['role'] == 'ac' and too_slow and too_slow.pop():
+                return actual_run(chain, request, 0.001, *args[1:])
+            return actual_run(chain, request, *args)
+
+        def watched_save(kind, key, value):
+            actual_save(kind, key, value)
+            if key == sessions.key('cut', None, sessions.BLIND):
+                saved.set()
+
+        def remembered_request(task_id, role, schema, handoff=None):
+            asked[handoff.get('purpose') or role] = (task_id, role, schema, handoff)
+            return actual_request(task_id, role, schema, handoff)
+
+        def kept():
+            return service._finished(controller, 'cut', 'verification_blind', blind.key('cut', None),
+                                     actual_request(*asked[blind.PURPOSE]))
+
+        def changed_plan():
+            plan = self.tasks.execution_plan('cut')
+            added = {'id': 'second', 'kind': 'command', 'argv': [sys.executable, '-c', "print('ok')"]}
+            self.tasks.update_execution_plan('cut', {'checks': [*plan['checks'], added]}, expected_revision=plan['revision'])
+
+        with (patch.object(service, '_run_first_available', cut_off_run), patch.object(controller, '_save', watched_save),
+              patch.object(controller, '_request', remembered_request)):
+            with self.assertRaisesRegex(OSError, 'cut off'):
+                controller.verify('cut')
+            self.assertCountEqual(started, [blind.PURPOSE, *sessions.PURPOSES])
+            for kind, change in (
+                    ('checks', lambda: controller.check('cut')), ('execution_plan', changed_plan),
+                    ('task', lambda: actual_save('task', 'cut', {**before, 'proposal_hash': 'c' * 64})),
+                    (DISPOSITIONS_KIND, lambda: actual_save(DISPOSITIONS_KIND, 'cut', {'lint': {'decision': 'accepted'}}))):
+                before = read_record(self.store.db, kind, 'cut')['payload']
+                change()
+                self.assertIsNone(kept(), kind)
+                actual_save(kind, 'cut', before)
+            source = self.root / 'src/svc/alpha/m000.py'
+            before = source.read_bytes()
+            source.write_bytes(before + b'extra = 1\n')
+            self.assertIsNone(kept(), 'the code changed')
+            source.write_bytes(before)
+            with patch.object(runtime_policy, '_identity', return_value='b' * 64):
+                self.assertIsNone(kept(), 'the policy changed')
+            del started[:]
+            controller.verify('cut')
+            self.assertCountEqual(started, [sessions.COMPLEXITY, 'ac', 'review'], 'every input is as it was at the cut')
+            del started[:]
+            controller.verify('cut')
+            self.assertCountEqual(started, ['ac', 'review'], 'the acceptance session ran out of time')
+            self.assertIsNone(kept(), 'a finished verification is judged afresh when it is asked for again')
+
+    def test_a_verification_has_ended_only_when_its_required_adequacy_session_has_ended_too(self):
+        from ase.protocol import canonical, sha256
+        from ase.review import service
+        self.approve('ended')
+        controller = self.controller('ended')
+        for stage_id, lead in ((None, {'lead_review_sha256': 'b' * 64}), ('change', {})):
+            bindings = {'check_sha256': 'a' * 64}
+            request = {'handoff': {'stage_id': stage_id}, 'bindings': {**bindings, **lead}}
+            controller._save('verification_blind', 'ended', {'request_sha256': sha256(canonical(request))})
+            for role in ('ac', 'review'):
+                controller._save('verification', 'ended:' + role, {'status': 'COMPLETE', 'bindings': request['bindings']})
+            for required, status, kept in ((True, 'FAILED', True), (True, 'COMPLETE', False), (False, 'FAILED', False)):
+                controller._save('verification', 'ended:adequacy' + (':change' if stage_id else ''), {'status': status, 'bindings': bindings})
+                with self.subTest(stage_id=stage_id, required=required, status=status), patch('ase.runner.verify_receipt'), \
+                        patch('ase.testing.adequacy.required', return_value=required):
+                    self.assertEqual(bool(service._finished(controller, 'ended', 'verification_blind', 'ended', request)), kept)
 
     def test_a_justification_pass_reports_its_unverified_material_and_its_own_fields_still_block(self):
         self.approve('uv', review_format={'version': 2})
@@ -1947,7 +2156,8 @@ class GateIntegrationTests(GateFixture):
         value['intent'] = {**value['intent'], 'requirements': [{**requirement, 'in_place': reason}]}
         task = self.tasks.revise('sp', value, expected_revision=task['revision'])
         proposed = self.tasks.propose('sp', proposal, expected_revision=task['revision'])
-        self.assertEqual(proposed['tell_owner_in_plan'], ['R1 changes shared_files; in place: ' + reason])
+        self.assertEqual(proposed['tell_owner_in_plan'],
+                         ['Nearest existing code: ' + INTENT['pattern'], 'R1 changes shared_files; in place: ' + reason])
         self.assertNotIn('tell_owner_in_plan', self.tasks.snapshot('sp'))
 
     def test_contract_needs_intent_when_justification_is_on(self):

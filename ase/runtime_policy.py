@@ -17,7 +17,7 @@ DESIGN = ('skills/task-orchestrator/references/solution-design.md',
           'skills/task-orchestrator/references/solution-calibration.md')
 ROLE_FILES = {
     # Only the original main bot runs lead-review commands; independent roles get the judging rules only.
-    'implementation': ('skills/task-orchestrator/SKILL.md', *COMMON, 'skills/task-orchestrator/references/lead-review-cli.md', *DESIGN),
+    'implementation': ('skills/task-orchestrator/SKILL.md', *COMMON, *DESIGN),
     'ac': ('skills/independent-ac-verifier/SKILL.md', *COMMON,
         'skills/task-orchestrator/references/profile-evidence.md'),
     'review': ('skills/independent-code-reviewer/SKILL.md', *COMMON,
@@ -25,6 +25,12 @@ ROLE_FILES = {
         'skills/quality-gate/references/test-adequacy.md', *DESIGN),
     # Read-only investigations recommend fixes, so they get the same solution rules.
     'diagnostic': ('skills/task-discovery/SKILL.md', *COMMON, *DESIGN),
+}
+PURPOSE_FILES = {
+    'blind_review': ('skills/independent-code-reviewer/SKILL.md', COMMON[0], *DESIGN),
+    'test_adequacy': ('skills/quality-gate/references/test-adequacy.md', COMMON[0],
+        'skills/task-orchestrator/references/profile-evidence.md', DESIGN[0]),
+    **dict.fromkeys(('blind_justification', 'ticket_author_view', 'complexity_review'), DESIGN),
 }
 
 
@@ -38,9 +44,10 @@ def build_bundle(source_root):
     return {'version': 2, 'files': files, 'roles': {role: list(paths) for role, paths in ROLE_FILES.items()}}
 
 
-def _role_files(bundle, role):
+def _role_files(bundle, role, purpose=None):
     # A role's policy keeps its delivered form: one row per file, with its path.
-    return [{'path': path, **bundle['files'][path]} for path in bundle['roles'][role]]
+    paths = PURPOSE_FILES.get(purpose) if role == 'review' else None
+    return [{'path': path, **bundle['files'][path]} for path in paths or bundle['roles'][role]]
 
 
 def _files(files):
@@ -101,12 +108,12 @@ def policy_fingerprint():
     return _identity(_bundle())
 
 
-def current_policy(role):
+def current_policy(role, purpose=None):
     if role not in ROLE_FILES:
         raise ValueError('Unknown runtime policy role')
     bundle = _bundle()
     value = {'version': 1, 'prompt_version': 1, 'role': role,
-        'policy_id': _identity(bundle), 'files': _role_files(bundle, role)}
+        'policy_id': _identity(bundle), 'files': _role_files(bundle, role, purpose)}
     return {**value, 'sha256': sha256(canonical(value))}
 
 
@@ -129,7 +136,7 @@ def validate_policy(request, *, require_current=True):
     if value['sha256'] != sha256(canonical(body)):
         raise ValueError('Runtime policy envelope hash mismatch')
     try:
-        current = canonical(value) == canonical(current_policy(request['role']))
+        current = canonical(value) == canonical(current_policy(request['role'], handoff.get('purpose')))
     except ValueError:
         if require_current:
             raise
@@ -147,6 +154,6 @@ def bind_policy(request):
         raise ValueError('Invalid runtime policy handoff')
     value = {**request, 'handoff': {**handoff}}
     if 'runtime_policy' not in handoff:
-        value['handoff']['runtime_policy'] = current_policy(request['role'])
+        value['handoff']['runtime_policy'] = current_policy(request['role'], handoff.get('purpose'))
     validate_policy(value)
     return value

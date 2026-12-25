@@ -15,6 +15,7 @@ NEGATION_WINDOW = 16
 TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024
 CHECK_TIMEOUT_SECONDS = 180
 SUMMARY_LINES = 40
+OWN_BLOCK = 'Your last message claims the work is done'
 
 
 def claims_completion(message):
@@ -30,28 +31,32 @@ def _texts(content):
     return [block.get('text', '') for block in content if isinstance(block, dict) and block.get('type') == 'text']
 
 
-def last_assistant_message(event):
-    message = event.get('last_assistant_message')
-    if isinstance(message, str):
-        return message
+def _newest_entries(event):
     path = event.get('transcript_path')
     if not isinstance(path, str) or not path:
-        return ''
+        return
     try:
         with open(path, 'rb') as handle:
             handle.seek(0, os.SEEK_END)
             handle.seek(max(0, handle.tell() - TRANSCRIPT_TAIL_BYTES))
             lines = handle.read().decode('utf-8', 'replace').splitlines()
     except OSError:
-        return ''
-    texts = []
+        return
     for line in reversed(lines):
         try:
             entry = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(entry, dict) or entry.get('isSidechain'):
-            continue
+        if isinstance(entry, dict) and not entry.get('isSidechain'):
+            yield entry
+
+
+def last_assistant_message(event):
+    message = event.get('last_assistant_message')
+    if isinstance(message, str):
+        return message
+    texts = []
+    for entry in _newest_entries(event):
         if entry.get('type') == 'user':
             break
         if entry.get('type') == 'assistant':
@@ -59,23 +64,35 @@ def last_assistant_message(event):
     return '\n'.join(texts)
 
 
-def open_items(repo):
+def sent_back_by_another(event):
+    blocks = []
+    for entry in _newest_entries(event):
+        text = '\n'.join(_texts((entry.get('message') or {}).get('content'))) if entry.get('type') == 'user' else ''
+        if text.startswith('Stop hook feedback'):
+            blocks.append(text)
+        elif text and not entry.get('isMeta'):
+            break
+    return bool(blocks) and not any(OWN_BLOCK in text for text in blocks)
+
+
+def open_items(repo, session):
     env = {**os.environ, 'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8',
            'PYTHONPATH': os.pathsep.join(filter(None, [str(FRAMEWORK), *os.environ.get('PYTHONPATH', '').split(os.pathsep)]))}
     try:
-        done = subprocess.run([sys.executable, '-P', '-m', 'ase', '--repo', repo, 'task', 'open-items'], cwd=repo,
-                              capture_output=True, env=env, timeout=CHECK_TIMEOUT_SECONDS)
+        done = subprocess.run([sys.executable, '-P', '-m', 'ase', '--repo', repo, 'task', 'open-items',
+                               *(['--session', session] if session else [])],
+                              cwd=repo, capture_output=True, env=env, timeout=CHECK_TIMEOUT_SECONDS)
         result = json.loads(done.stdout.decode('utf-8'))
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         result = {'error': type(error).__name__}
     status = result.get('status') if isinstance(result, dict) else None
-    if status == 'READY':
+    if status == 'READY' or (session and status != 'NOT_READY'):
         return None
     if status != 'NOT_READY':
         detail = result.get('error') if isinstance(result, dict) else result
-        return ('Your last message claims the work is done, but `ase task open-items` could not check the managed tasks ('
+        return (OWN_BLOCK + ', but `ase task open-items` could not check the managed tasks ('
                 + str(detail)[:500] + '). Check them before calling the work done.')
-    return ('Your last message claims the work is done, but a managed task still has open items:\n'
+    return (OWN_BLOCK + ', but a managed task still has open items:\n'
             + '\n'.join(result.get('summary', [])[:SUMMARY_LINES])
             + '\nFinish them, or say plainly which are still open (a BLOCKED result as BLOCKED) instead of calling the '
               'work done.')
@@ -89,11 +106,11 @@ def main(argv=None):
         event = json.loads(sys.stdin.buffer.read().decode('utf-8-sig'))
     except (ValueError, AttributeError):
         return 0
-    if not isinstance(event, dict) or event.get('stop_hook_active'):
+    if not isinstance(event, dict) or (event.get('stop_hook_active') and not sent_back_by_another(event)):
         return 0
     if not claims_completion(last_assistant_message(event)):
         return 0
-    reason = open_items(args.repo)
+    reason = open_items(args.repo, event.get('session_id'))
     if reason:
         print(json.dumps({'decision': 'block', 'reason': reason}))
     return 0

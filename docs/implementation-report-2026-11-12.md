@@ -39,7 +39,7 @@
 
 Подробные доказательства, ограничения и итоговая модельная приёмка: [матрица валидации](universal-workflow-validation.md).
 
-Пакет: [отчёт сборки и проверки](../outputs/universal-workflow/resumed-20261112/packaging-validation-report.md). Wheel SHA-256: `ba76bdf6556bca5c17cdba9764a68da88b400dba7f040fc8ec9a5d8e97fc9ad1`. [Журнал для митинга](worklog/2026-11-12.md).
+Пакет: [отчёт сборки и проверки](../outputs/universal-workflow/resumed-20261112/packaging-validation-report.md). Wheel SHA-256: `ba76bdf6556bca5c17cdba9764a68da88b400dba7f040fc8ec9a5d8e97fc9ad1`. Журнал для митинга: `docs/worklog/2026-11-12.md` в репозитории фреймворка.
 
 ## Ограничения
 

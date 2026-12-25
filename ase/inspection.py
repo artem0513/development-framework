@@ -148,22 +148,23 @@ def _run(repo, args, check=True, input=None):
     repo = Path(repo).resolve(strict=True)
     env = _environment()
     base = _base(repo)
-    # Config inspection itself does not invoke filters. NUL framing preserves
-    # unusual subsection names without shell interpolation or line ambiguity.
-    filters = subprocess.run([*base, "config", "--null", "--name-only", "--get-regexp", r"^filter\."],
-                             stdin=subprocess.DEVNULL, capture_output=True, timeout=60, env=env, cwd=Path(__file__).resolve().parent)
-    if filters.returncode not in {0, 1}:
-        raise ValueError("Could not safely inspect repository filter configuration")
-    prefixes = set()
-    for key in filters.stdout.decode("utf-8", "strict").split("\0"):
-        if key.startswith("filter.") and "." in key[7:]:
-            prefix, suffix = key.rsplit(".", 1)
-            if suffix.lower() in {"clean", "smudge", "process", "required"}:
-                prefixes.add(prefix)
-    for prefix in sorted(prefixes):
-        for suffix in ("clean", "smudge", "process"):
-            base += ["-c", prefix + "." + suffix + "="]
-        base += ["-c", prefix + ".required=false"]
+    if args[0] in {"status", "diff"}:
+        # Config inspection itself does not invoke filters. NUL framing preserves
+        # unusual subsection names without shell interpolation or line ambiguity.
+        filters = subprocess.run([*base, "config", "--null", "--name-only", "--get-regexp", r"^filter\."],
+                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=60, env=env, cwd=Path(__file__).resolve().parent)
+        if filters.returncode not in {0, 1}:
+            raise ValueError("Could not safely inspect repository filter configuration")
+        prefixes = set()
+        for key in filters.stdout.decode("utf-8", "strict").split("\0"):
+            if key.startswith("filter.") and "." in key[7:]:
+                prefix, suffix = key.rsplit(".", 1)
+                if suffix.lower() in {"clean", "smudge", "process", "required"}:
+                    prefixes.add(prefix)
+        for prefix in sorted(prefixes):
+            for suffix in ("clean", "smudge", "process"):
+                base += ["-c", prefix + "." + suffix + "="]
+            base += ["-c", prefix + ".required=false"]
     command = list(args)
     if command[0] == "diff":
         command = ["diff", "--no-ext-diff", "--no-textconv", *command[1:]]

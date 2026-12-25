@@ -291,10 +291,12 @@ class LeadReviewTests(unittest.TestCase):
         ac = {'criteria': [{'id': 'RULE', 'expected': self.contract['acceptance'][0]['expected'], 'status': 'PASS',
             'evidence': ['ready'], 'method': 'protocol boundary double', 'limitations': [], 'missing_coverage': []}]}
         review = {'findings': [], 'summary': 'Protocol boundary double'}
+        implementation = {'edits': [], 'summary': 'Protocol boundary double'}
         fixture = self.base / 'role_fixture.py'
         fixture.write_text(transport.FIXTURE.replace("payload = {'verdict':'PASS'}",
             "payload = {'verdict':'PASS'}\nif '\"role\":\"ac\"' in input_text: payload = " + repr(ac) +
-            "\nelif '\"role\":\"review\"' in input_text: payload = " + repr(review)))
+            "\nelif '\"role\":\"review\"' in input_text: payload = " + repr(review) +
+            "\nelif '\"role\":\"implementation\"' in input_text: payload = " + repr(implementation)))
         trusted = self.base / 'trusted'; trusted.mkdir(exist_ok=True)
         runner = Runner({'executable': sys.executable, 'executable_args': [str(fixture), 'success', 'codex'],
             'trusted_cwd': str(trusted), 'protocol_only': True}, self.store.root / 'tasks/lead/sessions')
@@ -351,6 +353,146 @@ class LeadReviewTests(unittest.TestCase):
         self.assertEqual(proof['roles']['implementation'], receipt)
         self.assertEqual(ticket['handoff']['number'], 1)
         self.assertEqual(ticket['handoff']['base']['fingerprint'], proof['checks']['fingerprint'])
+
+    def finished_stage(self, controller):
+        from ase.discovery import discover_capabilities, record_discovery
+        record_discovery(self.store, 'lead', discover_capabilities(self.store.project, scope={'resources': ['guide.txt']},
+                                                                   backend_config={}), expected_revision=0)
+        self.implementation()
+        (self.root / 'guide.txt').write_text('The approved guide and a leftover', encoding='utf-8')
+        controller.check('lead', 'finish')
+        controller._capture_stage('lead', 'finish', controller.verify('lead', 'finish'))
+        return read_record(self.store.db, 'stage', 'lead:finish')['payload']['proof']
+
+    def test_a_clean_up_before_the_first_critique_is_verified_again_by_the_next_run(self):
+        controller = self.verifying_controller()
+        with self.independent_boundary():
+            proof = self.finished_stage(controller)
+            (self.root / 'guide.txt').write_text('The approved guide without it', encoding='utf-8')
+            with patch.object(controller, '_call', side_effect=AssertionError('no session may start')), \
+                    self.assertRaisesRegex(ValueError, '`ase task run lead`'):
+                controller.verify('lead')
+            with self.assertRaisesRegex(ValueError, 'evidence is missing or stale; `ase task run lead`'):
+                self.prepare()
+            controller.check('lead')
+            with self.assertRaisesRegex(ValueError, 'capture is stale; `ase task run lead`'):
+                self.prepare()
+            self.assertIn('`ase task run lead`', self.service.gate('lead')['next_action'])
+            result = controller.run('lead')
+            self.assertTrue(result.get('awaiting_lead_review'), result)
+            renewed = read_record(self.store.db, 'stage', 'lead:finish')['payload']['proof']
+            self.assertEqual(renewed['roles']['implementation'], proof['roles']['implementation'])
+            for role in ('ac', 'review'):
+                self.assertNotEqual(renewed['roles'][role]['execution_id'], proof['roles'][role]['execution_id'])
+                self.assertEqual(renewed['roles'][role]['bindings']['fingerprint'], result['fingerprint'])
+            with patch.object(controller, 'verify', side_effect=AssertionError('the renewed proof is current')):
+                self.assertTrue(controller.run('lead').get('awaiting_lead_review'))
+            ticket = self.prepare()
+        self.assertEqual(ticket['handoff']['base']['fingerprint'], result['fingerprint'])
+
+    def test_a_clean_up_that_fails_its_verification_keeps_the_old_proof(self):
+        controller = self.verifying_controller()
+        with self.independent_boundary():
+            proof = self.finished_stage(controller)
+            (self.root / 'guide.txt').write_text('The approved guide without its rule', encoding='utf-8')
+            rejected = {'status': 'REJECTED', 'blocked_reasons': [], **dict.fromkeys(('rejected_reasons', 'reasons'), ['P1: the rule is gone'])}
+            with patch.object(controller, 'verify', return_value=rejected):
+                result = controller.run('lead')
+            self.assertEqual((result['status'], result['rejected_reasons']), ('REJECTED', ['P1: the rule is gone']))
+            self.assertIn('`ase task resume lead`', result['next_action'])
+            self.assertEqual(self.tasks.snapshot('lead')['state'], 'BLOCKED')
+            self.assertEqual(read_record(self.store.db, 'stage', 'lead:finish')['payload']['proof'], proof)
+            self.assertEqual(self.service.changed_stage('lead'), 'finish')
+            controller._save('implementation', 'lead', {**proof['roles']['implementation'], 'execution_id': 'a later stage'})
+            self.assertIsNone(self.service.changed_stage('lead'))
+
+    def test_a_check_added_before_the_first_critique_is_captured_by_one_run(self):
+        controller = self.verifying_controller()
+        with self.independent_boundary():
+            self.finished_stage(controller)
+            task = self.tasks.snapshot('lead')
+            controller._save('cycle', 'lead:finish', {'phase': 'VERIFYING', **{key: task[key] for key in ('contract_hash', 'proposal_hash')}})
+            (self.root / 'guide.txt').write_text('The approved guide without it', encoding='utf-8')
+            plan = self.tasks.execution_plan('lead')
+            self.tasks.update_execution_plan('lead', {'checks': [*plan['checks'],
+                {'id': 'guide', 'kind': 'artifact', 'path': 'guide.txt'}]}, expected_revision=plan['revision'])
+            with patch.object(controller, '_call', side_effect=AssertionError('no session may start')), \
+                    self.assertRaisesRegex(ValueError, 'the checks.*`ase task run lead`'):
+                controller.verify('lead')
+            controller.check('lead')
+            with self.assertRaisesRegex(ValueError, 'capture is stale; `ase task run lead`'):
+                self.prepare()
+            started, request = [], controller._request
+            with patch.object(controller, '_request', side_effect=lambda task_id, role, *rest: started.append(role) or request(task_id, role, *rest)):
+                with patch.object(controller, 'verify', side_effect=OSError('the session was cut off')):
+                    self.assertEqual(controller.run('lead', resume=True)['status'], 'BLOCKED')
+                self.assertTrue(controller.run('lead', resume=True).get('awaiting_lead_review'))
+                self.assertTrue(controller.run('lead').get('awaiting_lead_review'))
+            self.assertEqual(started, ['implementation', 'ac', 'review'])
+            ticket = self.prepare()
+        self.assertEqual(ticket['handoff']['base']['plan_hash'], self.tasks.execution_plan('lead')['plan_hash'])
+
+    def test_a_current_exemption_lets_the_whole_verification_start_after_a_source_change(self):
+        task = self.tasks.snapshot('lead')
+        self.tasks.revise('lead', {**copy.deepcopy(task['contract']), 'risk': 'LOW'}, expected_revision=task['revision'])
+        self.approve('A mechanical wording change')
+        controller = self.verifying_controller()
+        with self.independent_boundary():
+            self.finished_stage(controller)
+            (self.root / 'guide.txt').write_text('The approved guide without it', encoding='utf-8')
+            controller.check('lead')
+            self.assertEqual(self.service.changed_stage('lead'), 'finish')
+            self.service.classify('lead', {'kind': 'trivial', 'reason': 'One word left the guide', 'evidence_ids': ['ready'],
+                'source_refs': ['guide.txt']}, thread_id=OWNER, expected_revision=self.service.snapshot('lead')['revision'])
+            with patch.object(controller, '_call', side_effect=RuntimeError('a session starts')), \
+                    self.assertRaisesRegex(RuntimeError, 'a session starts'):
+                controller.verify('lead')
+
+    def test_whole_verification_starts_no_session_while_the_critique_is_stale(self):
+        controller = self.verifying_controller()
+        with self.independent_boundary():
+            self.finished_stage(controller)
+            for reason in ('critique.s. pending', 'critique is stale'):
+                with patch.object(controller, '_call', side_effect=AssertionError('no session may start')), \
+                        self.assertRaisesRegex(ValueError, reason + '.*No session was started.*`ase lead-review prepare lead'):
+                    controller.verify('lead')
+                self.finish_three()
+                (self.root / 'guide.txt').write_text('The approved guide without it', encoding='utf-8')
+                controller.check('lead')
+
+    def test_a_high_risk_stage_pays_its_sessions_once_and_then_waits_for_the_owner(self):
+        task = self.tasks.snapshot('lead')
+        self.tasks.revise('lead', {**copy.deepcopy(task['contract']), 'risk': 'HIGH'}, expected_revision=task['revision'])
+        self.approve('A risky wording change')
+        controller, started = self.verifying_controller(), []
+        request = controller._request
+        from ase.discovery import discover_capabilities, record_discovery
+        record_discovery(self.store, 'lead', discover_capabilities(self.store.project, scope={'resources': ['guide.txt']},
+                                                                   backend_config={}), expected_revision=0)
+        with self.independent_boundary(), \
+                patch.object(controller, '_request', side_effect=lambda task_id, role, *rest: started.append(role) or request(task_id, role, *rest)):
+            for resume in (False, True):
+                result = controller.run('lead', resume=resume)
+                self.assertIn('`ase task approve-high-risk TASK --reason', str(result['blocked_reasons']))
+                self.assertEqual(started, ['implementation', 'ac', 'review'])
+            (self.root / 'guide.txt').write_text('The approved guide, clearer', encoding='utf-8')
+            self.assertNotEqual(controller.run('lead', resume=True)['status'], 'APPROVED')
+            self.assertEqual(started, ['implementation', 'ac', 'review', 'ac', 'review'])
+            verdict = read_record(self.store.db, 'gate', 'lead:finish')['payload']
+            controller._save('high_risk_approval', 'lead', {key: verdict[key] for key in ('fingerprint', 'contract_hash')})
+            self.assertTrue(controller.run('lead', resume=True).get('awaiting_lead_review'))
+            self.assertEqual(len(started), 5)
+
+    def test_whole_verification_starts_no_session_while_a_stage_waits_for_the_current_contract(self):
+        controller = self.verifying_controller()
+        with self.independent_boundary():
+            self.finished_stage(controller)
+            contract = {**self.contract, 'request': self.contract['request'] + '; keep its title'}
+            self.tasks.revise('lead', contract, expected_revision=self.tasks.snapshot('lead')['revision'])
+            self.approve('The title stays')
+            with patch.object(controller, '_call', side_effect=AssertionError('no session may start')), \
+                    self.assertRaisesRegex(ValueError, 'current contract: stage finish.*`ase task run lead`'):
+                controller.verify('lead')
 
     def test_rechecked_receipt_cannot_borrow_another_stage_implementation(self):
         from unittest.mock import patch

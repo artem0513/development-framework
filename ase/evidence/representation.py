@@ -17,7 +17,7 @@ import re
 from pathlib import PurePosixPath
 
 from ..ci_check import TEST_PATH
-from ..protocol import lossless_transport
+from ..protocol import canonical, lossless_transport
 from ..state import encode, hash_value
 
 MODES = ("full_bodies", "diff_context")
@@ -213,6 +213,10 @@ def size_breakdown(files, changed, max_bytes):
             + str(sum(sizes.values()) - own - sum(context.values())) + ".")
 
 
+def _own_paths(changed):
+    return {prefix + path for path in changed for prefix in ("", BEFORE_PREFIX, DIFF_PREFIX)}
+
+
 def changed_sizes(files, changed):
     """UTF-8 bytes each changed path contributes to a packet (body, before version, diff), before any representation."""
     sizes = {}
@@ -248,6 +252,13 @@ def propose_parts(sizes, budget):
     return [{"id": "p" + str(index + 1).zfill(2), "resources": resources} for index, resources in enumerate(result)]
 
 
+def other_files_advice(files, skipped=()):
+    size, path = max((len(row["content"].encode()), row["path"]) for row in files if row["path"] not in skipped)
+    return ("The files beside the changed ones fill the packet, so a split or another form of the changed files cannot help. "
+            "The largest is " + path + " with " + str(size) + " bytes"
+            + (": this check must print less. A changed command needs a revised task." if path.startswith("_ase_context/logs/") else "."))
+
+
 def overflow_advice(contract, files, sizes, max_bytes, total, *, required_context=()):
     """What the owner can approve when a review packet does not fit; never applied automatically."""
     declared = policy(contract)
@@ -256,6 +267,10 @@ def overflow_advice(contract, files, sizes, max_bytes, total, *, required_contex
                        if required_context and lossless_transport(contract) else None)
     if required_context and sum(changed_sizes(files, required_context).values()) >= max_bytes:
         return lossless_advice or "Required context files alone fill the packet limit. Splitting changed files cannot help."
+    from_changes = {*_own_paths(sizes), WHOLE_DIFF_PATH, MANIFEST_PATH, "_ase_context/change_impact.json", "_ase_context/source_changes.json"}
+    fixed = total - sum(len(canonical(row)) for row in files if row["path"] in from_changes)
+    if fixed >= max_bytes and not lossless_transport(contract):
+        return other_files_advice(files, from_changes)
     if parts(contract):
         return ("Review parts are already approved and this packet still does not fit (changed tests stay in "
                 "whole-task packets); approve fewer context_lines or split the task instead.")
@@ -269,7 +284,10 @@ def overflow_advice(contract, files, sizes, max_bytes, total, *, required_contex
     sizes = {path: 0 if path in required_context else current[path] or sizes[path] for path in sizes}
     budget = int(max_bytes * PART_BUDGET_SHARE) - (total - movable)
     if budget <= 0:
-        return lossless_advice or "The context files alone exceed the packet limit. A split of changed files cannot help."
+        own = _own_paths(sizes)
+        made, others = (sum(len(row["content"].encode()) for row in files if row["path"] not in own
+                            and (row["path"] in from_changes) == wanted) for wanted in (True, False))
+        return lossless_advice or other_files_advice(files, from_changes if others > made else own)
     proposal = propose_parts(sizes, budget)
     if len(proposal) > MAX_PARTS:
         return ("Even a split into " + str(MAX_PARTS) + " parts does not fit; approve fewer context_lines or split "

@@ -20,8 +20,6 @@ ROOT = Path(__file__).resolve().parents[1]
 # A launcher run takes seconds; the timeout bounds the launcher process itself.
 LAUNCHER_TIMEOUT_SECONDS = 120
 CLEAN_COMMIT_CHECK = "installed from a clean framework commit"
-# A dirty source cannot vouch for what it installed, so its source checks are unavailable too.
-DIRTY_SOURCE_CHECKS = [CLEAN_COMMIT_CHECK, "review-quality fixture tests pass", "public-content generic checks pass"]
 
 
 def assert_installed(case, result):
@@ -32,8 +30,7 @@ def assert_installed(case, result):
     if result.returncode == 2:
         doctor = json.loads(result.stdout).get("doctor") or {}
         open_checks = [check["name"] for check in doctor.get("checks", []) if check["status"] != "PASS"]
-        # Tests-only edits leave the installed files clean: then only the source checks stay open.
-        if doctor.get("status") == "UNVERIFIED" and open_checks and set(open_checks) <= set(DIRTY_SOURCE_CHECKS):
+        if doctor.get("status") == "UNVERIFIED" and open_checks == [CLEAN_COMMIT_CHECK]:
             return
     case.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -82,7 +79,7 @@ class SystemTests(unittest.TestCase):
                           "kind": "test", "required": True, "parser": "unittest"}],
             "scope": {"resources": ["app.py", "test_app.py"], "effects": []},
             "stages": [{"id": "verify", "acceptance_ids": ["AC1"]}],
-            "intent": {'problem': 'Fixture problem: a user sees the old behaviour through the tested entry point.', 'requirements': [{'id': 'R1', 'text': 'Fixture requirement.'}], 'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files'], 'trace': {'path': ['fixture.py:1 Fixture step from the tested entry point.'], 'entry_points': {'query': ['Fixture entry point'], 'places': []}, 'consumers': {'query': ['Fixture consumer'], 'places': []}, 'unverified': []}},
+            "intent": {'problem': 'Fixture problem: a user sees the old behaviour through the tested entry point.', 'pattern': 'fixture -> none found: the fixture repository holds no such code', 'requirements': [{'id': 'R1', 'text': 'Fixture requirement.'}], 'unchanged': ['access', 'visibility', 'order', 'messages', 'signatures', 'shared_files'], 'trace': {'path': ['fixture.py:1 Fixture step from the tested entry point.'], 'entry_points': {'query': ['Fixture entry point'], 'places': []}, 'consumers': {'query': ['Fixture consumer'], 'places': []}, 'unverified': []}},
         }
         source = self.base / "task.json"
         source.write_text(json.dumps(contract), encoding="utf-8")
@@ -381,6 +378,7 @@ class SystemTests(unittest.TestCase):
         contract.update(schema_version=2, profile="software", scope={"resources": ["test_launcher_env.py"], "effects": []},
                         evidence=contract.pop("commands"), stages=[{"id": "verify", "acceptance_ids": ["AC1"]}],
                         intent={"problem": "Fixture problem: a child process sees the caller's home through the launcher.",
+                                "pattern": "child environment -> none found: the fixture repository holds one test file",
                                 "requirements": [{"id": "R1", "text": "Fixture requirement."}],
                                 "unchanged": ["access", "visibility", "order", "messages", "signatures", "shared_files"],
                                 "trace": {"path": ["test_launcher_env.py:2 the test class the launcher runs"],

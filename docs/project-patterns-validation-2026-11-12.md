@@ -27,7 +27,7 @@ Local raw evidence is intentionally ignored by Git: [behavior observations](../o
 
 ## Primary sources checked
 
-The [design and research notes](superpowers/specs/2026-11-12-project-patterns-design.md) connect the user's requirements to [OpenAI's prior-art/reuse guidance](https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide), [Anthropic's focused current-code search](https://claude.com/resources/articles/how-claude-code-works-in-large-codebases-best-practices-and-where-to-start), [Claude's legacy-pattern and instruction guidance](https://code.claude.com/docs/en/best-practices) and [GitHub's repository/path-specific instructions](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/add-custom-instructions/add-repository-instructions). The exact opt-out and outcome record are this framework's design for the user's stated preferences.
+The design and research notes (`docs/superpowers/specs/2026-11-12-project-patterns-design.md` in the framework repository) connect the user's requirements to [OpenAI's prior-art/reuse guidance](https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide), [Anthropic's focused current-code search](https://claude.com/resources/articles/how-claude-code-works-in-large-codebases-best-practices-and-where-to-start), [Claude's legacy-pattern and instruction guidance](https://code.claude.com/docs/en/best-practices) and [GitHub's repository/path-specific instructions](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/add-custom-instructions/add-repository-instructions). The exact opt-out and outcome record are this framework's design for the user's stated preferences.
 
 ## Subsequent delivery on the same date
 
