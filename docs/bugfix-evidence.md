@@ -77,11 +77,3 @@ The confirmed plan is pinned at reservation and revalidated at actual candidate
 process launch. Withdrawal blocks launch; the short writer transaction is not
 held while waiting for the model. A late denied launch preserves its durable
 reserved intent for reconciliation instead of risking replay.
-
-`scripts/check_native_bugfix_evidence.py --consumer <capture> --cases <capture>`
-provides an ordinary mapped check for this repository's disposable native test
-fixture and advisory batch. It verifies authentic current captures and emits
-complete case outputs for independent interpretation; it does not launch models
-or grade advisory decisions. It preserves captured data and rejects unavailable,
-stale or protocol-only evidence. Packet decisions remain distinct from actual
-consumer execution.

@@ -14,7 +14,6 @@ import stat
 import base64
 import codecs
 import hashlib
-import copy
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -1024,118 +1023,6 @@ def install(home: Path, skill_home: Path = None, *, project: Path = None, global
     return result
 
 
-def register_verifier(*args, **kwargs):
-    raise SystemExit('--register-verifier is deprecated: ASE uses local CLI adapters. '
-                     'No configuration was changed. Review an explicit MCP cleanup preview separately.')
-
-
-def _table_spans(text):
-    """Find real TOML table headers; quoted/multiline string contents are ignored."""
-    tokens, headers = _toml_tokens(text), []
-    index = 0
-    while index < len(tokens):
-        kind, start, end = tokens[index]
-        if kind == '\n':
-            index += 1
-            continue
-        if kind == '[':
-            width = 2 if tokens[index + 1][0] == '[' else 1
-            close = index + width
-            while close < len(tokens) and tokens[close][0] != ']':
-                close += 1
-            key = _toml_key(text[tokens[index + width][1]:tokens[close][1]].strip())
-            headers.append((key, text.rfind('\n', 0, start) + 1))
-            index = close + width
-        else:
-            equal = index
-            while tokens[equal][0] != '=':
-                equal += 1
-            index = _toml_value_end(tokens, equal + 1)
-    return [(key, start, headers[index + 1][1] if index + 1 < len(headers) else len(text))
-            for index, (key, start) in enumerate(headers)]
-
-
-def plan_mcp_cleanup(config_path: Path) -> dict:
-    """Preview only the historical ASE registration, preserving unrelated bytes."""
-    path = Path(config_path).expanduser().absolute()
-    root = path.parent.resolve()
-    path = _safe_destination(root, root / path.name)
-    before = path.read_bytes() if path.exists() else b''
-    text = before.decode('utf-8')
-    parsed = tomllib.loads(text)
-    entry = parsed.get('mcp_servers', {}).get('autonomous_se')
-    owned = []
-    if entry is not None:
-        arguments = entry.get('args', []) if isinstance(entry, dict) else []
-        runtime = str(entry.get('env', {}).get('PYTHONPATH', '')).replace('\\', '/').rstrip('/') if isinstance(entry, dict) else ''
-        module = any(arguments[index:index + 2] == ['-m', 'ase.host'] for index in range(len(arguments)))
-        if not module or not runtime.endswith('/autonomous-se/runtime'):
-            raise ValueError('Cannot establish ownership of autonomous_se MCP registration')
-        for key, start, end in _table_spans(text):
-            if key[:2] != ('mcp_servers', 'autonomous_se'):
-                continue
-            # Comments between tables are user text, not registration syntax.
-            lines = text[start:end].splitlines(keepends=True)
-            while lines and (not lines[-1].strip() or lines[-1].lstrip().startswith('#')):
-                end -= len(lines.pop())
-            owned.append((start, end))
-        if not owned:
-            raise ValueError('Owned registration uses an unsupported inline shape; no changes made')
-    updated = text
-    for start, end in reversed(owned):
-        updated = updated[:start] + updated[end:]
-    expected = copy.deepcopy(parsed)
-    if entry is not None:
-        del expected['mcp_servers']['autonomous_se']
-        if not expected['mcp_servers']:
-            del expected['mcp_servers']
-    actual = tomllib.loads(updated)
-    if actual.get('mcp_servers') == {}:
-        actual.pop('mcp_servers')
-    if actual != expected:
-        raise ValueError('MCP cleanup would modify unrelated settings')
-    stamp = _stamp()
-    backup = root / 'backups/autonomous-se' / stamp / 'config.before-mcp-cleanup.toml'
-    if owned:
-        _safe_destination(root, backup)
-    manifest = {'kind': 'mcp-cleanup', 'manifest_version': 1, 'config_path': str(path),
-                'before_sha256': _sha(before) if path.exists() else None,
-                'owned_entry': 'autonomous_se' if owned else None,
-                'owned_blocks': [text[start:end] for start, end in owned],
-                'changed': bool(owned), 'backup': str(backup) if owned else None,
-                'content_base64': base64.b64encode(updated.encode('utf-8')).decode('ascii'),
-                'sha256': _sha(updated.encode('utf-8'))}
-    manifest['manifest_sha256'] = _manifest_hash(manifest)
-    return manifest
-
-
-def apply_mcp_cleanup(manifest: dict, *, authorization_ref: str) -> dict:
-    if not isinstance(authorization_ref, str) or not authorization_ref.strip():
-        raise ValueError('Explicit migration authorization reference is required')
-    if manifest.get('kind') != 'mcp-cleanup' or manifest.get('manifest_version') != 1:
-        raise ValueError('Unsupported cleanup manifest')
-    if manifest.get('manifest_sha256') != _manifest_hash(manifest):
-        raise ValueError('Manifest digest mismatch')
-    path = Path(manifest['config_path'])
-    _safe_destination(path.parent, path)
-    current = plan_mcp_cleanup(path)
-    for key in ('before_sha256', 'sha256', 'owned_blocks', 'owned_entry', 'changed', 'content_base64'):
-        if current[key] != manifest[key]:
-            raise ValueError('Stale cleanup preview; config changed')
-    if manifest['changed']:
-        backup = _safe_destination(path.parent, Path(manifest['backup']))
-        if not backup.is_relative_to(path.parent / 'backups/autonomous-se') or backup.exists():
-            raise ValueError('Invalid or occupied cleanup backup destination')
-        data = base64.b64decode(manifest['content_base64'], validate=True)
-        if _sha(data) != manifest['sha256']:
-            raise ValueError('Cleanup content hash mismatch')
-        backup.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, backup)
-        path.write_bytes(data)
-    return {'changed': manifest['changed'], 'config_path': str(path), 'backup': manifest['backup'],
-            'authorization_ref': authorization_ref.strip()}
-
-
 def read_manifest(path):
     """Read a reviewed JSON manifest; PowerShell 5.1 `>` writes UTF-16LE with a BOM."""
     data = Path(path).read_bytes()
@@ -1162,8 +1049,7 @@ def main(argv=None):
     mode.add_argument('--project', type=Path, help='Explicitly activate one project/workspace')
     mode.add_argument('--runtime-only', action='store_true', help='Prepare shared tooling without routing')
     mode.add_argument('--global', dest='global_install', action='store_true', help='Explicit legacy Codex global activation')
-    mode.add_argument('--cleanup-mcp', type=Path, metavar='CONFIG', help='Preview only the owned historical MCP entry')
-    mode.add_argument('--apply-manifest', type=Path, help='Apply a previously reviewed install/cleanup JSON manifest')
+    mode.add_argument('--apply-manifest', type=Path, help='Apply a previously reviewed install JSON manifest')
     parser.add_argument('--target', action='append', choices=TARGETS, help='Backend target; repeat for multiple backends')
     parser.add_argument('--project-local', action='store_true', help='Keep runtime/config/private state in the selected project')
     parser.add_argument('--timezone', help='Reporting timezone: local (default for new projects) or an IANA name')
@@ -1171,31 +1057,20 @@ def main(argv=None):
     parser.add_argument('--home', type=Path, help='Shared tooling destination; local mode only accepts project/.devframework')
     parser.add_argument('--skills', type=Path, help='Legacy global destination; requires --global')
     parser.add_argument('--preview', action='store_true', help='Print manifest without changing files')
-    parser.add_argument('--authorization-ref', help='Explicit user authorization source for MCP cleanup')
-    parser.add_argument('--register-verifier', action='store_true', help='Deprecated; always fails without writing')
-    parser.add_argument('--root', action='append', type=Path, default=[], help=argparse.SUPPRESS)
-    parser.add_argument('--state-home', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.project_local and not args.project:
         parser.error('--project-local requires --project')
     if args.timezone is not None and not args.project_local:
         parser.error('--timezone requires --project-local')
-    if args.register_verifier:
-        parser.error('--register-verifier is deprecated; no files or configuration were changed. Use local CLI adapters.')
     if args.apply_manifest:
         try:
             manifest = read_manifest(args.apply_manifest)
         except (OSError, ValueError) as error:
             parser.error('--apply-manifest ' + str(args.apply_manifest) + ': ' + str(error))
-        if manifest.get('kind') == 'mcp-cleanup':
-            result = apply_mcp_cleanup(manifest, authorization_ref=args.authorization_ref)
-        else:
-            previous = installed_commit(manifest)
-            result = apply_install(manifest)
-            result['doctor'] = post_update_check(manifest, previous)
-            result['update_status'] = result['doctor']['status']
-    elif args.cleanup_mcp:
-        result = plan_mcp_cleanup(args.cleanup_mcp)
+        previous = installed_commit(manifest)
+        result = apply_install(manifest)
+        result['doctor'] = post_update_check(manifest, previous)
+        result['update_status'] = result['doctor']['status']
     else:
         if not (args.project or args.runtime_only or args.global_install):
             parser.error('Select --project, --runtime-only or explicit legacy --global')

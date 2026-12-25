@@ -93,6 +93,3 @@ The catalogue is in `ase/modules.py`. It assigns every runtime Python file and e
 Test design combines instruction-driven test creation with executable plan/adequacy validation. Test execution remains separate. Nothing in the catalogue grants model access, starts a worker, records an independent verdict or bypasses the original evidence gate.
 
 The test-design module also binds cited test cases to actual successful execution.
-Its native integration evidence can be checked with
-`scripts/check_native_bugfix_evidence.py`; this ordinary validator retains raw
-advisory outputs and leaves semantic judgment to independent review.

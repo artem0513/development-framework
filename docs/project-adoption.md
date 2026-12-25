@@ -35,17 +35,7 @@ Configure project registration (new projects default to current-PC local reporti
 
 ## Historical MCP registration
 
-The framework no longer registers or requires its own MCP transport. `--register-verifier` is deprecated and fails before all writes, including when combined with an installation mode. Old registrations remain untouched until separately authorized cleanup:
-
-```powershell
-python scripts/install.py --cleanup-mcp D:/explicit/provider/config.toml > cleanup-manifest.json
-# Only after explicit authorization to migrate that installation:
-python scripts/install.py --apply-manifest cleanup-manifest.json --authorization-ref user-message-reference
-```
-
-The read-only preview identifies only the historical `autonomous_se` registration matching the ASE host module/runtime signature and exact table blocks, plus the config hash and backup. An unrecognized same-name server or unsupported inline shape is refused. Apply requires a nonempty observed authorization reference, rejects stale configuration, saves the original and removes only that owned server subtree. Other MCP servers, auth, hooks, permissions, models and user comments/settings are preserved. The reference is local accounting, not cryptographic proof of consent. No cleanup is implicit in install/reinstall.
-
-[ADR 004](ADR-004.md) supersedes the active MCP design; [ADR 002](ADR-002.md) preserves its historical context. Removing active host code does not authorize touching user registrations.
+The framework needs no MCP server ([ADR 004](ADR-004.md)). A Codex configuration from the time before that can still hold `[mcp_servers.autonomous_se]` tables that start `ase.host`: they point to code that no longer exists; delete those tables by hand after the owner agrees.
 
 ## Optional vendor skills
 
@@ -79,4 +69,4 @@ inventory through authorized repository access.
 
 ## Obsolete files after an update
 
-Reinstallation removes the runtime, skill and role files that the recorded installation owned and the new version no longer has, and backs them up. A file changed since that install and a file the record does not name stay; plan their cleanup separately. Active launchers, user databases and existing MCP registrations remain unchanged until migration is explicitly authorized. The deprecated registration flag still fails without writing, and unrelated integrations such as `node_repl` are preserved.
+Reinstallation removes the runtime, skill and role files that the recorded installation owned and the new version no longer has, and backs them up. A file changed since that install and a file the record does not name stay; plan their cleanup separately. Active launchers, user databases, existing MCP registrations and unrelated integrations such as `node_repl` remain unchanged.

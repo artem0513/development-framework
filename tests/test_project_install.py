@@ -439,24 +439,6 @@ class ProjectInstallationTests(unittest.TestCase):
             for link in re.findall(r"\]\(([^)#:]+)", path.read_text(encoding="utf-8")):
                 self.assertNotIn(("docs", link.split("/")[0]) if "/" in link else None, installer.NOT_INSTALLED, path.name + ": " + link)
 
-    def test_deprecated_verifier_registration_does_not_call_installer_or_register(self):
-        with patch.object(installer, "install") as install, patch.object(installer, "register_verifier") as register, \
-             contextlib.redirect_stderr(io.StringIO()) as output, self.assertRaises(SystemExit) as error:
-            installer.main(["--home", str(self.home), "--register-verifier", "--root", str(self.project)])
-        self.assertEqual(error.exception.code, 2)
-        self.assertIn("deprecated", output.getvalue())
-        install.assert_not_called()
-        register.assert_not_called()
-
-    def test_missing_verifier_runtime_is_reported_without_registration_or_config_change(self):
-        before = self.config.read_bytes()
-        with patch.object(installer.shutil, "which", return_value=sys.executable), \
-             patch.object(installer.subprocess, "run") as process, self.assertRaises(SystemExit) as error:
-            installer.register_verifier(self.home, [self.project], self.base / "state")
-        self.assertIn("deprecated", str(error.exception))
-        process.assert_not_called()
-        self.assertEqual(self.config.read_bytes(), before)
-
     def test_project_skill_path_with_spaces_and_quotes_is_valid_toml(self):
         project = self.base / 'project "quoted"' if os.name != "nt" else self.base / "project 'quoted'"
         project.mkdir()

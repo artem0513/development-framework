@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import tomllib
 import unittest
@@ -284,76 +283,6 @@ class PortableInstallTests(unittest.TestCase):
                 self.assertFalse((home / '.claude').exists())
                 self.assertFalse((home / '.github').exists())
         self.assertEqual(snapshot(self.project), before)
-
-    def test_deprecated_registration_is_explicit_error_without_writes(self):
-        before = snapshot(self.base)
-        command = [sys.executable, str(ROOT / "scripts/install.py"), "--runtime-only", "--home", str(self.home),
-                   "--register-verifier", "--root", str(self.project)]
-        result = subprocess.run(command, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("deprecated", result.stderr)
-        self.assertEqual(snapshot(self.base), before)
-
-
-class ManagedMcpCleanupTests(unittest.TestCase):
-    def test_managed_mcp_cleanup_requires_explicit_authorization(self):
-        self.assertTrue(callable(getattr(installer, "plan_mcp_cleanup", None)),
-                        "Existing registration cleanup needs an explicit preview")
-        with tempfile.TemporaryDirectory(prefix="ase-cleanup-") as temp:
-            home = Path(temp)
-            config = home / "config.toml"
-            original = ('# personal settings\nmodel="keep"\n[permissions]\nmode="prompt"\n'
-                        '[mcp_servers.other]\ncommand="keep-tool"\n'
-                        '[mcp_servers.autonomous_se]\ncommand="python"\nargs=["-P","-m","ase.host","--root","D:/project"]\n'
-                        '[mcp_servers.autonomous_se.env]\nPYTHONPATH="D:/tooling/autonomous-se/runtime"\n'
-                        '[mcp_servers.autonomous_se.tools.verification_start]\napproval_mode="approve"\n'
-                        '[hooks]\nvalue="keep-hook"\n[auth]\nmethod="preserve"\n')
-            config.write_text(original)
-            before = snapshot(home)
-            manifest = installer.plan_mcp_cleanup(config)
-            self.assertEqual(snapshot(home), before)
-            self.assertEqual(manifest["owned_entry"], "autonomous_se")
-            with self.assertRaisesRegex(ValueError, "authorization"):
-                installer.apply_mcp_cleanup(manifest, authorization_ref=" ")
-            self.assertEqual(snapshot(home), before)
-            result = installer.apply_mcp_cleanup(json.loads(json.dumps(manifest)), authorization_ref="user:explicit-migration")
-            expected = tomllib.loads(original)
-            del expected["mcp_servers"]["autonomous_se"]
-            self.assertEqual(tomllib.loads(config.read_text()), expected)
-            self.assertIn("# personal settings", config.read_text())
-            self.assertEqual(Path(result["backup"]).read_text(), original)
-            self.assertEqual(result["authorization_ref"], "user:explicit-migration")
-            self.assertFalse(installer.plan_mcp_cleanup(config)["changed"])
-
-    def test_cleanup_rejects_unowned_registration_and_stale_preview(self):
-        self.assertTrue(callable(getattr(installer, "plan_mcp_cleanup", None)))
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "config.toml"
-            path.write_text('[mcp_servers.autonomous_se]\ncommand="someone-elses-tool"\n')
-            before = path.read_bytes()
-            with self.assertRaisesRegex(ValueError, "owned|ownership"):
-                installer.plan_mcp_cleanup(path)
-            self.assertEqual(path.read_bytes(), before)
-
-    def test_cleanup_preserves_comments_multiline_values_and_rejects_stale_config(self):
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / 'config.toml'
-            original = ('# user note\n[mcp_servers."autonomous_se"]\ncommand="python"\n'
-                        'args = [\n"-P",\n"-m",\n"ase.host",\n]\n'
-                        'env={PYTHONPATH="D:/home/autonomous-se/runtime"}\n'
-                        '\n# keep this unrelated comment\n[other]\n'
-                        'date=2026-11-12\ntext="""\n[mcp_servers.autonomous_se]\nnot_a_header\n"""\n')
-            path.write_text(original)
-            manifest = installer.plan_mcp_cleanup(path)
-            path.write_text(original + '# concurrent edit\n')
-            before = snapshot(path.parent)
-            with self.assertRaisesRegex(ValueError, 'Stale|changed'):
-                installer.apply_mcp_cleanup(manifest, authorization_ref='user:migrate')
-            self.assertEqual(snapshot(path.parent), before)
-            manifest = installer.plan_mcp_cleanup(path)
-            installer.apply_mcp_cleanup(manifest, authorization_ref='user:migrate')
-            self.assertIn('# keep this unrelated comment', path.read_text())
-            self.assertIn('not_a_header', path.read_text())
 
 
 class VendorPackageTests(unittest.TestCase):

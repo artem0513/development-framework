@@ -44,6 +44,15 @@ class ReasoningEvaluationCaptureTests(unittest.TestCase):
         self.assertEqual(actual['sha256'], sha256(actual['content'].encode('utf-8')))
         self.assertEqual(source['packet_text_sha256'], actual['sha256'])
         self.assertEqual(manifest['request_sha256'], sha256(canonical(request)))
+        self.assertEqual(request['bindings']['source_packet_sha256'], sha256(canonical(request['source_packet'])))
+
+    def test_capture_hands_over_the_work_items_and_saves_what_it_sends(self):
+        request = evaluation.capture(self.args)
+        cases = json.loads(self.cases.read_text(encoding='utf-8'))['cases']
+        item = request['source_packet']['files'][-1]
+        self.assertEqual((item['path'], json.loads(item['content'])), ('evaluation/work-items.json', cases))
+        self.assertEqual(json.loads((self.args.output / 'cases.json').read_bytes()), cases)
+        self.assertEqual(json.loads((self.args.output / 'request-template.json').read_bytes()), request)
 
     def test_existing_capture_is_not_overwritten(self):
         evaluation.capture(self.args)
