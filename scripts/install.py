@@ -475,7 +475,8 @@ HELPER_RULE = ('Each new domain conversion or magic value (date/code formats, un
                'uses an existing helper or constant, goes into the existing helper class of its domain, or becomes a named '
                'constant with a reason; self-checks, reviews and cleanup passes check every one, not only duplicates. A plain '
                'internal status or kind value that sibling checks already compare inline, with no constant or helper '
-               'for it, stays inline (never a conversion or an external-system code or number). '
+               'for it, stays inline (never a conversion or an external-system code or number), unless the other values '
+               'of its set are constants: then the missing one joins them. '
                'When asked whether something exists, search first and answer with the fact. ')
 
 

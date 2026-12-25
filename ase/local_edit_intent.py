@@ -48,7 +48,7 @@ def _capture(controller, task, stage, progress, receipt, schema):
             or logical_path(request['project']['root']) != logical_path(controller.store.repo)
             or verified['result'].get('status') != 'COMPLETE'):
         raise ValueError('Local edit capture differs from admitted candidate/stage/project')
-    return verified['result']['payload']['edits']
+    return verified['result']['payload']
 
 
 def _guard(controller, task, plan):
@@ -101,7 +101,7 @@ def prepare_local_edits(controller, task, stage, progress, receipt, authority, p
         _authority(controller, task, stage, authority, prerequisite_binding)
         if progress.get('candidate_authority') != authority:
             raise ValueError('Candidate original authority is unavailable')
-        edits = _capture(controller, task, stage, progress, receipt, schema)
+        edits = _capture(controller, task, stage, progress, receipt, schema)['edits']
         source = source_snapshot(store, task['contract'], task_id=task['task_id'])
         if source['fingerprint'] != receipt['bindings']['fingerprint']:
             raise ValueError('Candidate inputs changed before local edit admission')
@@ -166,9 +166,9 @@ def _validated_intent(controller, task, stage, progress, resolve_target, schema,
     receipt = _read_receipt(controller, task, value['receipt_ref'])
     if hash_value(receipt) != value['receipt_sha256']:
         raise ValueError('Local edit receipt identity differs')
-    edits = _capture(controller, task, stage, progress, receipt, schema)
-    inspect_plan(store.repo, stage['scope'], edits, value['file_plan'], resolve_target)
-    return record, value, edits
+    payload = _capture(controller, task, stage, progress, receipt, schema)
+    inspect_plan(store.repo, stage['scope'], payload['edits'], value['file_plan'], resolve_target)
+    return record, value, payload
 
 
 @contextmanager
@@ -210,13 +210,14 @@ def finish_local_edits(controller, task, stage, progress, prerequisite_binding, 
     store = controller.store
     key = progress.get('local_edit_application_id')
     with transaction(store.db):
-        record, value, edits = _validated_intent(controller, task, stage, progress, resolve_target,
+        record, value, payload = _validated_intent(controller, task, stage, progress, resolve_target,
             schema, require_applied=require_applied)
         _authority(controller, task, stage, value['identity']['authority'], prerequisite_binding)
         if _guard(controller, task, value['file_plan']) != value['source_guard']:
             raise ValueError('Unrelated source or runtime changed during local edit recovery')
         if value['state'] != 'APPLIED':
-            apply_function(store.repo, stage['scope'], edits, application=value['file_plan'])
+            apply_function(store.repo, stage['scope'], payload['edits'], application=value['file_plan'])
+        from .core import redact
         from .edit_application import _file_state
         for entry in value['file_plan']['edits']:
             path = resolve_target(store.repo.resolve(), entry['path'])
@@ -226,7 +227,8 @@ def finish_local_edits(controller, task, stage, progress, prerequisite_binding, 
             value = {**value, 'state': 'APPLIED', 'applied_at': now()}
             write_record(store.db, KIND, key, value, expected_revision=record['revision'])
             append_event(store.db, key + ':local-edit-applied', 'local_edit_applied', task['task_id'],
-                {'candidate_id': key, 'intent_sha256': value['intent_sha256']})
+                {'candidate_id': key, 'intent_sha256': value['intent_sha256'], 'summary': redact(payload['summary'])[:500],
+                 'paths': [entry['path'] for entry in value['file_plan']['edits'] if entry['before_sha256'] != entry['after_sha256']]})
         progress = {**progress, 'phase': 'CHECKING',
             'fingerprint': source_snapshot(store, task['contract'], task_id=task['task_id'])['fingerprint']}
         progress.pop('read_only_recovery', None)

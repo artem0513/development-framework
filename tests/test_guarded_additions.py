@@ -222,6 +222,39 @@ else: payload = {'findings': [], 'summary': 'Protocol fixture'}'''), encoding='u
         self.assertEqual(self.tasks.snapshot('task')['proposal_hash'], approved['proposal_hash'])
         self.assertEqual(self.tasks.snapshot('task')['approved_stage_ids'], ['fix'])
         execute.assert_called_once()
+        self.assertNotIn('implementation session changed', blocked['next_action'])
+        self.assertIn('implementation session changed ' + routine + ', ' + MANIFEST + ': Local protocol fixture',
+                      result['next_action'])
+
+    def names_its_edits_and_orders_nothing(self, result, following):
+        changed = 'implementation session changed src/Fix.cs: Local protocol fixture. '
+        self.assertIn(changed + following, result['next_action'])
+
+    def test_a_stopped_run_names_its_own_edits_and_orders_no_more_work(self):
+        self.authorize()
+        controller = self.candidate_runner([self.candidate_edit('src/Fix.cs', 'internal class Fixed {}')])
+        with patch.object(controller, 'execute_actions',
+                          side_effect=lambda *_, **__: controller.request_stop('task', reason='The owner stopped it')):
+            result = controller.run('task')
+        self.assertEqual(result['closure']['finish_reason'], 'paused')
+        self.names_its_edits_and_orders_nothing(result, 'A stop was requested')
+
+    def test_the_run_after_a_killed_one_names_its_edits_and_a_verified_run_keeps_the_finish_command(self):
+        self.authorize()
+        controller = self.candidate_runner([self.candidate_edit('src/Fix.cs', 'internal class Fixed {}')])
+        with patch.object(controller, 'execute_actions', side_effect=SystemExit), self.assertRaises(SystemExit):
+            controller.run('task')
+        controller._save('active_workflow', 'task', None)
+        task = self.tasks.snapshot('task')
+        gate = {'status': 'APPROVED', 'contract_hash': task['contract_hash'],
+                'plan_hash': self.tasks.execution_plan('task')['plan_hash']}
+        with patch.object(controller, '_run', return_value={'status': 'APPROVED', 'next_action': 'FINISH'}), \
+                patch('ase.journal.Journal._current_gate', return_value=gate), patch.object(TaskService, 'transition'):
+            result = controller.run('task', resume=True)
+        self.names_its_edits_and_orders_nothing(result, 'FINISH')
+        with patch.object(controller, '_run', return_value={'status': 'BLOCKED', 'blocked_reasons': ['More to do']}):
+            self.assertNotIn('implementation session changed', controller.run('task')['closure']['next_action']
+                             + str(controller.run('task').get('next_action')))
 
     def test_exact_package_approval_releases_a_fresh_candidate(self):
         self.authorize()

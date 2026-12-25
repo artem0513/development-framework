@@ -1,5 +1,6 @@
 """Independent AC and review orchestration; no implementation or self-approval."""
 import copy
+import functools
 import time
 from ..adapters import get_adapter
 from ..evidence.representation import owners, part_key, parts as review_parts
@@ -362,8 +363,11 @@ def _justification_passes(context, task, task_id, change, chain, base_schema):
     if (verdict.get('change_justification') or {}).get('open_findings'):
         return {**verdict, 'next_action': (
             'Settle each finding in change_justification.open_findings (fix it, or record the owner\'s decision), then run '
-            '`ase task check ' + task_id + '` and `ase task verify ' + task_id + '`. The acceptance, test adequacy and '
-            'code review sessions were not started.')}
+            '`ase task verify ' + task_id + '`. Run `ase task check ' + task_id + '` before it only when a source file '
+            'changed, or when the finding is a mistake of the pass itself (a hunk not judged, a reused session, a P0-P2 '
+            'that cited code disproves): a new check makes every pass be asked again (with a lead review, '
+            'after one more lead critique). '
+            'The acceptance, test adequacy and code review sessions were not started.')}
 
 
 def _build_backend_chains(context, task_id, contract):
@@ -402,7 +406,7 @@ def _run_first_available(chain, request, timeout, cancel_requested):
         skipped.append({'backend': backend, 'blocker': receipt['error'], 'execution_id': receipt['execution_id']})
 
 
-def _finished(context, task_id, kind, key, request):
+def _finished(context, task_id, kind, key, request, reasons):
     from ..protocol import canonical, sha256
     from ..runner import verify_receipt
     from ..testing.adequacy import TestAdequacy, required
@@ -414,7 +418,8 @@ def _finished(context, task_id, kind, key, request):
         adequacy = TestAdequacy(context.store).current_receipt(task_id, stage_id) or {}
         ended.append(adequacy.get('status') == 'COMPLETE'
                      and adequacy.get('bindings') == {k: v for k, v in bindings.items() if k != 'lead_review_sha256'})
-    if saved.get('request_sha256') != sha256(canonical(request)) or all(ended):
+    if (saved.get('request_sha256') != sha256(canonical(request))
+            or all(ended) and _still_blocks(request['handoff']['purpose'], reasons())):
         return None
     try:
         verify_receipt(saved)
@@ -423,8 +428,17 @@ def _finished(context, task_id, kind, key, request):
     return {'receipt': saved}
 
 
+def _still_blocks(purpose, reasons):
+    from . import blind, justification_sessions as passes
+    title = {blind.PURPOSE: blind.TITLE, **passes.TITLES}[purpose]
+    return any(reason.startswith(title + ':') and not reason.startswith((passes.QUESTION, passes.UNPROVEN_ANSWER))
+               for reason in reasons)
+
+
 def _run_unfinished(context, task_id, planned, kind, keys):
-    results = {label: _finished(context, task_id, kind, keys[label], request) for label, _, request in planned}
+    stage_id = planned[0][2]['handoff']['stage_id']
+    reasons = functools.cache(lambda: GateService(context.store).gate(task_id, stage_id=stage_id)['reasons'])
+    results = {label: _finished(context, task_id, kind, keys[label], request, reasons) for label, _, request in planned}
     waiting = [row for row in planned if results[row[0]] is None]
     if not waiting:
         return results, None

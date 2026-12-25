@@ -105,6 +105,9 @@ EMBEDDED_MIN_LINES = 2
 LANGUAGE_FAMILIES = {'web': ('.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.vue', '.svelte', '.html', '.htm'),
                      'dotnet': ('.cs', '.cshtml', '.razor')}
 
+STRING = re.compile(r'''("[^"\n]*"|'[^'\n]*')''')
+TWO_WORDS = re.compile(r'[^\W\d_]\s+[^\W\d_]')
+
 # Defaults for C#, TypeScript/Angular and Python-style code; a project replaces any list in its config.
 DEFAULT_PATTERNS = {
     'access': [r'\[\s*(Authorize|AllowAnonymous)\b', r'\bRequireAuthorization\s*\(', r'\bRoles\s*[=.]',
@@ -312,14 +315,32 @@ def _definitions(patterns, lines, arrow_heads=False):
     return found
 
 
+def _literal_spans(pattern, line):
+    strings = [match.span() for match in STRING.finditer(line)]
+    opening = {start for start, _ in strings}
+    closing = {end - 1 for _, end in strings}
+    start = 0
+    while start < len(line) and (match := re.compile(pattern).search(line, start)):
+        between = match.start() in closing and match.end() - 1 in opening
+        if match.group(0) and (not between or TWO_WORDS.search(match.group(0))):
+            yield match.span()
+            start = match.end() - 1 if between else match.end()
+        else:
+            start = match.start() + 1
+
+
 def _literals(patterns, lines):
-    return {match.group(0) for pattern in patterns for line in lines for match in re.finditer(pattern, line)}
+    return {line[start:end] for pattern in patterns for line in lines for start, end in _literal_spans(pattern, line)}
 
 
 def _without_messages(patterns, line):
     """A stripped line with its message literals blanked."""
     for pattern in patterns.get('messages', ()):
-        line = re.sub(pattern, '""', line)
+        parts, last = [], 0
+        for start, end in _literal_spans(pattern, line):
+            parts += [line[last:start], '""']
+            last = end
+        line = ''.join(parts) + line[last:]
     return line.strip()
 
 

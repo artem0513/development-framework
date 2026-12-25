@@ -81,7 +81,7 @@ def start(store, *, task_id, request, resources, test_command, summary, user_mes
     """Create, discover and propose in one step. Nothing is approved here: the owner sees the plan
     first, and `ase task approve` then cites the owner's reply (not the request message)."""
     from .discovery import discover_capabilities, discovery_refresh_scope, record_discovery
-    from .prompts import resolve
+    from .prompts import owner_words, resolve
     from .tasks import TaskService
     text(request, 'request', limit=4000)
     text(summary, 'summary', limit=4000)
@@ -125,7 +125,7 @@ def start(store, *, task_id, request, resources, test_command, summary, user_mes
     source = user_message_ref
     if captured:
         from .core import redact
-        words = redact(captured['text'])
+        words = redact(owner_words(captured['text']))
         cut = len(words) > 1500 or captured.get('truncated')
         source += (' (owner wrote' + (', truncated' if cut else '') + ', sha256 ' + captured['sha256'][:16] + ': '
                    + words[:1500] + ')')
@@ -193,7 +193,8 @@ def steps_after_approval(task_id, resources, backend, justified=False):
         '# then perform the critique in handoff.prompt and write handoff.capture_template filled in',
         f'ase lead-review record {task_id} --attempt <handoff.attempt_id> --file <assessment.json> '
         '--thread-id <thread_id> --expected-revision <revision returned by prepare>',
-        f'ase task verify {task_id}  # final independent AC/review against the lead pass. After any later fix, '
-        'run `ase task run` again before verify: verify alone blocks on stale evidence',
+        f'ase task verify {task_id}  # final independent AC/review against the lead pass. After a later change '
+        'of a source file run `ase task run` first: verify alone blocks on stale evidence. After a change of only the ledger run '
+        '`ase task ablate` and then this command. After recording only answers run neither: go on to `ase task finish`',
         *answers,
         f'ase task finish {task_id} --base <default branch> --body-file <file>']

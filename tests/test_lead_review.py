@@ -525,7 +525,8 @@ class LeadReviewTests(unittest.TestCase):
         self.record(first, data)
         self.assertEqual(self.service.gate('lead')['completed_passes'], 1)
         second = self.prepare()
-        with self.assertRaisesRegex(ValueError, 'turn|reus'):
+        self.assertIn('#pass-2', second['handoff']['capture_template']['origin']['turn_ref'])
+        with self.assertRaisesRegex(ValueError, '#pass-2'):
             self.record(second, self.payload(second, turn='same-native-turn'))
 
     def test_partial_or_wrong_requirement_rows_cannot_count(self):
@@ -555,12 +556,15 @@ class LeadReviewTests(unittest.TestCase):
 
     def test_changed_source_before_record_is_sealed_as_stale_not_counted(self):
         ticket = self.prepare(); data = self.payload(ticket)
+        before = (self.root / 'guide.txt').read_bytes()
         (self.root / 'guide.txt').write_text('Changed while native critique was running')
         self.record(ticket, data)
         result = self.service.gate('lead')
         self.assertEqual(result['status'], 'BLOCKED')
         self.assertEqual(result['completed_passes'], 0)
         self.assertIsNone(self.service.snapshot('lead')['payload']['inflight'])
+        (self.root / 'guide.txt').write_bytes(before)
+        self.assertIn('#pass-2', self.prepare()['handoff']['capture_template']['origin']['turn_ref'])
 
     def test_completed_depth_survives_fix_but_final_must_be_current(self):
         self.finish_three()

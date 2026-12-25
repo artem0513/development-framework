@@ -26,6 +26,8 @@ PURPOSES = (BLIND, AUTHOR, COMPLEXITY)
 LABELS = {BLIND: 'justification_blind', AUTHOR: 'justification_author', COMPLEXITY: 'justification_complexity'}
 TITLES = {BLIND: 'Blind reader', AUTHOR: 'Ticket-author view', COMPLEXITY: 'Complexity check'}
 ANSWERS_KIND = 'justification_author_answers'
+QUESTION = TITLES[AUTHOR] + ': question '
+UNPROVEN_ANSWER = TITLES[AUTHOR] + ': the answer to question '
 CANNOT_JUSTIFY = 'cannot justify'
 WORKAROUNDS = ('consumer compensates for a source fault', 'flag compensates for the change\'s own side effect',
                'patches a symptom instead of the cause')
@@ -189,9 +191,10 @@ def blind_gate(contract, entries, hunks, receipt, store=None):
             rejected.append(label + ' cannot be justified from the ticket: ' + str(row.get('reason', ''))[:300]
                             + ' (remove it, or raise it to the owner and update the contract)')
             continue
-        if ledger[0] == 'implements' and ledger[1] != derived:
-            rejected.append(label + ' derives ' + str(derived) + ' from the ticket, the ledger says ' + ledger[1])
         allowed = set(requirements.get(ledger[1], {}).get('changes', [])) if ledger[0] == 'implements' else set()
+        if ledger[0] == 'implements' and ledger[1] != derived and allowed != set(requirements.get(derived, {}).get('changes', [])):
+            rejected.append(label + ' derives ' + str(derived) + ' from the ticket, the ledger says ' + ledger[1]
+                            + ', and the two allow different changes')
         touched = [name for name in row.get('categories') or [] if name not in allowed]
         approval = (entries.get(hunk['id']) or {}).get('owner_approval')
         approved = approval is not None and _approval_problem(store, approval) is None
@@ -276,11 +279,12 @@ def author_gate(store, contract, task_id, receipt, entries, versions=None):
         report.append({'question': question.get('question'), 'hunk': question.get('hunk_id'),
                        'answer': (answer or {}).get('answer'), 'grounds': grounds, 'evidence': evidence})
         if not answer or not grounded:
-            blocked.append('Ticket-author view: question ' + str(index) + ' on hunk ' + str(question.get('hunk_id'))
-                           + ' needs an answer grounded in the ledger reason of that hunk or an owner approval, '
+            blocked.append(QUESTION + str(index) + ' on hunk ' + str(question.get('hunk_id'))
+                           + ' needs an answer grounded in the ledger reason of that hunk or an owner approval (`grounds`: '
+                           'its own requirement id, prompt:<id> or {"ref": ..., "quote": ...}), '
                            'or remove the hunk: ' + str(question.get('question'))[:300])
         elif not cited or missing:
-            blocked.append('Ticket-author view: the answer to question ' + str(index) + ' shows no evidence'
+            blocked.append(UNPROVEN_ANSWER + str(index) + ' shows no evidence'
                            + (' (cited lines do not exist: ' + ', '.join(missing[:5]) + ')' if missing else '')
                            + ': first try to prove the question right, then cite the code that settles it as path:line '
                            'in evidence, or remove the hunk')

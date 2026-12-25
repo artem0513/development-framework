@@ -15,6 +15,7 @@ from ..profiles import has_software
 POLICY = {'version': 1}
 PURPOSE = 'blind_review'
 LABEL = 'review_blind'
+TITLE = 'Blind review'
 # Context the blind pass keeps: what changed and what actually ran. Everything else in
 # _ase_context (contract, proposal, plan, stage history, discovery, lead critiques,
 # adequacy prose) carries the author's intent or earlier verdicts.
@@ -124,7 +125,7 @@ def blind_gate(store, contract, task_id, stage_id, current):
         ('verification_part', part_key(task_id, stage_id, part['id'])) for part in parts(contract)])
     receipt = read_record(store.db, 'verification_blind', key(task_id, stage_id))['payload']
     quotes = dismissed(store, contract, task_id, receipt)
-    blocked, rejected = review_session_verdict(store, contract, current, receipt, 'Blind review', executions, sessions,
+    blocked, rejected = review_session_verdict(store, contract, current, receipt, TITLE, executions, sessions,
                                                {}, dismissed=frozenset(quotes))
     notes = [f'Blind review finding {finding} contradicts the requirement "{quote[:300]}"' for finding, quote in quotes.items()]
     return blocked, rejected, notes

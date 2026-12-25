@@ -49,7 +49,7 @@ Every pass sweeps the whole diff for domain conversions and magic values
 literals), even in correct code: each uses an existing helper or constant, its
 domain's existing helper class or a named constant with a reason. Only an
 internal status or kind its siblings compare inline with no constant or helper
-stays inline.
+for its set stays inline.
 
 For software, read the final diff as the developer who will explain it. Check whether each
 nontrivial rule belongs in the chosen class, whether a maintained neighbor already handles it

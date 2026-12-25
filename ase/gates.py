@@ -973,7 +973,7 @@ class GateService:
                 target_stage = stage_id or next((row["stage_id"] for row in open_findings if row["stage_id"]), None)
                 stage_flag = " --stage " + target_stage if target_stage else ""
                 target = task_id + stage_flag
-                followup = "refresh checks and independent review with `ase task check " + target + "` and `ase task verify " + target + "`"
+                followup = "run `ase task verify " + target + "`, after `ase task check " + target + "` only when a source file or a check changed"
                 result.setdefault("next_action", "Inspect `ase task findings " + task_id + "` and " + followup + ".")
             if adequacy.get('configured') or current['lead_review_required'] or open_findings or pending:
                 latest = tasks.snapshot(task_id)

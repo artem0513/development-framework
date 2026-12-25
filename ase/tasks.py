@@ -142,9 +142,9 @@ def _plan_needs_approval(contract):
                                                   for stage in contract["stages"])
 
 
-def approval_words(store, task):
+def approval_words(store, task, limit=300):
     from .findings import _excerpt
-    from .prompts import resolve
+    from .prompts import owner_words, resolve
     rows = []
     for decision in current_approval_decisions(store.db, task):
         ref = decision["user_message_ref"].strip()
@@ -152,13 +152,21 @@ def approval_words(store, task):
             captured = resolve(store, ref)
         except ValueError:
             captured = None
+        earlier = captured is not None and decision.get("provenance") != "captured_prompt"
         note = ("Not captured: only the bot says the owner wrote this" if captured is None
                 else "Recorded as a yes in advance: the owner may not have seen the plan" if decision.get("owner_preapproved")
                 else "The owner wrote this before the plan was recorded. If it is not a yes to this plan, show the owner "
                      "the plan and record their reply"
-                if decision.get("provenance") != "captured_prompt" and _plan_needs_approval(task["contract"]) else None)
-        rows.append({"user_message_ref": ref, "words": _excerpt(captured["text"]) if captured else None,
-                     **({"note": note} if note else {})})
+                if earlier and _plan_needs_approval(task["contract"]) else None)
+        answered = captured is not None and store.db.execute(
+            "SELECT json_extract(payload,'$.summary') FROM runtime_events WHERE task_id=? AND kind='proposal' AND created<? "
+            "AND json_extract(payload,'$.summary') IS NOT NULL ORDER BY sequence DESC LIMIT 1", (task["task_id"], captured["captured"])).fetchone()
+        earlier_plan = answered and answered[0] != task["proposal"]["summary"] and answered[0]
+        words = _excerpt(owner_words(captured["text"]), limit) if captured else None
+        if captured and captured.get("truncated"):
+            words += "… (the end of the message was not captured)"
+        rows.append({"user_message_ref": ref, "words": words,
+                     **({"note": note} if note else {}), **({"answered_plan": earlier_plan} if earlier_plan else {})})
     return rows
 
 
@@ -779,9 +787,12 @@ class TaskService:
         old, new = ((value.get("intent") or {}).get("trace") for value in (task["contract"], trimmed))
         for field in ("entry_points", "consumers") if old and new else ():
             before, after = old[field]["places"], new[field]["places"]
-            if any(row not in after for row in before) or any(row["effect"] == "changed" for row in after if row not in before):
+            listed = [(row["at"], row["effect"]) for row in after]
+            if (any((row["at"], row["effect"]) not in listed for row in before)
+                    or any(row["effect"] == "changed" for row in after if row not in before)
+                    or not set(old[field]["query"]) <= set(new[field]["query"])):
                 return None
-            new[field]["places"] = before
+            new[field].update(query=old[field]["query"], places=before)
         if hash_value(trimmed) != task["contract_hash"]:
             return None
         from .workflow import WorkflowController
@@ -927,8 +938,9 @@ class TaskService:
                 payload["parent_proposal_hash"] = parent["proposal_hash"]
             self._save(payload, expected_revision)
             db.execute("UPDATE tasks SET contract=?,request=? WHERE id=?", (encode(c), c["request"], task_id))
-            old = read_record(db, "execution_plan", task_id)
-            write_record(db, "execution_plan", task_id, {"checks": c["evidence"], "plan_hash": hash_value(c["evidence"])}, expected_revision=old["revision"])
+            if not kept:
+                old = read_record(db, "execution_plan", task_id)
+                write_record(db, "execution_plan", task_id, {"checks": c["evidence"], "plan_hash": hash_value(c["evidence"])}, expected_revision=old["revision"])
             write_record(db, "task_version", task_id + ":" + str(expected_revision + 1), payload, expected_revision=0)
             if kept:
                 hashes = {"contract_hash": payload["contract_hash"],
@@ -1046,7 +1058,7 @@ class TaskService:
             previous = read_record(db, "approval", task_id)
             write_record(db, "approval", task_id, None, expected_revision=previous["revision"])
             append_event(db, task_id + ":proposal:" + str(expected_revision + 1), "proposal", task_id,
-                         {"proposal_hash": payload["proposal_hash"], "stage_ids": stages})
+                         {"proposal_hash": payload["proposal_hash"], "stage_ids": stages, "summary": bound["summary"]})
         return {**self.snapshot(task_id), **notes}
 
     def approve(self, task_id, *, proposal_hash, user_message_ref, approved_stage_ids, owner_preapproved=False):

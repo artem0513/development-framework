@@ -119,6 +119,32 @@ class LedgerGateTests(unittest.TestCase):
         self.category_case('raise GuardError("Connection is missing")\n', 'raise GuardError("Ask an admin to connect it")\n',
                            'messages')
 
+    def test_the_code_between_two_strings_is_no_message_and_a_message_beside_it_is(self):
+        entry = '    return {"owner": clean(owner), "count": %s, "note": ""}\n'
+        for before, after, expected in (
+                (entry % 'len(rows)', entry % 'total(rows)', []),
+                ("move('src', to_path(first), 'done')\n", "move('src', to_path(last), 'done')\n", []),
+                ('fail("code", get(row), "Row is missing")\n', 'fail("code", get(row), "Row is gone")\n', ['messages']),
+                ('fail("a\\"b", "Row is missing")\n', 'fail("a\\"b", "Row is gone")\n', ['messages']),
+                ('Log(@"C:\\" + "Row is missing");\n', 'Log(@"C:\\" + "Row is gone");\n', ['messages']),
+                ("Log('C:\\' + 'Row is missing')\n", "Log('C:\\' + 'Row is gone')\n", ['messages']),
+                ('return"Row is missing"\n', 'return"Row is gone"\n', ['messages']),
+                ('text = ", ".join(names) + " are missing"\n', 'text = ", ".join(names) + " are gone"\n', ['messages']),
+                ('fail("", get(row), "Row is missing")\n', 'fail("", get(row), "Row is gone")\n', ['messages']),
+                ('get("/rows/", clean(owner), "json")\n', 'get("/rows/", trim(owner), "json")\n', []),
+                ('<b id="row">Row is missing</b> <i id="x">\n', '<b id="row">Row is gone</b> <i id="x">\n', ['messages']),
+                ('<img src="a.png"/> Row is missing <a href="/x">\n', '<img src="a.png"/> Row is gone <a href="/x">\n', ['messages']),
+                ('raise E("a\\"b", "{0} is missing", "c")\n', 'raise E("a\\"b", "{0} is gone", "c")\n', ['messages']),
+                ('fail(`Row "${a}" is missing in "${b}"`)\n', 'fail(`Row "${a}" is gone in "${b}"`)\n', ['messages']),
+                ("Don't say 'Row is missing'\n", "Do not say 'Row is missing'\n", ['messages'])):
+            with self.subTest(after=after):
+                self.assertEqual([hunk['categories'] for hunk in hunks_of(before, after)], [expected])
+        changed, = hunks_of('raise GuardError("code", get(row), "x")\n', 'raise GuardError("code", find(row), "x")\n')
+        self.assertEqual(len(changed['failure_lines']), 2)
+        from ase.review.hunks import _without_messages
+        self.assertEqual(_without_messages({'messages': ['z*', '"[^"]+"']}, 'f("a", b, "c")'), 'f("", b, "")')
+        self.assertEqual(_without_messages({'messages': ['"\\s*:\\s*"[^"]+"']}, '"title": "Rows"'), '"title""')
+
     def test_requirement_that_names_a_category_approves_it_for_its_own_hunks(self):
         hunk, = hunks_of('raise GuardError("Connection is missing")\n', 'raise GuardError("Ask an admin to connect it")\n')
         intent = {**INTENT, 'requirements': [{'id': 'R1', 'text': 'Show the clear text.', 'changes': ['messages']}]}
@@ -186,6 +212,16 @@ class ReviewFindingRegressionTests(unittest.TestCase):
             entries = {hunk['id']: {'hunk': hunk['id'], **IMPLEMENTS, 'owner_approval': approval}}
             with self.subTest(approval=approval), patch.object(sessions, '_payload', return_value=payload):
                 self.assertEqual(len(sessions.blind_gate({'intent': INTENT}, entries, [hunk], {})), expected)
+
+    def test_a_hunk_of_two_requirements_may_name_either_unless_one_allows_more(self):
+        hunk, = hunks_of('a = 1\n', 'a = 2\n', 'tests/test_feature.py')
+        entries = {hunk['id']: {'hunk': hunk['id'], 'reason': 'implements:R2', 'why': 'Tests both.'}}
+        row = {'hunk_id': hunk['id'], 'justification': 'R1', 'behaviour_changing': False, 'categories': [], 'reason': 'r'}
+        for second, expected in (({}, 0), ({'changes': ['access']}, 1)):
+            intent = {**INTENT, 'requirements': [{'id': 'R1', 'text': 'One.'}, {'id': 'R2', 'text': 'Two.', **second}]}
+            with self.subTest(second=second), patch.object(sessions, '_payload', return_value={'hunk_justifications': [row]}):
+                found = sessions.blind_gate({'intent': intent}, entries, [hunk], {})
+                self.assertEqual(len(found), expected, found)
 
     def test_indentation_change_is_not_formatting_only(self):
         hunk, = hunks_of('if a:\n    b()\nc()\n', 'if a:\n    b()\n    c()\n')
@@ -1315,6 +1351,16 @@ class EvidenceRecordTests(unittest.TestCase):
             with self.subTest(needle=needle):
                 blocked, _ = check([row, rows['trace.consumers']])
                 self.assertTrue(any(needle in item for item in blocked), blocked)
+        found = 'Evidence check: callers:' + hunk['id'] + " leaves out 1 place(s) the reviewer's search expire( finds (src/jobs.py:4)"
+        for packet, verdict, blocks in (({'src/jobs.py': CHANGED['src/jobs.py']}, 'complete', False),
+                                        ({'src/jobs.py': 'left out of this packet'}, 'complete', True),
+                                        ({'src/jobs.py': CHANGED['src/jobs.py']}, 'incomplete', True)):
+            with self.subTest(packet=packet, verdict=verdict), patch.object(justification, 'reviewed_files', return_value=packet):
+                blocked, notes = check([{**callers, 'queries': ['expire('], 'verdict': verdict}, rows['trace.consumers']])
+                self.assertEqual((found + again in blocked, notes), (blocks, [] if blocks else [
+                    found + '; the reviewer judges the list complete']))
+        odd = tracing.Corpus({'`a.md': 'cancel(order)\n'})
+        self.assertTrue(all(justification._shows(odd.texts, odd, key) for key in odd.hits(['cancel('])))
         blocked, _ = check([rows['trace.consumers']])
         self.assertEqual(blocked, ['Evidence check: callers:' + hunk['id'] + ' was not checked by the independent '
                                    'review; run verification again'])
@@ -1955,9 +2001,18 @@ class GateIntegrationTests(GateFixture):
         self.assertEqual(len(self.reasons('cj', 'Ticket-author view: question 1')), 1)
         answer = {'question': 1, 'answer': 'The ticket renames the helper in every module.', 'grounds': 'R1',
                   'evidence': ['src/svc/alpha/m999.py:11 calls new_helper']}
-        sessions.record_answers(self.store, 'cj', None, {'answers': [answer]})
-        self.assertIn('cited lines do not exist: src/svc/alpha/m999.py:11',
-                      ' '.join(self.reasons('cj', 'Ticket-author view: the answer to question 1')))
+        answers_file = self.base / 'answers.json'
+        for wrong, reason in (({'grounds': 'owner:prompt:1'}, 'Ticket-author view: question 1'),
+                              ({}, 'cited lines do not exist: src/svc/alpha/m999.py:11')):
+            answers_file.write_text(json.dumps({'answers': [{**answer, **wrong}]}), encoding='utf-8')
+            with patch('ase.__main__.GateService') as service:
+                service.return_value.gate = self.gate_at_protocol_boundary
+                told = self.command('author-answers', 'cj', file=str(answers_file))
+                service.return_value.gate = lambda task_id: {'status': 'REJECTED', 'blocked_reasons': [], 'reasons': ['A finding']}
+                self.assertEqual(self.command('author-answers', 'cj', file=str(answers_file))['reasons'], ['A finding'])
+            self.assertIn(reason, ' '.join(told['reasons']))
+            self.assertIn('need no `ase task verify`', told['next_action'])
+            self.assertNotIn('status', told)
         sessions.record_answers(self.store, 'cj', None, {'answers': [
             {**answer, 'evidence': ['src/svc/alpha/m000.py:11 calls new_helper']}]})
         verdict = self.gate_at_protocol_boundary('cj')
@@ -1972,7 +2027,6 @@ class GateIntegrationTests(GateFixture):
         self.assertEqual(len(reviewed['entries']), len(listed['hunks']))
         self.assertNotIn('owner_approval', json.dumps(reviewed))
         self.assertNotIn(justification.EVIDENCE_FILE, [row['path'] for row in request['source_packet']['files']])
-        # A ledger reason the blind pass does not derive is a finding.
         ledger_file.write_text(json.dumps({'version': 1, 'entries': [
             {'hunk': row['id'], 'reason': 'implements:R2', 'why': 'Renames the call the ticket names.'}
             for row in listed['hunks']]}), encoding='utf-8')
@@ -1981,9 +2035,8 @@ class GateIntegrationTests(GateFixture):
         self.assertEqual(self.reasons('cj', 'Change justification: hunk'), [])
         # The review judged the earlier ledger: evidence changed after an independent check is checked again.
         self.assertTrue(self.reasons('cj', 'Change justification: the independent code review did not judge'))
-        mismatches = self.reasons('cj', 'Blind reader')
         self.assertTrue(self.reasons('cj', 'Ticket-author view: question 1'))  # R1 no longer matches the hunk's ledger R2
-        self.assertTrue(mismatches and all('derives R1' in item and 'ledger says R2' in item for item in mismatches), mismatches)
+        self.assertEqual(self.reasons('cj', 'Blind reader'), [])
 
     def test_before_the_first_run_the_gate_reads_the_change_from_the_source_recorded_at_approval(self):
         self.approve('early')
@@ -2027,7 +2080,7 @@ class GateIntegrationTests(GateFixture):
 
         def kept():
             return service._finished(controller, 'cut', 'verification_blind', blind.key('cut', None),
-                                     actual_request(*asked[blind.PURPOSE]))
+                                     actual_request(*asked[blind.PURPOSE]), lambda: [])
 
         def changed_plan():
             plan = self.tasks.execution_plan('cut')
@@ -2060,16 +2113,27 @@ class GateIntegrationTests(GateFixture):
             del started[:]
             controller.verify('cut')
             self.assertCountEqual(started, ['ac', 'review'], 'the acceptance session ran out of time')
-            self.assertIsNone(kept(), 'a finished verification is judged afresh when it is asked for again')
+            actual_gate = service.GateService.gate
+            for reason, asked_again in ((None, []), (sessions.QUESTION + '9 needs an answer', []),
+                                        (blind.TITLE + ': P1: a defect', [blind.PURPOSE]),
+                                        (sessions.TITLES[sessions.COMPLEXITY] + ': a workaround', [sessions.COMPLEXITY])):
+                def real_session_gate(gate, *args, **options):
+                    verdict = actual_gate(gate, *args, **options)
+                    return {**verdict, 'reasons': [*filter(None, [reason]), *(
+                        row for row in verdict['reasons'] if 'protocol fixtures are not' not in row)]}
+                del started[:]
+                with self.subTest(reason=reason), patch.object(service.GateService, 'gate', real_session_gate):
+                    controller.verify('cut')
+                    self.assertCountEqual(started, [*asked_again, 'ac', 'review'], 'only a pass that still blocks is asked again')
 
     def test_a_verification_has_ended_only_when_its_required_adequacy_session_has_ended_too(self):
         from ase.protocol import canonical, sha256
-        from ase.review import service
+        from ase.review import blind, service
         self.approve('ended')
         controller = self.controller('ended')
         for stage_id, lead in ((None, {'lead_review_sha256': 'b' * 64}), ('change', {})):
             bindings = {'check_sha256': 'a' * 64}
-            request = {'handoff': {'stage_id': stage_id}, 'bindings': {**bindings, **lead}}
+            request = {'handoff': {'stage_id': stage_id, 'purpose': blind.PURPOSE}, 'bindings': {**bindings, **lead}}
             controller._save('verification_blind', 'ended', {'request_sha256': sha256(canonical(request))})
             for role in ('ac', 'review'):
                 controller._save('verification', 'ended:' + role, {'status': 'COMPLETE', 'bindings': request['bindings']})
@@ -2077,7 +2141,8 @@ class GateIntegrationTests(GateFixture):
                 controller._save('verification', 'ended:adequacy' + (':change' if stage_id else ''), {'status': status, 'bindings': bindings})
                 with self.subTest(stage_id=stage_id, required=required, status=status), patch('ase.runner.verify_receipt'), \
                         patch('ase.testing.adequacy.required', return_value=required):
-                    self.assertEqual(bool(service._finished(controller, 'ended', 'verification_blind', 'ended', request)), kept)
+                    self.assertEqual(bool(service._finished(
+                        controller, 'ended', 'verification_blind', 'ended', request, lambda: [blind.TITLE + ': P1: a defect'])), kept)
 
     def test_a_justification_pass_reports_its_unverified_material_and_its_own_fields_still_block(self):
         self.approve('uv', review_format={'version': 2})

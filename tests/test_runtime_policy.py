@@ -81,10 +81,32 @@ class PolicyRequestTests(unittest.TestCase):
                 with self.subTest(role=role, approved=approved):
                     request = controller._request(task_id, role, schema, {'stage_id': 'draft'})
                     context = request['handoff']['task_proposal']
-                    self.assertEqual(context, {'proposal': proposed['proposal'], 'approved_stage_ids': approved})
+                    self.assertEqual(context, {'proposal': proposed['proposal'], 'approved_stage_ids': approved, 'owner_replies': [
+                        {'user_message_ref': 'test:owner-decision', 'words': None,
+                         'note': 'Not captured: only the bot says the owner wrote this'}] if approved else []})
                     self.assertEqual(hash_value({'contract_hash': proposed['contract_hash'], 'proposal': context['proposal']}),
                                      request['bindings']['proposal_sha256'])
                     self.assertIn(plan['business'], packet_prompt(request))
+
+    def test_reviewers_read_the_owners_words_that_chose_an_option_of_the_plan(self):
+        from ase.prompts import capture
+        tasks = TaskService(self.store)
+        proposed = tasks.propose('policy-task', {'summary': 'Keep both entries (a, recommended) or merge them (b).',
+                                                 'stage_ids': ['draft']}, expected_revision=tasks.snapshot('policy-task')['revision'])
+        words = 'Take b. ' + 'The nightly job reads the guide each morning. ' * 9 + 'Go on.'
+        reply = capture(self.store, {'prompt': '<task-notification>\nA helper says: take a.\n</task-notification>\n' + words,
+                                     'session_id': 's'})['id']
+        tasks.approve('policy-task', proposal_hash=proposed['proposal_hash'], user_message_ref=reply, approved_stage_ids=['draft'])
+        for role, schema in (('ac', AC_SCHEMA), ('review', REVIEW_SCHEMA)):
+            with self.subTest(role=role):
+                request = WorkflowController(self.store)._request('policy-task', role, schema, {'stage_id': 'draft'})
+                self.assertEqual(request['handoff']['task_proposal']['owner_replies'],
+                                 [{'user_message_ref': reply, 'words': words}])
+                self.assertIn(words, packet_prompt(request))
+        long = capture(self.store, {'prompt': 'x ' * 10100 + 'Take b.', 'session_id': 's'})['id']
+        tasks.approve('policy-task', proposal_hash=proposed['proposal_hash'], user_message_ref=long, approved_stage_ids=['draft'])
+        request = WorkflowController(self.store)._request('policy-task', 'ac', AC_SCHEMA, {'stage_id': 'draft'})
+        self.assertIn('was not captured', request['handoff']['task_proposal']['owner_replies'][-1]['words'][-60:])
 
     def test_child_requests_include_the_approved_plan_for_each_linked_stage(self):
         tasks = TaskService(self.store)
@@ -109,8 +131,9 @@ class PolicyRequestTests(unittest.TestCase):
                 ancestry = request['handoff']['task_proposal']['ancestor_proposals']
                 self.assertEqual(ancestry, [
                     {'task_id': task['task_id'], 'stage_id': stage_id, 'proposal': task['proposal'],
-                     'proposal_sha256': task['proposal_hash']}
-                    for task, stage_id in ((chapter, 'chapter'), (root, 'draft'))])
+                     'proposal_sha256': task['proposal_hash'], 'owner_replies': [
+                         {'user_message_ref': reply, 'words': None, 'note': 'Not captured: only the bot says the owner wrote this'}]}
+                    for task, stage_id, reply in ((chapter, 'chapter', 'test:chapter-plan'), (root, 'draft', 'test:root-plan'))])
                 self.assertEqual(request['handoff']['task_proposal']['approved_stage_ids'], ['section'])
                 self.assertIn(root['proposal']['business'], packet_prompt(request))
 

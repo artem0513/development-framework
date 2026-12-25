@@ -25,6 +25,7 @@ review/justification_sessions.py and review/ablation.py); the independent code r
 (`EVIDENCE_FILE`) to look for places they miss.
 Opt in with `change_justification: {"version": 1}`; new CLI tasks set it.
 """
+import functools
 import re
 
 from ..profiles import has_software
@@ -80,8 +81,10 @@ EVIDENCE_INSTRUCTION = (
     'key), in missing the places you saw in the packet that the list leaves out (path:line and why; trace lists use '
     'lines of the base version, as in _ase_before/, callers lists those of the current version), then verdict and '
     'reason. The gate runs your queries over the whole repository, which you cannot search: a place they find that the '
-    'list does not hold sends the work back, except that for a trace list you judge complete it is only reported to the '
-    'owner.')
+    'list does not hold sends the work back, except that for a list you judge complete it is only reported to the owner '
+    'when your packet holds that file whole (not only its diff or an excerpt) or the list is a trace list. So read the '
+    'lines your queries would find in the packet before you judge a list complete, and name in missing each use the list '
+    'leaves out.')
 IN_PLACE_CATEGORIES = ('shared_files', 'signatures')
 LEGACY_TRACE = 'intent.trace not recorded: the contract predates the requirement, so no path walk backs the analysis'
 
@@ -554,6 +557,7 @@ def evidence_check_problems(store, contract, task_id, receipt, versions):
     if not lists or not receipt or versions is None:
         return [], []
     rows = {row.get('list'): row for row in _payload(receipt).get(EVIDENCE_CHECK) or [] if isinstance(row, dict)}
+    packet = functools.cache(lambda: reviewed_files(receipt))
     blocked, notes = [], []
     for list_id, (value, version) in sorted(lists.items()):
         row, label = rows.get(list_id), 'Evidence check: ' + list_id
@@ -564,6 +568,7 @@ def evidence_check_problems(store, contract, task_id, receipt, versions):
         remedy = ': add each with ' + ('`ase task revise`, then run `ase task run ' + task_id + '` again'
                                        if list_id.startswith('trace.') else 'its effect and why, and verify again')
         listed = {tracing.at_key(place['at']) for place in value['places']}
+        complete, trace = row.get('verdict') == 'complete', list_id.startswith('trace.')
         for query in row.get('queries') or []:
             try:
                 tracing.validate_queries([query], 'review')
@@ -579,13 +584,12 @@ def evidence_check_problems(store, contract, task_id, receipt, versions):
                              'too many to compare')
                 continue
             left_out = [key for key in found if key not in listed]
-            if left_out:
-                problem = (label + ' leaves out ' + str(len(left_out)) + ' place(s) the reviewer\'s search ' + query + ' finds ('
-                           + ', '.join(left_out[:10]) + ')')
-                if list_id.startswith('trace.') and row.get('verdict') == 'complete':
-                    notes.append(problem + '; the reviewer judges the list complete')
-                else:
-                    blocked.append(problem + remedy)
+            judged = [key for key in left_out if complete and (trace or _shows(packet(), corpus, key))]
+            for keys, target, ending in ((judged, notes, '; the reviewer judges the list complete'),
+                                         ([key for key in left_out if key not in judged], blocked, remedy)):
+                if keys:
+                    target.append(label + ' leaves out ' + str(len(keys)) + ' place(s) the reviewer\'s search ' + query
+                                  + ' finds (' + ', '.join(keys[:10]) + ')' + ending)
         cited = [(path.removeprefix(BEFORE_PREFIX), line) for item in row.get('missing') or []
                  for path, line in filter(None, map(tracing.place, tracing.citations(item)))]
         named = [found for found in cited if corpus.exists(*found) and found[0] + ':' + str(found[1]) not in listed]
@@ -601,8 +605,17 @@ def evidence_check_problems(store, contract, task_id, receipt, versions):
     return blocked, notes
 
 
+def _shows(packet, corpus, key):
+    path, _, line = key.rpartition(':')
+    return corpus.lines(path)[int(line) - 1] in packet.get(path, '')
+
+
 def reviewed_evidence(receipt):
     """The evidence records the independent code review was given, or None when its packet carried none."""
+    return reviewed_files(receipt).get(EVIDENCE_FILE)
+
+
+def reviewed_files(receipt):
     from ..evidence.compact import expand_packet
     from ..protocol import decode_json
     from ..runner import verify_receipt
@@ -612,8 +625,8 @@ def reviewed_evidence(receipt):
             request = decode_json(stream.read())
         files = expand_packet(request['source_packet'])['files']
     except (ValueError, OSError, KeyError, TypeError):
-        return None
-    return next((row['content'] for row in files if isinstance(row, dict) and row.get('path') == EVIDENCE_FILE), None)
+        return {}
+    return {row['path']: row['content'] for row in files}
 
 
 def _structural(hunk):

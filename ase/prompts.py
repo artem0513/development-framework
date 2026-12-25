@@ -24,8 +24,12 @@ def current_session():
     return os.environ.get('CLAUDE_CODE_SESSION_ID', '')
 
 
+def owner_words(text):
+    return text[PROGRAM_BLOCKS.match(text).end():]
+
+
 def owner_wrote(text):
-    rest = text[PROGRAM_BLOCKS.match(text).end():]
+    rest = owner_words(text)
     return bool(rest) and not NOT_THE_OWNER.match(rest)
 
 

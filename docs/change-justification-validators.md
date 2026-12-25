@@ -33,7 +33,8 @@ for tuning the checks and for understanding a result.
    `similar_line_ratio` (0.5-1; 1 means only exact moves count as reordering); and the complexity
    counters `new_types`, `new_flags`, `new_conditions`, `new_endpoints`, `new_extension_points`.
 2. **Blind reader** (session): explains each hunk from the ticket alone. `cannot justify`
-   (unrequested restructuring included) is a finding; so is a mismatch with the ledger. It also
+   (unrequested restructuring included) is a finding; so is another requirement than the ledger
+   names when the two allow different `changes` (a test of two requirements may name either). It also
    asks whether the codebase owner would expect the hunk's value or rule to live, or be enforced,
    elsewhere given the existing pattern for that class; a yes (`expected_elsewhere`) with a cited
    `path:line` in `elsewhere` is a finding, a yes without a citation or a cited no is not.
@@ -65,14 +66,22 @@ for tuning the checks and for understanding a result.
    The blind reader, ticket-author view and complexity check never see the ledger, so what they
    list as unverified material is reported under "Not verified" before a push, not blocking; the
    fields each of them fills, as described above, still block.
+
+   `ase task verify` with the same code, checks, plan and policy keeps the finished answers of these
+   three and of the blind review, so the ticket-author questions already answered stay answered. Once
+   the acceptance and code review sessions have ended for the same inputs, a pass whose own result
+   still blocks is asked again, except for open questions: those need answers. Before that,
+   `ase task check` makes the passes be asked again; a task with a lead review then needs one more
+   lead critique before the verification.
 6. **Evidence check** (the whole-task independent code review): gets the trace and the ledger as
    `_ase_context/change_evidence.json` after its own reading of the code. For each list it returns
    an `evidence_check` row: its own searches for what the list may miss (an interface or base
    method, a registration key, an event or message name, a configuration key), the places it saw
    the list leave out, and a verdict. The review cannot search the repository; the gate runs its
    searches there, and a place they find or the reviewer names that the list does not hold, or a
-   list judged incomplete, blocks: the work returns. For a trace list judged complete, a place that
-   only the searches find is reported under "Not verified" and does not block. A place marked `unchanged` or `unrelated`
+   list judged incomplete, blocks: the work returns. When the review judges a list complete, a place
+   that only its searches find is reported under "Not verified" and does not block if the review's
+   packet held that file whole (not only its diff or an excerpt), and for a trace list in any case. A place marked `unchanged` or `unrelated`
    whose behaviour does change is a P1 finding. The gate also blocks while the review judged other
    records than the current ones, so evidence edited after the review is reviewed again. A later
    review closes a finding about the trace or the ledger by citing

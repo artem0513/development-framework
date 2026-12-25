@@ -33,6 +33,8 @@ class FinishTests(unittest.TestCase):
         self.store.db = sqlite3.connect(':memory:')
         self.store.db.execute('CREATE TABLE runtime_records(kind TEXT, key TEXT, revision INT, payload TEXT, updated TEXT, '
                               'PRIMARY KEY(kind, key))')
+        self.store.db.execute('CREATE TABLE runtime_events(sequence INTEGER PRIMARY KEY, kind TEXT, task_id TEXT, payload TEXT, '
+                              'created TEXT)')
         self.task = {'task_id': 't', 'contract': {'id': 't', 'request': 'Change X'}, 'proposal': {'summary': 'Set X to 2'},
                      'contract_hash': 'contract', 'proposal_hash': 'proposal'}
         snapshot = patch('ase.tasks.TaskService.snapshot', side_effect=lambda task_id: self.task)

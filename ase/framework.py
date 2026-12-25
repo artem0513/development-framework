@@ -111,7 +111,7 @@ def required_verdicts(store, contract, task_id, stage_id=None):
     if required(contract, stage_id):
         rows.append(('Test adequacy', TestAdequacy(store).current_receipt(task_id, stage_id)))
     if blind.enabled(contract):
-        rows.append(('Blind review', read_record(store.db, 'verification_blind', blind.key(task_id, stage_id))['payload']))
+        rows.append((blind.TITLE, read_record(store.db, 'verification_blind', blind.key(task_id, stage_id))['payload']))
     rows.extend(('Review part ' + part['id'],
                  read_record(store.db, 'verification_part', part_key(task_id, stage_id, part['id']))['payload'])
                 for part in parts(contract))

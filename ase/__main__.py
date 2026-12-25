@@ -471,7 +471,8 @@ def parser():
     quick.add_argument("--request", required=True, help="The owner's request (becomes the acceptance criterion)")
     quick.add_argument("--resource", action="append", required=True, dest="resources")
     quick.add_argument("--test", required=True, dest="test_command", help='Test command, e.g. "python -m pytest"')
-    quick.add_argument("--summary", required=True, help="Planned change in one or two sentences")
+    quick.add_argument("--summary", required=True, help="Planned change in one or two sentences, and every choice put to the "
+                       "owner with the option you recommend")
     quick.add_argument("--user-message-ref", required=True)
     quick.add_argument("--backend", default="claude", choices=("codex", "claude", "copilot"))
     quick.add_argument("--intent", required=True, help="Path to the intent contract JSON file: problem, pattern, requirements "
@@ -698,7 +699,13 @@ def _justification_command(store, tasks, task, action, args):
     task_id = args.task_id
     if action == "author-answers":
         from .review.justification_sessions import record_answers
-        return record_answers(store, task_id, None, load(args.file))
+        from .tasks import finish_command
+        recorded = record_answers(store, task_id, None, load(args.file))
+        verdict = GateService(store).gate(task_id)
+        return {**recorded, "reasons": verdict["reasons"],
+                "next_action": finish_command(task_id) if verdict["status"] == "APPROVED" else
+                "Settle the reasons. To correct an answer still listed there, send the file again with all the answers: it "
+                "replaces the recorded ones. The gate reads the answers as recorded, so they alone need no `ase task verify`"}
     if action == "ledger":
         value = justification.validate_ledger(load(args.file))
         with transaction(store.db) as db:

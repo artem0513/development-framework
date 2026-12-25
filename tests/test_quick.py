@@ -284,7 +284,7 @@ class QuickLaneTests(unittest.TestCase):
             request = capture(self.store, {'prompt': 'X must be 2', 'session_id': 's'})['id']
             earlier = capture(self.store, {'prompt': 'Which file is it in?', 'session_id': 's'})['id']
             start(self.store, task_id=task_id, request='X must be 2', resources=['src'], test_command='pytest',
-                  summary='Set X to 2', user_message_ref=request)
+                  summary='Set X to 2 (a, recommended) or read it from a file (b)', user_message_ref=request)
             between = capture(self.store, {'prompt': 'What is this column for?', 'session_id': 's'})['id']
             task = tasks.snapshot(task_id)
             grown = copy.deepcopy(task['contract']); grown['test_adequacy'] = {'version': 1, 'required': True}
@@ -303,6 +303,7 @@ class QuickLaneTests(unittest.TestCase):
                 shown, = approval_words(self.store, tasks.snapshot(task_id))
                 self.assertEqual(shown['words'], 'What is this column for?')
                 self.assertIn('before the plan was recorded', shown['note'])
+                self.assertEqual(shown['answered_plan'], 'Set X to 2 (a, recommended) or read it from a file (b)')
 
     def test_a_message_captured_in_another_chat_does_not_refuse_an_approval_given_in_words(self):
         from ase.prompts import capture
@@ -366,6 +367,13 @@ class QuickLaneTests(unittest.TestCase):
         self.assertEqual(tasks.snapshot('kept'), first)
         kept = revised(first, [place('src/page.py:1'), place('src/page.py:2')])
         self.assertEqual((kept['state'], kept['approved_stage_ids'], kept['proposal']), ('READY', ['implement'], first['proposal']))
+        searched = {**intent['trace'], 'consumers': {'query': [*listed['query'], 'print(X)'], 'places': [
+            {**listed['places'][0], 'why': 'Said more clearly.'}, place('src/page.py:2')]}}
+        plan = tasks.execution_plan(approved('searched')['task_id'])
+        checks = [*plan['checks'], {**plan['checks'][0], 'id': 'added-later'}]
+        tasks.update_execution_plan('searched', {'checks': checks}, expected_revision=plan['revision'])
+        self.assertEqual(revised(tasks.snapshot('searched'), trace=searched)['state'], 'READY')
+        self.assertEqual(tasks.execution_plan('searched')['checks'], checks)
         self.assertEqual(tasks.require_approval('kept', 'implement')['contract_hash'], kept['contract_hash'])
         self.assertEqual(read_record(self.store.db, 'approval', 'kept')['payload'],
                          {**before, 'contract_hash': kept['contract_hash'], 'proposal_hash': kept['proposal_hash'],
@@ -380,12 +388,18 @@ class QuickLaneTests(unittest.TestCase):
         trace = intent['trace']
         for name, add, changes in (('changed', [place('src/page.py:1', 'changed')], {}),
                                    ('removed', [], {'trace': {**trace, 'consumers': {**listed, 'places': [place('src/page.py:1')]}}}),
-                                   ('reworded', [], {'trace': {**trace, 'consumers': {**listed, 'places': [place('src/app.py:1')]}}}),
-                                   ('query', [], {'trace': {**trace, 'consumers': {**listed, 'query': ['X = 1', 'print(X)'],
+                                   ('effect', [], {'trace': {**trace, 'consumers': {**listed, 'places': [
+                                       {**listed['places'][0], 'effect': 'unrelated'}]}}}),
+                                   ('query', [], {'trace': {**trace, 'consumers': {**listed, 'query': ['print(X)'],
                                                                                    'places': [*listed['places'], place('src/page.py:2')]}}}),
+                                   ('unverified', [], {'trace': {**trace, 'unverified': ['Who reads X elsewhere.']}}),
                                    ('requirement', [place('src/page.py:1')], {'requirements': [{'id': 'R1', 'text': 'X is 3.'}]})):
             with self.subTest(name=name):
                 self.assertEqual(revised(approved(name), add, **changes)['state'], 'DRAFT')
+        moved = {**listed, 'places': [*listed['places'], place('src/page.py:2', 'changed')]}
+        told = approved('told', {**intent, 'trace': {**trace, 'consumers': moved}})
+        moved = {**moved, 'places': [*listed['places'], {**moved['places'][1], 'why': 'The page shows more.'}]}
+        self.assertEqual(revised(told, trace={**trace, 'consumers': moved})['state'], 'DRAFT')
         for number, (progress, state) in enumerate((({'phase': 'REJECTED'}, 'READY'), ({'phase': 'NEEDS_APPROVAL'}, 'DRAFT'),
                                                     ({'phase': 'CANDIDATE_BLOCKED'}, 'DRAFT'),
                                                     ({'phase': 'VERIFYING', 'diagnostic_blocker': 'stopped'}, 'DRAFT'))):
@@ -397,6 +411,20 @@ class QuickLaneTests(unittest.TestCase):
         paused = approved('paused')
         paused = tasks.transition('paused', 'PAUSED', expected_revision=paused['revision'], reason='The owner paused it')
         self.assertEqual(revised(paused, [place('src/page.py:1')])['state'], 'DRAFT')
+
+    def test_a_yes_in_advance_that_answered_an_earlier_plan_names_that_plan(self):
+        from ase.prompts import capture
+        from ase.tasks import approval_words
+        tasks, _, place, approved, revised = self.traced_plans()
+        for summary, answered in (('Read X from a file', 'Set X to 2'), ('Set X to 2', None)):
+            with self.subTest(summary=summary):
+                task = revised(approved('ahead-' + str(len(summary))), [place('src/page.py:1')])
+                reply = capture(self.store, {'prompt': 'the second one, and do not ask again', 'session_id': 's'})['id']
+                changed = revised(task, problem='Readers see an old number.')
+                changed = tasks.propose(task['task_id'], {**task['proposal'], 'summary': summary}, expected_revision=changed['revision'])
+                tasks.approve(task['task_id'], proposal_hash=changed['proposal_hash'], user_message_ref=reply,
+                              approved_stage_ids=['implement'], owner_preapproved=True)
+                self.assertEqual(approval_words(self.store, tasks.snapshot(task['task_id']))[0].get('answered_plan'), answered)
 
     def test_a_kept_approval_keeps_the_recorded_steps(self):
         from ase.obligations import _step_items, step

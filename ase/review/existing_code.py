@@ -5,7 +5,7 @@ import re
 
 from .comments import GENERATED_FILE, comment_only_lines, language, unparsed
 from .complexity import MAX_LINE_CHARACTERS, NOT_PRODUCTION, count, cut
-from .hunks import NOT_NAMES, _block_end, _definitions, _enum_source, _indent, _openings, identifier_words
+from .hunks import NOT_NAMES, STRING, _block_end, _definitions, _enum_source, _indent, _openings, identifier_words
 from .tracing import read_corpus
 
 IDIOM_PLACES = 5
@@ -22,7 +22,6 @@ KEYWORDS = NOT_NAMES | set(keyword.kwlist) | {
     'bool', 'const', 'false', 'function', 'int', 'let', 'null', 'private', 'public', 'self', 'static', 'string', 'this',
     'true', 'undefined', 'var', 'void'}
 LONG_ENOUGH = re.compile(r'(?:\W*\w){8}')
-STRING = re.compile(r'''("[^"\n]*"|'[^'\n]*')''')
 OWN_NAME = re.compile(r'(?<![.\w@])[a-z_]\w*(?!\w|\s*\()')
 NAME = re.compile(r'[A-Za-z_]\w+')
 IMPORT_OR_ITEM = re.compile(r'''(?:import|use|package|namespace)\s|from\s+\S+\s+import\b|(?:export\s.*|\}\s*)\bfrom\b|#include\b|'''

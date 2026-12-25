@@ -594,7 +594,7 @@ class LeadReview:
         example['assertion'] = '<what this executed check/source shows for this row>'
         capture_template = {
             'origin': {'backend': owner['backend'], 'thread_id': owner['thread_id'], 'host_id': owner['host_id'],
-                'turn_ref': '<reference of the native turn that produced this assessment>'},
+                'turn_ref': '<reference of the native turn that produced this assessment, unique per pass: prompt:ID#pass-' + str(len(value['seen_turns']) + 1) + '>'},
             'assessment': {
                 'requirements': [{'id': row['id'], 'expected_sha256': row['expected_sha256'], 'status': '<PASS|FAIL|UNVERIFIED>',
                     'evidence': [dict(example)], 'reason': '<why>'} for row in ticket['requirements']['requirements']],
@@ -780,7 +780,8 @@ class LeadReview:
                 raise ValueError('Replace the capture_template placeholder ' + placeholder + ' with the observed value')
             self._validate(payload, ticket)
             if payload['origin']['turn_ref'] in value['seen_turns']:
-                raise ValueError('Native turn was reused for another lead pass')
+                raise ValueError('Native turn was reused for another lead pass: give each pass its own turn_ref, for a further '
+                                 'pass in the same turn prompt:ID#pass-' + str(len(value['seen_turns']) + 1))
             # Deterministic bytes let the same already-observed native response
             # finish a partial write. No new timestamp forces a different seal.
             candidate = {'ticket': ticket, 'result': copy.deepcopy(payload)}

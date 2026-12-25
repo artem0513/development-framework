@@ -18,7 +18,8 @@ set (a shared component, an options default).
   the new server check, so the owner approves that new refusal with the plan.
 - Single source: a value used in several places is defined once, at the source the pattern
   dictates, with one unit end to end; never repeated per consumer. A plain internal status or kind
-  its siblings compare inline, with no constant or helper for it, is not such a value. A condition
+  its siblings compare inline, with no constant or helper for it, is not such a value; where the
+  other values of its set are constants, add the missing one beside them and use it. A condition
   over enum members that several places repeat is derived from the definition the project keeps for
   that set; where it keeps none, adding one is the owner's decision and the condition stays inline.
 - "Fully solves" includes the tiers and configuration the pattern requires: small does not mean
@@ -53,8 +54,9 @@ on (`change_justification: {"version": 1}`); the quick lane takes `--intent FILE
   "unchanged": ["access", "visibility", "order", "messages", "signatures", "shared_files"],
   "trace": {
     "path": ["src/api/orders.py:41 the endpoint passes the order id", "src/orders/service.py:88 cancel lets only open orders through"],
-    "entry_points": {"query": ["cancel_order("], "places": [
+    "entry_points": {"query": ["cancel_order"], "places": [
       {"at": "src/api/orders.py:41", "effect": "requested", "why": "The endpoint the ticket names."},
+      {"at": "src/orders/service.py:86", "effect": "requested", "why": "The definition."},
       {"at": "src/jobs/expiry.py:20", "effect": "unchanged", "why": "Expiry passes only open orders, which still cancel."}]},
     "consumers": {"query": ["OrderCancelled"], "places": [
       {"at": "src/billing/refunds.py:12", "effect": "requested", "why": "Refunds the newly cancellable held orders."}]},
@@ -71,7 +73,10 @@ on (`change_justification: {"version": 1}`); the quick lane takes `--intent FILE
   `changed` (behaviour changes here outside the ticket's flow: put it to the owner in the plan) or
   `unrelated` (the match is not a use of the traced code). `unverified` names what no search here
   reaches (calls through an interface, a registration, reflection or configuration; other
-  repositories; stored data), or is empty. `ase task find TASK --query ...` prints the places as
+  repositories; stored data), or is empty. Search for the bare name (`cancel_order`, not
+  `cancel_order(`): it also finds imports and references without a call. A value that travels whole
+  (an order returned, stored or serialized) is consumed by every place that hands it on, not only by
+  those that read the changed field. `ase task find TASK --query ...` prints the places as
   the gate finds them, with paths as citations use them (from the workspace root; a path with a
   space, or a file without an extension, is cited in backticks: `` `docs/Release Notes.md:4` ``);
   `--before` searches the base: the recorded baseline, else the contract's base ref, else the tree.
@@ -107,8 +112,12 @@ on (`change_justification: {"version": 1}`); the quick lane takes `--intent FILE
   category. A contract from
   before this requirement is reported as unverified.
 - `unchanged` keeps the six default categories (access, roles and authorization; visibility; order
-  of existing checks; user-visible messages and status codes; public signatures and parameters,
-  including new exception types; shared or global files); add more as text.
+  of existing checks; user-visible messages and status codes; public signatures and contracts: what
+  existing code or an endpoint takes, returns (a new field included) and throws, its side effects,
+  and any new exception type; shared or global files); add more as text. The reviewers judge the
+  diff by this list, so name every category the requirement itself changes, and every place it
+  reaches, in the plan the owner approves: a category or a `changed` place found later needs a
+  second yes; other places are added with `ase task revise` and the approval stays.
 
 ## 2. Change ledger (implementation)
 
@@ -125,7 +134,7 @@ folder (it is not part of the diff):
 ```json
 {"version": 1, "entries": [
   {"hunk": "src/a.py#1a2b3c4d5e6f", "reason": "implements:R1", "why": "One sentence for the ticket author."},
-  {"hunk": "tests/test_a.py#...", "reason": "required_by:src/a.py#1a2b3c4d5e6f", "why": "..."},
+  {"hunk": "tests/test_a.py#...", "reason": "required_by:src/a.py#1a2b3c4d5e6f", "why": "..."}
 ]}
 ```
 
@@ -161,7 +170,7 @@ folder (it is not part of the diff):
   an error, or a null-like return, appears in or disappears from an existing code file
   (`failure_lines`), lists in `callers` every place a search for that code finds in the current
   version, in the same form as the trace's lists:
-  `"callers": {"query": ["cancel_order("], "places": [{"at": "src/jobs/expiry.py:20", "effect": "unchanged", "why": "..."}], "unverified": "..."}`.
+  `"callers": {"query": ["cancel_order"], "places": [{"at": "src/jobs/expiry.py:20", "effect": "unchanged", "why": "..."}, ...], "unverified": "..."}`.
   The query names the changed function or text of its changed lines; `ase task find TASK --query
   ...` prints what the gate will find. A search that finds nothing in either version proves
   nothing; finding a function only in the base proves no use is left, and is accepted only when the
@@ -224,6 +233,7 @@ repository under `docs/`); read it only to tune a check.
 
 - Answer the questions with `ase task author-answers TASK --file answers.json` after first trying to prove each one right
   (`grounds`: the hunk's own `Rk` or an owner approval; `evidence`: the `path:line` lines that settle it).
+  It returns what still blocks; for answers alone do not run `ase task verify` again.
 - Run `ase task ablate TASK`: a hunk the checks pass without is unnecessary; what no automated check covers is recorded as
   `coverage_gap`.
 

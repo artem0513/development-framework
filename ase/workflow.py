@@ -24,7 +24,8 @@ from .state import append_event, encode, hash_value, read_record, text, transact
 from .store import now
 from .projects import _safe_state
 from .native_paths import logical_path, state_io
-from .tasks import (DIAGNOSTIC_APPROVAL_ACTION, TERMINAL_STATES, TaskService, approval_for_stage, current_candidate_blocker,
+from .prompts import MAX_TEXT
+from .tasks import (DIAGNOSTIC_APPROVAL_ACTION, TERMINAL_STATES, TaskService, approval_for_stage, approval_words, current_candidate_blocker,
                     diagnostic_approval_pending, proposal_sequence, record_baseline)
 from .recovery import initial_history, bind_stage, canonical_failures, progress_tokens, group_tokens, original_case_progress, task_bound_contexts, initialize_timing, task_active_seconds
 
@@ -1228,7 +1229,8 @@ class WorkflowController:
         if task['contract'].get('context_transport') and len(encode(packet).encode('utf-8')) > 700000:
             handoff['context_transport'] = {'version': 1, 'layout': 'source_text_v1'}
         approved = task['approved_stage_ids']
-        proposal = {'proposal': task.get('proposal'), 'approved_stage_ids': approved}
+        proposal = {'proposal': task.get('proposal'), 'approved_stage_ids': approved,
+                    'owner_replies': approval_words(self.store, task, MAX_TEXT)}
         if task['contract'].get('parent_task_id'):
             if not approved:
                 raise ValueError('Current stage requires explicit approval')
@@ -1246,7 +1248,7 @@ class WorkflowController:
             proposal['approved_stage_ids'] = current['approved_stage_ids']
             proposal['ancestor_proposals'] = [
                 {'task_id': parent['task_id'], 'stage_id': mapped_stage, 'proposal': parent['proposal'],
-                 'proposal_sha256': parent['proposal_hash']}
+                 'proposal_sha256': parent['proposal_hash'], 'owner_replies': approval_words(self.store, parent, MAX_TEXT)}
                 for parent, mapped_stage in parents if parent.get('proposal')]
         handoff['task_proposal'] = ({'withheld': justification_sessions.WITHHELD} if justification_pass
                                     else {'withheld': blind.WITHHELD} if blind_pass else proposal)
@@ -1343,7 +1345,20 @@ class WorkflowController:
             with transaction(self.store.db):
                 return self._finish_run(task_id, task, session_id, verdict, reason, journal, root_id, stop_hint)
 
-    def _finish_run(self, task_id, task, session_id, verdict, reason, journal, root_id, stop_hint=None):
+    def _own_edits(self, task_id, reason):
+        from .workspace_state import listed
+        applied = [json.loads(row[0]) for row in self.store.db.execute("SELECT payload FROM runtime_events WHERE task_id=? "
+                   "AND kind='local_edit_applied' AND sequence>(SELECT COALESCE(MAX(sequence),0) FROM runtime_events "
+                   "WHERE task_id=? AND event_key LIKE '%:finish:summary') ORDER BY sequence", (task_id, task_id))]
+        changed = ["This task's own implementation session changed " + listed(row["paths"]) + ": "
+                   + row["summary"].rstrip(". ") + ". " for row in applied if row.get("paths")]
+        if changed and reason in {"blocked", "awaiting_lead_review", "awaiting_approval"}:
+            changed.append("These edits are this task's own work: read the diff, correct what does not fit the plan approved "
+                           "now and record the ledger entries; a repair that keeps the approved behaviour needs no owner "
+                           "question. Then: ")
+        return "".join(changed)
+
+    def _finish_run(self, task_id, task, session_id, verdict, reason, journal, root_id, stop_hint):
         # BEGIN IMMEDIATE serializes this decision with a concurrent stop. A
         # stop committed first wins even when the last verifier returned PASS.
         if self._stop_requested(task_id):
@@ -1383,6 +1398,7 @@ class WorkflowController:
             next_action = "Record the owner's decision on the pending stage before executing it"
         else:
             next_action = "Inspect the reported blockers and reconcile actual effects before you resume"
+        own_edits = self._own_edits(task_id, reason)
         closure = journal.finish_session(task_id, session_id, {"finish_reason": reason, "summary": summary,
             "next_action": next_action,
             "context": {"summary": journal.request_summary(task), "limitations": ["Dated task context is retained alongside other tasks; verify current sources before reuse"]},
@@ -1390,6 +1406,9 @@ class WorkflowController:
             "blockers": [] if reason in {'completed', 'awaiting_lead_review', 'superseded'} else [{"id": "execution-blocker", "reason": summary, "next_probe": "Inspect current gate and stage state before resume"}]},
             closure_key=session_id + ":finish", expected_revision=checkpoint_revision, expected_context_revision=journal.context()["revision"])
         self._save("active_workflow", root_id, None)
+        if own_edits:
+            left = verdict.get("next_action") if reason == "completed" else None
+            verdict = {**verdict, "next_action": own_edits + (left or next_action)}
         return {**verdict, "session_id": session_id, "closure": closure}
 
     def _prerequisite_stages(self, task, stage):
