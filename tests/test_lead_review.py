@@ -19,7 +19,7 @@ from ase.state import read_record, transaction, write_record
 from ase.protocol import canonical
 from ase.store import Store
 from ase.tasks import TaskService, validate_contract_v2
-from ase.coordinator import CoordinatorEvents
+from ase.coordinator import Coordinator
 from ase.workflow import WorkflowController
 import test_runner as transport
 
@@ -52,7 +52,7 @@ class LeadReviewTests(unittest.TestCase):
             'stages': [{'id': 'finish', 'acceptance_ids': ['RULE']}], 'unknowns': []}
         self.tasks.create(self.contract)
         self.approve('Initial approved business wording')
-        CoordinatorEvents(self.store).bind('lead', {'backend': 'codex', 'host_id': 'local', 'thread_id': OWNER}, user_message_ref='test:original-user', expected_revision=0)
+        Coordinator(self.store).bind('lead', {'backend': 'codex', 'host_id': 'local', 'thread_id': OWNER}, user_message_ref='test:original-user', expected_revision=0)
         self.controller = WorkflowController(self.store)
         self.controller.check('lead')
         self.service = self.module.LeadReview(self.store)
@@ -1075,7 +1075,7 @@ class LeadReviewTests(unittest.TestCase):
         args = parser().parse_args(shlex.split(run.group(1))[1:])
         self.assertEqual((args.action, args.task_id), ('run', 'unbound'))
         self.assertEqual(self.tasks.readiness('unbound')['next_action'], '`ase task run unbound`')
-        CoordinatorEvents(self.store).bind_local('unbound', backend='claude', user_message_ref='test:approved', expected_revision=0)
+        Coordinator(self.store).bind_local('unbound', backend='claude', user_message_ref='test:approved', expected_revision=0)
         self.assertEqual(self.tasks.readiness('unbound', include_progress=True)['next_action'], '`ase task run unbound`')
 
     @staticmethod

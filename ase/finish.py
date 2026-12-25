@@ -339,21 +339,7 @@ def finish(store, task_id, base, *, allow_protected=False, allow_large=False, al
         owner_review = ('Approved in advance (' + ', '.join(preapproved) + ') without a plan review: '
                         'report every HIGH, MEDIUM and LOW decision taken, with its option and score, first.')
     status = 'BLOCKED' if reasons and blocked else 'NOT_READY' if reasons else 'REVIEW' if review else 'READY'
-    from .coordinator import CoordinatorEvents
-    # The original lead processes its inbox before the final report; acknowledgement is not a completion condition.
-    inbox = CoordinatorEvents(store).pending(task_id)
-    events_hint = None
-    if inbox['events']:
-        events_hint = (f"{len(inbox['events'])} coordinator event(s) are not processed by the original lead (does not change "
-                       f"{status}). Run each next_command: a PENDING event is claimed first, then classify the result against "
-                       "the current evidence and rerun `ase task finish` to get the ack command for the claimed event.")
-        if not inbox['bound']:
-            from .lead_review import bind_local_action
-            from .state import read_record
-            revision = read_record(store.db, 'coordinator', CoordinatorEvents(store)._root(task_id))['revision']
-            events_hint = bind_local_action(task_id, revision) + ' Then use its thread_id. ' + events_hint
     return {'owner_review': owner_review, 'status': status,
-            'pending_events': inbox['events'], 'pending_events_hint': events_hint,
             'head': head, 'base': base, 'merge_base': fork, 'repository': str(repo), 'gate_status': gate.get('status'), 'overrides': overrides,
             'override_owner': override_owner, 'needs_owner_review': review, 'owner_asserted': asserted,
             'not_verified': not_verified, 'for_the_owner': for_owner, 'owner_replies': approval_words(store, task),

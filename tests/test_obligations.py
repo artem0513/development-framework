@@ -575,7 +575,7 @@ class OpenItemsCliTests(unittest.TestCase):
         self.assertEqual((self.owned("creator"), self.owned("reader")), (["orders"], []))
         self.chat("approver", "task", "approve", "orders", "--proposal-hash", task["proposal_hash"], "--stage", "draft",
                   "--user-message-ref", "chat:approved")
-        for command in (("status",), ("report",), ("gate",), ("coverage",), ("continuity-snapshot",), ("events", "list"),
+        for command in (("status",), ("report",), ("gate",), ("coverage",), ("continuity-snapshot",),
                         *(("task", name) for name in ("status", "gate", "open-items", "findings", "hunks"))):
             with self.subTest(command=command):
                 self.assertNotIn("error", self.chat("reader", *command, "orders"))
@@ -687,7 +687,6 @@ class ResumeAndCancelTests(ObligationTestCase):
         self.assertTrue(any("plan step S1 open" in item for item in brief["open_items"]), brief["open_items"])
         self.assertIn("this list leaves the gate out", brief["open_items"][-1])
         self.assertEqual(brief["uncommitted"], ["unknown: no Git root in this folder"])
-        self.assertNotIn("coordinator_events", brief)
         self.assertLess(len(json.dumps(brief)), len(json.dumps(Continuity(self.store).restore(task), default=str)))
 
     def test_a_helper_that_objected_is_listed_before_the_others(self):

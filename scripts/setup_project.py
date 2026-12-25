@@ -28,7 +28,7 @@ HOOK_QUESTION = (
     'Add the framework hooks for {agent}? They record your messages, so that an approval can point to your own words, and '
     'stop {stops}.{looks} They are kept in a local file that Git does not see, and can be removed at any time. Recommended, '
     'unless your workplace forbids hooks.')
-HOOK_STOPS = {'claude': 'a push to the main branch, a force push, --no-verify, a merge and an added code comment',
+HOOK_STOPS = {'claude': 'a force push, --no-verify, a merge and an added code comment, and wait for your click before a push to the main branch',
               'copilot': 'a push to the main branch, a force push, --no-verify and a merge'}
 HOOK_LOOKS = {'claude': ' They also send the bot back to look into the project when it asks, recommends or refuses after opening almost '
                         'nothing, and over its own new code; that makes coding tasks longer and asks the haiku model.',

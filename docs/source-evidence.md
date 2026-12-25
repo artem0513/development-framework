@@ -7,6 +7,11 @@ artifact bindings under `_ase_context/`.
 
 ## Required inputs, optional inputs and outputs
 
+In a software task, files that Git ignores (local settings, generated code) are not in the source
+fingerprint: changing one does not make an approval stale. To count one, name that exact file as a
+dependency; an ignored folder counts only as a required dependency, and inside a declared nested
+clone it never counts: name the exact files there.
+
 Discovery dependencies are required inputs by default. A dependency can declare
 `required: false` or name the stages that need it:
 

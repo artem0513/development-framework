@@ -613,12 +613,46 @@ class HookTests(unittest.TestCase):
         self.repo.write('src/m.py', 'X = 1\n')
         self.repo.commit('module')
         self.repo.write('src/m.py', 'X = 1  # unstaged\n')
+        self.repo.write('new.py', 'Y = 1  # untracked\n')
         bash = {'tool_name': 'Bash', 'cwd': str(self.repo.path)}
-        for command in ('git add -A && git commit -m x', 'git add src/m.py; git commit -m x'):
+        everything = 'every changed file counts'
+        for command, found in (('git add -A && git commit -m x', everything), ('git add src/m.py; git commit -m x', everything),
+                               ('cd src && git add . && git commit -m x', everything), ('git add "(grp)/n.py" && git commit -m x', everything),
+                               ('git add ~/repo/new.py && git commit -m x', everything), ('git add src\ngit commit -m x src/m.py', everything),
+                               ('git add new.py && git add src && git -C . commit -m x', everything),
+                               ("git add new.py && sh -c 'git commit -m x'", 'as its own command'),
+                               ('sh -c "git add -A && git commit -m x"', 'as its own command'),
+                               ('git --work-tree build add -A && git commit -m x', 'as its own command'),
+                               ('GIT_WORK_TREE=build git add -A && git commit -m x', 'as its own command'),
+                               ('git -c core.excludesFile= add new.py && git commit -m x', 'as its own command'),
+                               ('git add -A && git --work-tree=build commit -m x', 'as its own command'),
+                               ('while git add . && git commit -m x; do cp a b; done', 'as its own command'),
+                               ('git add "-f" new.py && git commit -m x', 'as its own command'),
+                               ('git add {new,m}.py && git commit -m x', 'as its own command'),
+                               ('F="new.py src/m.py"; git add $F && git commit -m x', 'as its own command'),
+                               ('git add "$F" && git commit -m x', 'as its own command'),
+                               ('git add -f new.py && git commit -m x', 'as its own command'),
+                               ('git add -A && python make.py && git commit -m x', 'as its own command'),
+                               ('sh -c "git add -A" && git commit -m x', 'as its own command')):
             with self.subTest(command=command):
                 decision, reason = guard({**bash, 'tool_input': {'command': command}})
                 self.assertEqual(decision, 'deny')
-                self.assertIn('as its own command', reason)
+                self.assertIn(found, reason)
+                if found == everything:
+                    self.assertIn('# untracked', reason)
+                    self.assertIn('# unstaged', reason)
+        inside = {'tool_name': 'PowerShell', 'cwd': str(self.repo.path / 'src')}
+        for command in ('git add (Get-Content list.txt); git commit -m x', 'cd (Split-Path $PWD); git add .; git commit -m x',
+                        'git add .; cd (Join-Path .. other); git commit -am x', "git add new.py,'-f'; git commit -m x", 'git add @o; git commit -m x'):
+            with self.subTest(command=command):
+                self.assertIn('as its own command', guard({**inside, 'tool_input': {'command': command}})[1])
+        self.repo.write('src/m.py', 'X = 1\n')
+        (self.repo.path / 'new.py').unlink()
+        for command in ('git add -A && git commit -m x', 'cd src && git add .; git commit -m x && echo done'):
+            with self.subTest(command=command):
+                self.assertEqual(guard({**bash, 'tool_input': {'command': command}}), (None, ''))
+        self.assertEqual(guard({**bash, 'tool_input': {'command': 'git add . && git commit -m x; cp a b; git commit -am y'}})[0], 'deny')
+        self.repo.write('src/m.py', 'X = 1  # unstaged\n')
         for command in ('git commit -m x .', 'git commit -m x src', 'git commit -m x src/m.py', 'git commit -m x -- "*.py"',
                         'git commit -am x', 'git commit --pathspec-from-file=list.txt -m x', 'git commit -m x :/src/m.py'):
             with self.subTest(command=command):

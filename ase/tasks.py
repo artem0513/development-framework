@@ -330,10 +330,7 @@ def _post_run_next_action(store, task):
     if task['state'] in {'BLOCKED', 'PAUSED'}:
         return 'Address the blockers the last run reported, then ' + run_command(store, task)
     if gate.get('status') == 'APPROVED' and gate.get('contract_hash') == task['contract_hash']:
-        from .coordinator import CoordinatorEvents
-        pending = CoordinatorEvents(store).snapshot(task_id)['pending_count']
-        return ('The last whole-task gate is APPROVED: ' + finish_command(task_id)
-                + (f', then process {pending} pending lead inbox event(s) (listed by `ase task finish`)' if pending else ''))
+        return 'The last whole-task gate is APPROVED: ' + finish_command(task_id)
     if task['state'] in {'EXECUTING', 'VALIDATING', 'DIAGNOSING'}:
         return 'A run is in progress; if its coordinator ended without a closure, `ase task resume ' + task_id + '`'
     if gate.get('status') == 'REJECTED':

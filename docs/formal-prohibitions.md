@@ -66,7 +66,7 @@ prints `describe()`: `path:line: no_new_comments: <comment> (remove this comment
 | Runtime candidate edits (`ase` implementation sessions, `prepare_local_edits`) | each file a candidate would write, against the file on disk and HEAD | **prevented before the write**: the candidate is held | nothing |
 | Pre-write hook (Claude Code `PreToolUse` on Write, Edit, MultiEdit, NotebookEdit) | the proposed file against the file on disk and the base, files inside a Git repository | **prevented before the write**: the tool call is denied; a whole comment another tracked file already holds as a comment (a possible move with its code) is only warned about and left to the gate and finish | `scripts/install_agent_hooks.py --repo PROJECT` (opt-in, never installed automatically; the guard runs with `--comments`) |
 | Gate (`ase gate`, `ase task finish`, `ase publish`) | the task's working tree against its recorded baseline (or the one taken at approval), every software task; without either it lists the rule as not checked | blocks APPROVED | nothing |
-| Commit guard (same hook, `git commit` in Bash or PowerShell) | the index; with `-a`, `--patch`, paths (files, folders, globs) or `--pathspec-from-file`, also the working tree it commits; `cd` and `-C` are followed | **commit denied**; a commit chained after another command (`git add -A && git commit`, also inside `sh -c`) is denied with a request to run it on its own, because the hook runs before the line | the hook with `--comments` |
+| Commit guard (same hook, `git commit` in Bash or PowerShell) | the index; with `-a`, `--patch`, paths (files, folders, globs) or `--pathspec-from-file`, also the working tree it commits; when the line starts with a plain `git add` (after `cd` if needed), every changed and new file; `cd` and `-C` are followed | **commit denied**; a commit chained after any other command (`python make.py && git commit`, `git add -f`, `git add $FILES`, also inside `sh -c`) is denied with a request to run it on its own, because the hook runs before the line | the hook with `--comments` |
 | `ase task finish` | commits `merge-base..HEAD` (via ci-check), the index, the working tree and new files, each against its own stage and the merge-base | NOT_READY, with stage labels | nothing |
 | Push guard (`git push`, `gh pr create` in Bash or PowerShell) | `ase ci-check` on `merge-base..HEAD` | **push denied** | the hook with `--ci-base` |
 | `ase ci-check` in trusted CI (`templates/ci/ase-merge-check.yml`) | the PR's commits, rules from the base revision | **merge blocked** | a required status check in server-side branch protection |
@@ -114,7 +114,8 @@ diff budget, test removal, skipped tests or protected paths, never skips it.
   as a division; MySQL `#` comments and backslash escapes in SQL strings, Perl POD and `#if 0`
   blocks are not read as such. The commit guard does not expand Git aliases (`git ci -am`) or
   commands run through `eval` or `xargs`; finish, the push guard and CI still judge what such a
-  commit adds. A Groovy slashy string (`/.../`) is read as code only when it holds no `//`.
+  commit adds. In a line that adds named files and commits them, a comment also counts as moved when
+  its old place was changed but not added. A Groovy slashy string (`/.../`) is read as code only when it holds no `//`.
 
 ## Enforcement options (not installed; the owner decides per repository)
 

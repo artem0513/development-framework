@@ -10,7 +10,7 @@ from unittest.mock import patch
 import test_lead_review as support
 import test_review_packet
 from ase import lead_inputs, lead_review, source_coverage
-from ase.coordinator import CoordinatorEvents
+from ase.coordinator import Coordinator
 from ase.discovery import discover_capabilities, record_discovery
 from ase.gates import source_snapshot
 from ase.lead_review import LeadReview
@@ -54,7 +54,7 @@ class LeadInventoryTests(unittest.TestCase):
             'stages': [{'id': 'finish', 'acceptance_ids': ['RULE']}]})
         case.approve('Change one tracked file')
         record_baseline(case.store, 'lead', case.tasks.snapshot('lead')['contract'])
-        CoordinatorEvents(case.store).bind('lead', {'backend': 'codex', 'host_id': 'local', 'thread_id': support.OWNER},
+        Coordinator(case.store).bind('lead', {'backend': 'codex', 'host_id': 'local', 'thread_id': support.OWNER},
                                            user_message_ref='test:lead', expected_revision=0)
         guide.write_bytes(b'after')
         self.assertEqual(git(case.root, 'diff', '--name-only', 'HEAD'), guide_name)

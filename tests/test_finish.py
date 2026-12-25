@@ -60,48 +60,6 @@ class FinishTests(unittest.TestCase):
         self.assertEqual([f['level'] for f in result['ci_check']['findings'] if f['check'] == 'no_test_changes'], ['INFO'])
         self.assertIn('## t: gate APPROVED', result['pr_body'])
         self.assertEqual(len(result['head']), 40)
-        self.assertEqual(result['pending_events'], [])
-        self.assertIsNone(result['pending_events_hint'])
-
-    def test_unprocessed_inbox_events_are_reported_without_changing_ready(self):
-        from ase.coordinator import CoordinatorEvents
-        inbox = CoordinatorEvents(self.store)
-        owner = inbox.bind_local('t', backend='copilot', user_message_ref='test:lead', expected_revision=0)
-        thread = owner['payload']['destination']['thread_id']
-        for role in ('ac', 'review'):
-            inbox.record_receipt('t', role, {'execution_id': role + '-1', 'status': 'APPROVED',
-                                             'artifact_root': str(self.repo / role)})
-        first, second = [row['payload']['id'] for row in inbox.snapshot('t')['events']]
-        claimed = inbox.claim('t', first, thread_id=thread, expected_revision=1)
-        result = self.run_finish('APPROVED')
-        self.assertEqual(result['status'], 'READY', result['reasons'])
-        by_id = {row['id']: row for row in result['pending_events']}
-        self.assertEqual(set(by_id), {first, second})
-        self.assertEqual(by_id[second]['next_command'],
-                         f'ase events claim t {second} --thread-id {thread} --expected-revision 1')
-        self.assertEqual(by_id[first]['processing'], 'CLAIMED')
-        self.assertIn(f"ase events ack t {first} --processing-id {claimed['payload']['processing']['id']} "
-                      f'--thread-id {thread} ', by_id[first]['next_command'])
-        self.assertIn('--expected-revision 2', by_id[first]['next_command'])
-        self.assertIn('2 coordinator event(s)', result['pending_events_hint'])
-        self.assertIn('does not change READY', result['pending_events_hint'])
-        self.assertNotIn('bind-local', result['pending_events_hint'])
-        self.assertNotIn(first, result['pr_body'])
-        inbox.ack('t', first, processing_id=claimed['payload']['processing']['id'], thread_id=thread,
-                  outcome='handled', evidence='checkpoint', expected_revision=2)
-        self.assertEqual([row['id'] for row in self.run_finish('APPROVED')['pending_events']], [second])
-
-    def test_unbound_inbox_hint_says_to_bind_the_original_lead_first(self):
-        from ase.coordinator import CoordinatorEvents
-        CoordinatorEvents(self.store).record_receipt('t', 'adequacy', {'execution_id': 'a-1', 'status': 'APPROVED',
-                                                                        'artifact_root': str(self.repo / 'a')})
-        result = self.run_finish('APPROVED')
-        self.assertEqual(result['status'], 'READY', result['reasons'])
-        self.assertEqual(result['pending_events'][0]['source_kind'], 'adequacy')
-        self.assertIn('--thread-id <thread_id from bind-local>', result['pending_events'][0]['next_command'])
-        self.assertTrue(result['pending_events_hint'].startswith('Bind this original lead chat as the task coordinator'))
-        self.assertIn('`ase events bind-local t --backend', result['pending_events_hint'])
-        self.assertIn('--expected-revision 0`', result['pending_events_hint'])
 
     def test_quick_lane_task_is_held_to_the_small_diff_budget(self):
         self.write('big.py', ''.join(f'v{i} = {i}\n' for i in range(400)))

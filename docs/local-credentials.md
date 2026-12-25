@@ -19,7 +19,7 @@ To change only the nonsecret `env` and/or `session` settings, create a separate 
 ase --home C:\Private\ASE credentials configure example-service --target https://service.example --file C:\Private\settings.json
 ```
 
-Use `{"session":null}` to remove a session recipe. Do not put secret values in command arguments. An optional `session` object has `probe` and `login` recipes, each with an absolute executable path in `argv` and a timeout in seconds, for example:
+Use `{"session":null}` to remove a session recipe. Do not put secret values in command arguments. An optional `session` object has `probe` and `login` recipes, each with an absolute executable path in `argv` and a timeout in seconds. Recipes start in the state home, not in the project folder, so every other path in `argv` must be absolute too. For example:
 
 ```json
 {"session":{"probe":{"argv":["C:\\Tools\\service-adapter.exe","probe"],"timeout":30},"login":{"argv":["C:\\Tools\\service-adapter.exe","login"],"timeout":60}}}
@@ -51,4 +51,4 @@ The built-in HTTP observation supports only GET and HEAD with basic or bearer au
 
 Recipe arguments cannot contain raw or supported encoded secret forms, including composite Basic credentials. Invalid configuration is rejected atomically, including during rotation. HTTP401/403 are typed authentication/authority blockers; raw response bodies from those failures are withheld. A completed task may refresh authenticated observations/checks but cannot replay its completed mutations.
 
-The input import file stays unchanged; protect or remove that original file separately. Native CLIs may maintain their own session caches. Windows DPAPI protects this vault under the current user, not against other code with that user's rights; see [Microsoft's API documentation](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata). Actual final checks, source boundaries, supported protocols and remaining limits are recorded in the [credential validation report](local-credentials-validation-2026-11-12.md).
+The input import file stays unchanged; protect or remove that original file separately. Native CLIs may maintain their own session caches. Windows DPAPI protects this vault under the current user, not against other code with that user's rights; see [Microsoft's API documentation](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata).

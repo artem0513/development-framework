@@ -1,7 +1,7 @@
 """Install opt-in agent hooks into ONE project: Claude Code's personal `.claude/settings.local.json` or,
 with `--target copilot`, the local Copilot settings `.github/copilot/settings.local.json`.
 
-- PreToolUse (Claude `Bash`, Copilot `bash|powershell`): pretooluse_guard.py denies default-branch/force pushes,
+- PreToolUse (Claude `Bash`, Copilot `bash|powershell`): pretooluse_guard.py denies
   --no-verify and PR merges; with --ci-base it runs `ase ci-check` before push/PR creation.
 - UserPromptSubmit / userPromptSubmitted: prompt_capture.py (`ase prompt capture`) records each owner prompt so
   approvals can cite `prompt:<id>`.

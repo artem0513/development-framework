@@ -322,17 +322,18 @@ class ProjectInstallationTests(unittest.TestCase):
         self.assertIn("--project", p.stderr)
         self.assertFalse((self.home / "autonomous-se").exists())
 
-    def test_history_folders_are_not_installed_and_an_update_removes_the_earlier_copies(self):
-        history = [name + "/2026-01-01.md" for name in ("superpowers/plans", "reviews", "worklog", "validation")]
+    def test_an_update_removes_the_documents_that_the_framework_no_longer_has(self):
+        history = [name + "/2026-01-01.md" for name in ("plans", "reviews", "worklog", "reports")]
         for name in ("workflow.md", "validation.md", *history):
             (self.source / "docs" / name).parent.mkdir(parents=True, exist_ok=True)
             (self.source / "docs" / name).write_text("text\n")
         docs = self.home / "autonomous-se/runtime/docs"
         def installed():
             return sorted(path.relative_to(docs).as_posix() for path in docs.rglob("*") if path.is_file())
-        with patch.object(installer, "NOT_INSTALLED", set()):
-            self.install(project=self.project)
+        self.install(project=self.project)
         self.assertEqual(installed(), sorted(["workflow.md", "validation.md", *history]))
+        for name in history:
+            (self.source / "docs" / name).unlink()
         (docs / "worklog/own.md").write_text("mine\n")
         (docs / history[1]).write_text("changed here\n")
         manifest = installer.plan_install(["codex"], self.project, runtime_home=self.home)

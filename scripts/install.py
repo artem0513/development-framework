@@ -26,7 +26,7 @@ from ase.framework import (GIT_TIMEOUT_SECONDS, SOURCE_RELATIVE as FRAMEWORK_SOU
 
 # FRAMEWORK_SOURCE is generated per install with the source commit; never copied from the checkout.
 PACKAGE_DIRECTORIES = ('ase', 'skills', 'agents', 'docs', 'templates', 'scripts')
-NOT_INSTALLED = {('scripts', 'eval'), ('docs', 'superpowers'), ('docs', 'reviews'), ('docs', 'worklog'), ('docs', 'validation')}
+NOT_INSTALLED = {('scripts', 'eval')}
 
 BEGIN = "<!-- autonomous-se managed begin -->"
 END = "<!-- autonomous-se managed end -->"
@@ -516,7 +516,7 @@ def _routing(skill_root, project_local=False, private=False, codex_override=Fals
             'research and infrastructure use their own acceptance profiles. Preserve project rules and user authorization. '
             'Restore local context, propose the outcome concisely, and reuse an approved implementation plan for the same scope. '
             'Before asking about a missing fact, inspect supplied context and relevant authorized sources or environment with safe read-only checks. '
-            'Keep the original chat as lead, process its durable ase events inbox and return results through available native tools. '
+            'Keep the original chat as lead and return results through available native tools. '
             'For software, plan the requirement scenarios and the failure modes the change introduces, and require current independent test adequacy alongside acceptance/review. '
             'Distinguish retrievable facts from owner-only decisions; ask only for a material remaining gap, with checked evidence and a concise hypothesis/recommendation. '
             + LOOK_FIRST_RULE + SOURCE_FIRST_RULE + FAILURE_DECISION_RULE + OUT_OF_SCOPE_RULE + HELPER_RULE +

@@ -580,14 +580,6 @@ class StatusNextActionTests(unittest.TestCase):
                          expected_revision=old["revision"])
         args = command("ase task finish ")
         self.assertEqual((args.task_id, args.base, args.body_file), ("approval-task", "x", "x"))
-        self.assertNotIn("pending lead inbox", self.tasks.readiness("approval-task", include_progress=True)["next_action"])
-        from ase.coordinator import CoordinatorEvents
-        for source in ("verification:a", "verification:b"):
-            CoordinatorEvents(self.store).enqueue("approval-task", source_kind="verification", source_id=source, status="APPROVED",
-                summary="Independent result captured", evidence=[{"ref": "receipt.json", "sha256": "0" * 64}])
-        text = self.tasks.readiness("approval-task", include_progress=True)["next_action"]
-        self.assertIn("then process 2 pending lead inbox event(s) (listed by `ase task finish`)", text)
-        self.assertEqual(command("ase task finish ").task_id, "approval-task")
         with transaction(self.store.db) as db:
             write_record(db, "stop", "approval-task", {"reason": "owner stop"}, expected_revision=read_record(db, "stop", "approval-task")["revision"])
         text = self.tasks.readiness("approval-task", include_progress=True)["next_action"]

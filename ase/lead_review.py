@@ -256,8 +256,8 @@ class LeadReview:
                 and read_record(self.store.db, 'approval', task_id)['payload'] == latest['approval']}
 
     def _owner(self, task_id, thread_id=None):
-        from .coordinator import CoordinatorEvents
-        owner = CoordinatorEvents(self.store)._owner(task_id, thread_id)
+        from .coordinator import Coordinator
+        owner = Coordinator(self.store)._owner(task_id, thread_id)
         if owner['project_id'] != self.store.project_id or owner['root_task_id'] != task_id:
             raise ValueError('Original lead belongs to another project/root')
         return copy.deepcopy(owner['destination'])

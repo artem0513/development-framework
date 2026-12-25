@@ -842,10 +842,6 @@ class WorkflowController:
         with transaction(self.store.db) as db:
             old = read_record(db, kind, task_id)
             write_record(db, kind, task_id, value, expected_revision=old["revision"])
-            if kind == 'verification' and value.get('receipt_version') == 2:
-                from .coordinator import CoordinatorEvents
-                owner, role = task_id.split(':', 1)
-                CoordinatorEvents(self.store).record_receipt(owner, role, value)
         return value
 
     def check(self, task_id, stage_id=None):

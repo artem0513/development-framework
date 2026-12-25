@@ -20,4 +20,4 @@ The local donor gh-fix-ci package includes Apache2.0 license, retained with the 
 
 ## Validation scope
 
-Script fixtures exercise the gh protocol without contacting a remote repository; they are not live GitHub CI validation. Knowledge tests use real SQLite and real CLI processes. A fresh ordinary-chat knowledge scenario plus independent AC/review and full regression evidence are recorded separately under outputs/ and in the acceptance audit. No corporate repositories, source archives or private account data are imported.
+Script fixtures exercise the gh protocol without contacting a remote repository; they are not live GitHub CI validation. Knowledge tests use real SQLite and real CLI processes. No corporate repositories, source archives or private account data are imported.

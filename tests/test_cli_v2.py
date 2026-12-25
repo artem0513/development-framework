@@ -189,15 +189,6 @@ class UniversalCLITests(unittest.TestCase):
         events = next(a for a in commands.choices["events"]._actions if isinstance(a, argparse._SubParsersAction))
         revision = next(a for a in events.choices["bind-local"]._actions if a.dest == "expected_revision")
         self.assertIn("coordinator binding record", revision.help)
-        ack = {a.dest: a for a in events.choices["ack"]._actions}
-        for word in ("commit SHA", "gate status", "2000", "no secrets"):
-            self.assertIn(word, ack["evidence"].help)
-        for outcome in ("handled:", "stale:", "blocked:", "superseded_by", "marks the event processed"):
-            self.assertIn(outcome, ack["outcome"].help)
-        run = subprocess.run([sys.executable, "-m", "ase", "events", "ack", "--help"], cwd=ROOT, env=self.environment,
-                             capture_output=True, text=True, timeout=20)
-        self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertIn("2000", run.stdout)
 
     def intent_file(self):
         path = self.root.parent / "intent.json"

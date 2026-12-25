@@ -36,9 +36,8 @@ class GuardTests(unittest.TestCase):
             return guard.check(command, '.', ci_base)
 
     def test_denies_default_branch_force_and_bypass(self):
-        for command in ('git push origin main', 'git push origin HEAD:refs/heads/main', 'cd repo && git push',
-                        'git push -f origin feature/x', 'git push origin +feature/x', 'git push --force-with-lease',
-                        'git commit --no-verify -m x', 'gh pr merge 12 --squash', 'git -C other push origin master',
+        for command in ('cd repo && git push', 'git push -f origin feature/x', 'git push origin +feature/x', 'git push --force-with-lease',
+                        'git commit --no-verify -m x', 'gh pr merge 12 --squash',
                         'gh api -X DELETE repos/o/r/branches/main/protection', 'git --git-dir=.git push origin main',
                         '(git push origin main)', 'bash -c "git push origin main"', 'git push --all origin',
                         'bash -c "cd r && git push origin main"', 'echo $(git push origin main)',
@@ -49,6 +48,31 @@ class GuardTests(unittest.TestCase):
             with self.subTest(command=command):
                 decision = self.decide(command, branch='main' if command == 'cd repo && git push' else 'feature/x')
                 self.assertEqual(decision[0] if decision else None, 'deny')
+
+    def test_the_owner_is_asked_only_about_a_plain_push_that_is_the_whole_line(self):
+        for command in ('git push origin main', 'git push origin HEAD:refs/heads/main', 'git -C other push origin master',
+                        'cd "my repo" && git push -u origin main', 'cd D:/repo; git push origin main', ' git push origin main 2>&1 | tail -5\n',
+                        'git push origin main 2>&1 | tail -n 3', 'git push https://example.com/o/r.git main', 'git push origin main v1.2.0'):
+            for powershell in (False, True):
+                with self.subTest(command=command, powershell=powershell):
+                    decision = guard.check(command, '.', powershell=powershell)
+                    self.assertEqual(decision, ('ask', 'Pushing to the default branch needs explicit owner approval.'))
+        for command in ('git push origin :main', 'git push --del origin main', 'git push origin --delet main', 'git push --no-verif origin main',
+                        'git push origin +main', 'git push --force origin main', 'git push origin main --force', 'git push -uf origin main',
+                        'git push origin main 2>&1 --force', 'git push origin main &>/dev/null --force', 'git push origin main 2>&1 :old',
+                        'git push origin main `echo --force`', 'git push $(echo --force) origin main', 'git push $FORCE origin main',
+                        'git push origin main ${FORCE:+--force}', 'OPTS="--quiet --force"; git push $OPTS origin main',
+                        'set -- --force; git push "$@" origin main', 'git push --{force,quiet} origin main', 'git push origin main > a.py',
+                        'git -c core.hooksPath=/dev/null push origin main', 'git --config-env=a=B push origin main',
+                        'cd $(pwd) && git push origin main', 'git push origin main && gh pr merge 3', 'git push origin main; rm -r x',
+                        'git push origin main | tee a.py', 'git commit -m x && git push origin main', 'bash -c "git push origin main"',
+                        'A=1 git push origin main', 'git push origin main # --force', 'git push origin main\\\n --force'):
+            with self.subTest(command=command):
+                self.assertEqual((self.decide(command) or ('none',))[0], 'deny')
+        for command in ("$o = '--quiet','--force'; git push $o origin main", '$o="--force"; git push origin main ${o}', 'git push @o origin main',
+                        'git push origin main `\n --force', "git push ('--force') origin main"):
+            with self.subTest(command=command):
+                self.assertEqual((guard.check(command, '.', powershell=True) or ('none',))[0], 'deny')
 
     def test_allows_feature_pushes_and_ordinary_commands(self):
         for command in ('git push origin feature/x', 'git push -u origin HEAD', 'git status', 'gh pr view 3',
@@ -228,18 +252,23 @@ class GuardTests(unittest.TestCase):
 
     def test_the_branch_named_by_ci_base_is_protected(self):
         with patch.object(guard, '_ci', return_value=None):
-            for command, branch in (('git push', 'develop'), ('git push origin develop', 'feature/x'),
-                                    ('bash -c "git push origin develop"', 'feature/x'), ('git push origin main', 'feature/x')):
+            for command, branch, expected in (('git push', 'develop', 'deny'), ('git push origin develop', 'feature/x', 'ask'),
+                                              ('bash -c "git push origin develop"', 'feature/x', 'deny'),
+                                              ('git push origin main', 'feature/x', 'ask')):
                 with self.subTest(command=command):
-                    self.assertEqual((self.decide(command, branch, 'origin/develop') or ('none',))[0], 'deny')
+                    self.assertEqual((self.decide(command, branch, 'origin/develop') or ('none',))[0], expected)
             self.assertIsNone(self.decide('git push origin feature/x', ci_base='origin/develop'))
 
     def test_ci_base_runs_ci_check_before_push_and_pr(self):
         with patch.object(guard, '_ci', return_value=('deny', 'ci failed')) as ci:
             self.assertEqual(self.decide('gh pr create --fill', ci_base='origin/main'), ('deny', 'ci failed'))
             self.assertEqual(self.decide('git push origin feature/x', ci_base='origin/main'), ('deny', 'ci failed'))
+            self.assertEqual(self.decide('git push origin main', ci_base='origin/main'), ('deny', 'ci failed'))
             self.assertIsNone(self.decide('git status', ci_base='origin/main'))
-        self.assertEqual(ci.call_count, 2)
+        self.assertEqual(ci.call_count, 3)
+        with patch.object(guard, '_ci', return_value=('warn', 'owner review')):
+            self.assertEqual(self.decide('git push origin main', ci_base='origin/main'),
+                             ('ask', 'Pushing to the default branch needs explicit owner approval.\nowner review'))
         with patch.object(guard, '_ci', return_value=None) as ci:
             self.assertIsNone(self.decide('pwsh -Command "git push origin feature/x"', ci_base='origin/main'))
         self.assertEqual(ci.call_count, 1)
@@ -269,7 +298,7 @@ class GuardTests(unittest.TestCase):
                 return guard.check(command, '.', powershell=True)
         for command in ('git push `\n  origin main', 'git push `\n  --force origin feature/x',
                         'git push `\r\n  origin main', 'Write-Output "$(git push origin "main")"',
-                        'cd D:\\repo\\; git push origin main', 'cd "D:\\repo\\"; git push origin main',
+                        'cd D:\\repo\\; git push `\n  origin main', 'cd "D:\\repo\\"; git push origin "main"',
                         'bash -c "git push origin main"', 'Write-Output $(git push origin main)',
                         'git push origin HEAD:"main"'):
             with self.subTest(command=command):
@@ -278,15 +307,15 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(decide('git push `\n  origin', branch='main')[0], 'deny')
         self.assertIsNone(decide('git push origin feature/x'))
 
-    def test_hook_protocol_emits_deny_json(self):
+    def test_hook_protocol_emits_the_decision_as_json(self):
         def stdin(value):
             # A cp1252 text layer must not matter: the hook decodes the raw bytes as UTF-8.
             return io.TextIOWrapper(io.BytesIO(json.dumps(value, ensure_ascii=False).encode('utf-8')), encoding='cp1252')
-        event = {'tool_name': 'Bash', 'tool_input': {'command': 'git push origin main  # пуш'}, 'cwd': '.'}
-        out = io.StringIO()
-        with patch('sys.stdin', stdin(event)), redirect_stdout(out):
-            self.assertEqual(guard.main([]), 0)
-        self.assertEqual(json.loads(out.getvalue())['hookSpecificOutput']['permissionDecision'], 'deny')
+        for command, expected in (('git push origin main  # пуш', 'deny'), ('git push origin main', 'ask')):
+            out = io.StringIO()
+            with patch('sys.stdin', stdin({'tool_name': 'Bash', 'tool_input': {'command': command}, 'cwd': '.'})), redirect_stdout(out):
+                self.assertEqual(guard.main([]), 0)
+            self.assertEqual(json.loads(out.getvalue())['hookSpecificOutput']['permissionDecision'], expected)
         out = io.StringIO()
         with patch('sys.stdin', stdin({'tool_name': 'Read', 'tool_input': {}})), redirect_stdout(out):
             guard.main([])
@@ -298,10 +327,11 @@ class GuardTests(unittest.TestCase):
             with patch('sys.stdin', io.TextIOWrapper(io.BytesIO(json.dumps(event).encode('utf-8')))), redirect_stdout(out):
                 self.assertEqual(guard.main([]), 0)
             return out.getvalue()
-        for command in ('git push origin main', 'git push `\n  origin main', 'git status; if ($?) { git push origin main }'):
+        for command, expected in (('git push origin main', 'ask'), ('git push `\n  origin main', 'deny'),
+                                  ('git status; if ($?) { git push origin main }', 'deny')):
             with self.subTest(command=command):
                 self.assertEqual(json.loads(run(command) or '{"hookSpecificOutput": {}}')['hookSpecificOutput'].get('permissionDecision'),
-                                 'deny')
+                                 expected)
         self.assertEqual(run('git push origin feature/x'), '')
 
     def test_copilot_shell_tools_get_a_top_level_decision(self):
@@ -587,7 +617,7 @@ class InstallerTests(unittest.TestCase):
     def test_a_missing_hook_script_does_not_block_and_a_denial_still_arrives(self):
         folder = self.repo / 'my \u043f\u0440\u043e\u0435\u043a\u0442' / 'templates' / 'hooks'
         folder.mkdir(parents=True)
-        event = json.dumps({'tool_name': 'Bash', 'tool_input': {'command': 'git push origin main'}, 'cwd': '.'}).encode('utf-8')
+        event = json.dumps({'tool_name': 'Bash', 'tool_input': {'command': 'git push --force'}, 'cwd': '.'}).encode('utf-8')
         bash = working_bash()
         shells = [lambda command: subprocess.run(command, shell=True, input=event, capture_output=True)]
         shells += [lambda command: subprocess.run([bash, '-c', command], input=event, capture_output=True)] if bash else []

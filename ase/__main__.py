@@ -70,34 +70,19 @@ def _delegation_command(store, args):
 
 
 def _events_command(store, args):
-    from .coordinator import CoordinatorEvents
-    service = CoordinatorEvents(store)
-    if args.action == 'list':
-        return service.snapshot(args.task_id)
-    if args.action == 'recover':
-        return service.recover(args.task_id)
+    from .coordinator import Coordinator
+    service = Coordinator(store)
     if args.action == 'bind':
         return service.bind(args.task_id, load(args.file),
             user_message_ref=args.user_message_ref, expected_revision=args.expected_revision)
-    if args.action == 'bind-local':
-        result = service.bind_local(args.task_id,backend=args.backend,
-            user_message_ref=args.user_message_ref,expected_revision=args.expected_revision)
-        from .lead_review import LeadReview
-        next_action = LeadReview(store).gate(args.task_id)['next_action']
-        return {**result, 'next_action': next_action} if next_action and 'next_action' not in result else result
-    kwargs = {'expected_revision': args.expected_revision}
-    if args.action == 'dispatch':
-        return service.dispatch(args.task_id, args.event_id, **kwargs)
-    if args.action == 'observe':
-        return service.observe(args.task_id, args.event_id, attempt_id=args.attempt,
-            observation=load(args.file), **kwargs)
-    if args.action == 'claim':
-        return service.claim(args.task_id, args.event_id, thread_id=args.thread_id, **kwargs)
-    return service.ack(args.task_id, args.event_id, processing_id=args.processing_id,
-        thread_id=args.thread_id, outcome=args.outcome, evidence=args.evidence, **kwargs)
+    result = service.bind_local(args.task_id, backend=args.backend,
+        user_message_ref=args.user_message_ref, expected_revision=args.expected_revision)
+    from .lead_review import LeadReview
+    next_action = LeadReview(store).gate(args.task_id)['next_action']
+    return {**result, 'next_action': next_action} if next_action else result
 
 
-THREAD_ID_HELP = 'payload.destination.thread_id printed by `ase events bind-local` (also in `ase events list`)'
+THREAD_ID_HELP = 'payload.destination.thread_id printed by `ase events bind-local` (also in next_action of `ase lead-review status`)'
 
 LEAD_REVIEW_HELP = {
     'classify': 'Record the trivial/nontrivial classification of a configured root task from --file',
@@ -109,14 +94,7 @@ LEAD_REVIEW_HELP = {
 
 EVENTS_HELP = {
     'bind': 'Bind the root task\'s original coordinator chat from a destination --file; immutable once bound',
-    'bind-local': 'Bind this chat as the original coordinator with a minted local inbox id when the host has no chat id',
-    'list': 'Show the coordinator binding and the root task\'s events with delivery and processing state',
-    'recover': 'Re-enqueue captured independent results as events; never starts a worker',
-    'dispatch': 'Reserve native delivery of an event to the bound chat and print its handoff prompt',
-    'observe': 'Record the outcome (DELIVERED/UNKNOWN) of a native delivery attempt from --file',
-    'claim': 'Claim an event for processing by the original coordinator thread before acting on it; prints its '
-             'captured_result counts and superseded_by hint when reliably available',
-    'ack': 'Mark a claimed event processed with its outcome and evidence',
+    'bind-local': 'Bind this chat as the original coordinator with a minted local id when the host has no chat id',
 }
 
 TASK_HELP = {
@@ -157,43 +135,19 @@ def parser():
             command.add_argument('--file', required=True)
         if name == 'record':
             command.add_argument('--attempt', required=True)
-    events = commands.add_parser('events', help='Durable original-coordinator result inbox; native host owns delivery')
+    events = commands.add_parser('events', help='Bind the original chat that leads a task')
     event_commands = events.add_subparsers(dest='action', required=True)
-    for name in ('bind', 'bind-local', 'list', 'recover', 'dispatch', 'observe', 'claim', 'ack'):
+    for name in ('bind', 'bind-local'):
         command = event_commands.add_parser(name, help=EVENTS_HELP[name])
         command.add_argument('task_id')
-        if name not in {'bind', 'bind-local', 'list', 'recover'}:
-            command.add_argument('event_id')
-        if name in {'bind', 'bind-local'}:
-            command.add_argument('--expected-revision', type=int, required=True,
-                                 help="Revision of the root task's coordinator binding record: 0 to bind the first time; "
-                                      'to repeat an existing binding, the revision the earlier bind printed')
-        elif name not in {'list', 'recover'}:
-            command.add_argument('--expected-revision', type=int, required=True,
-                                 help='Current revision of this event record, as shown in `ase events list`')
-        if name in {'bind', 'observe'}:
+        command.add_argument('--expected-revision', type=int, required=True,
+                             help="Revision of the root task's coordinator binding record: 0 to bind the first time; "
+                                  'to repeat an existing binding, the revision the earlier bind printed')
+        command.add_argument('--user-message-ref', required=True)
+        if name == 'bind':
             command.add_argument('--file', required=True)
-        if name in {'bind','bind-local'}:
-            command.add_argument('--user-message-ref', required=True)
-        if name=='bind-local':
-            command.add_argument('--backend',choices=('codex','claude','copilot'),required=True)
-        if name == 'observe':
-            command.add_argument('--attempt', required=True)
-        if name in {'claim', 'ack'}:
-            command.add_argument('--thread-id', required=True, help=THREAD_ID_HELP)
-        if name == 'ack':
-            command.add_argument('--processing-id', required=True)
-            command.add_argument('--outcome', choices=('handled', 'stale', 'blocked'), required=True,
-                                 help='How the lead classified the claimed result; every outcome marks the event processed '
-                                      'and grants no acceptance, gate or publication authority. handled: checked against current '
-                                      'evidence and acted on (finding entered the repair/test/review loop, or the result was '
-                                      'integrated or needs no action); stale: historical, e.g. superseded_by a later event or '
-                                      'bound to an older source/contract; blocked: needs an owner decision or unavailable '
-                                      'evidence, recorded in the task checkpoint')
-            command.add_argument('--evidence', required=True,
-                                 help='Short checkpoint reference of how the lead handled the event, e.g. a commit SHA, '
-                                      'gate status, superseding event id or a brief note; nonempty, at most 2000 '
-                                      'characters, no secrets or raw result content')
+        else:
+            command.add_argument('--backend', choices=('codex', 'claude', 'copilot'), required=True)
     adequacy = commands.add_parser('adequacy', help='Original scenario plans for independent software test adequacy')
     adequacy_commands = adequacy.add_subparsers(dest='action', required=True)
     for name in ('plan', 'status'):
@@ -334,7 +288,7 @@ def parser():
         sub = commands.add_parser(name)
         sub.add_argument("task_id")
         if name == "restore":
-            sub.add_argument("--full", action="store_true", help="Also the whole contract, sessions, helper records and events")
+            sub.add_argument("--full", action="store_true", help="Also the whole contract, sessions and helper records")
     checkpoint = commands.add_parser("checkpoint", help="Save a source-observed handoff with revision compare-and-swap")
     checkpoint.add_argument("task_id")
     checkpoint.add_argument("--expected-revision", required=True, type=int)
@@ -1056,11 +1010,9 @@ def main(argv=None):
                 result = TaskService(store).create(_new_contract(args.contract))
             elif cmd == "report" and not TaskService(store).snapshot(args.task_id)["legacy_v1"]:
                 from .delegations import DelegationRegistry
-                from .coordinator import CoordinatorEvents
                 result = {"task": TaskService(store).snapshot(args.task_id), "quality_gate": GateService(store).gate(args.task_id),
                           "project_id": store.project_id, "workspace_id": store.workspace_id,
-                          "delegations": DelegationRegistry(store).snapshot(args.task_id),
-                          "coordinator_events": CoordinatorEvents(store).snapshot(args.task_id)}
+                          "delegations": DelegationRegistry(store).snapshot(args.task_id)}
                 if args.markdown:
                     from .report_md import render
                     from .usage import task_usage

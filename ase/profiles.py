@@ -183,7 +183,8 @@ def validate_evidence_spec(spec, profile):
     if spec["kind"] == "probe":
         predicate = spec.get("predicate")
         if not isinstance(predicate, dict) or predicate.get("op") not in {"eq", "in", "gte", "lte"} or not isinstance(predicate.get("path"), str):
-            raise ValueError("Probe requires an explicit supported predicate")
+            raise ValueError('Probe requires a predicate over the JSON its command prints, for example '
+                             '{"path": "status.replicas", "op": "gte", "value": 2}; op is eq, in, gte or lte')
     return dict(spec)
 
 

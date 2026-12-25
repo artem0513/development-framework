@@ -1,6 +1,6 @@
 """PreToolUse guard for shell commands (Claude Code `Bash`, Copilot `bash`/`powershell`): a local accident barrier, not a security boundary.
 
-Denies pushes to the default branch, force pushes, --no-verify, `gh pr merge` and disabling
+Denies force pushes, --no-verify, `gh pr merge` and disabling
 branch protection, and takes no PR out of Draft (`gh pr ready`, a non-draft `gh pr create`, `az repos pr`)
 while `ase task open-items` lists open items. With --ci-base REF it also runs `ase ci-check` before `git push` and
 `gh pr create`: FAIL findings deny, owner-review findings are reported. An agent with shell access
@@ -46,6 +46,13 @@ TOOLS = {'git', 'gh', 'az'}
 WRITE_TOOLS = {'Write', 'Edit', 'MultiEdit', 'NotebookEdit'}
 WRAPPERS = {'env', 'sudo', 'time', 'command', 'nohup', 'nice', 'exec', 'timeout',
             'if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', '{'}
+PLAIN_PATH = r'''(?:"(?!-)[^"$`\n]+"|'(?!-)[^'\n]+'|[^-@\s"'$`|&;<>(){},#][^\s"'$`|&;<>(){},]*)'''
+PLAIN_START = r'\s*(?:cd[ \t]+' + PLAIN_PATH + r'[ \t]*(?:&&|;|\r?\n)\s*)?'
+PLAIN_GIT = r'git(?:[ \t]+-C[ \t]+' + PLAIN_PATH + ')?[ \\t]+'
+PLAIN_PUSH = re.compile(PLAIN_START + PLAIN_GIT + r'push(?:[ \t]+(?:-u|--set-upstream|-q|--quiet|-v|--verbose|-n|--dry-run|--tags'
+                        r'|--follow-tags|[\w./~][\w./~:@-]*))+(?:[ \t]+2>&1)?(?:[ \t]*\|[ \t]*(?:tail|head)(?:[ \t]+-[n\d]*(?:[ \t]*\d+)?)?)?\s*')
+PLAIN_ADDS = re.compile(PLAIN_START + '(?:' + PLAIN_GIT + r'add(?:[ \t]+(?:-A|--all|-u|--update|-v|--verbose|--|' + PLAIN_PATH
+                        + r'))+[ \t]*(?:&&|;|\r?\n)\s*)+(?=' + PLAIN_GIT + r'commit\b)')
 RUN_INSIDE = 'run git {} as its own command from inside the repository (on Windows write its folder as C:/...).'
 MOVE_SOURCES = 20
 COMMIT_VALUES = {'-m', '--message', '-F', '--file', '-C', '--reuse-message', '-c', '--reedit-message', '--author',
@@ -54,9 +61,9 @@ COMMIT_VALUES = {'-m', '--message', '-F', '--file', '-C', '--reuse-message', '-c
 
 def _emit(decision):
     kind, message = decision
-    if kind == 'deny':
+    if kind in ('deny', 'ask'):
         print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse',
-                                                 'permissionDecision': 'deny', 'permissionDecisionReason': message}}))
+                                                 'permissionDecision': kind, 'permissionDecisionReason': message}}))
     else:
         # Owner-review items are reported, not blocked: the owner decides them on the PR.
         print(json.dumps({'systemMessage': message}))
@@ -65,7 +72,7 @@ def _emit(decision):
 
 def _emit_copilot(decision):
     kind, message = decision
-    if kind == 'deny':
+    if kind in ('deny', 'ask'):
         print(json.dumps({'permissionDecision': 'deny', 'permissionDecisionReason': message}))
     else:
         print(json.dumps({'type': 'progress', 'message': message}))
@@ -339,7 +346,7 @@ def _readiness(cwd, framework):
 
 def check(command, cwd, ci_base=None, framework=None, depth=0, powershell=False, comments=False, before=False,
           folder=None, base=None):
-    """Return ('deny'|'warn', message) or None."""
+    added = depth == 0 and bool(PLAIN_ADDS.match(command))
     place, warning, base = folder or cwd, None, ci_base if base is None else base
     previous, kept, outer, branches, known = place, [], [], {}, {}
     protected = PROTECTED_BRANCHES | ({base.split('/', 1)[-1]} if base else set())
@@ -364,12 +371,13 @@ def check(command, cwd, ci_base=None, framework=None, depth=0, powershell=False,
             continue
         where = _git_folder(place, words)
         if framework and comments and _commits(words):
-            if before:
-                return 'deny', ('Run git commit as its own command (after cd if needed), not after other commands in '
-                                'the same line: the comment check reads what is staged before the line runs.')
-            decision = _commit(where, _git_words(words)[2:], framework, base)
+            if before and not added:
+                return 'deny', ('Run git commit as its own command; only cd and then a plain git add (no -f, no variables) may '
+                                'stand before it in the same line: the comment check reads the files before the line runs.')
+            decision = _commit(where, _git_words(words)[2:], framework, base, added)
             if decision and decision[0] == 'deny':
                 return decision
+            added = False
             warning = warning or decision
         earlier, before = before, before or bool(words)
         flag = words and words[0] in SHELLS and next(
@@ -412,8 +420,12 @@ def check(command, cwd, ci_base=None, framework=None, depth=0, powershell=False,
                 name, sure = branches.get(repository, ('', False))
                 refs |= {name} if sure else {name, _current_branch(where)}
             if refs & protected:
-                return 'deny', 'Pushing to the default branch needs explicit owner approval.' + (
-                    ' To push a feature branch or a tag instead, write its name: git push -u origin <branch>.' if unnamed else '')
+                needs = 'Pushing to the default branch needs explicit owner approval.'
+                if unnamed or depth or not PLAIN_PUSH.fullmatch(command):
+                    return 'deny', needs + (' The owner is asked when it is its own plain command: git push origin <branch>.' + (
+                        ' To push a feature branch or a tag instead, write its name the same way.' if unnamed else ''))
+                decision = _ci(where, ci_base, framework) if ci_base else None
+                return decision if decision and decision[0] == 'deny' else ('ask', '\n'.join([needs, *(decision or ())[1:]]))
             decision = _ci(where, ci_base, framework) if ci_base else None
             if decision and decision[0] == 'deny':
                 return decision
@@ -523,7 +535,7 @@ def _norm(path):
     return os.path.normcase(path).replace('\\', '/')
 
 
-def _commit(folder, rest, framework, ci_base=None):
+def _commit(folder, rest, framework, ci_base=None, added=False):
     try:
         ci_check, comments = _rules(framework)
         repo = _top(folder)
@@ -546,10 +558,10 @@ def _commit(folder, rest, framework, ci_base=None):
                 skip = len(letters) > 1 and not letters[1]
             elif not word.startswith('-'):
                 paths.append(word)
-        stages = ('index', 'worktree') if whole or paths else ('index',)
+        stages = ('index', 'worktree', 'untracked') if added else ('index', 'worktree') if whole or paths else ('index',)
         violations, limits = ci_check.comment_violations(repo, _since(ci_check, repo, ci_base), stages,
                                                          ci_check.comment_patterns(repo, 'HEAD'))
-        if paths and not whole:
+        if paths and not whole and not added:
             chosen = [_norm(os.path.relpath(os.path.join(folder, path), repo)) for path in paths]
 
             def committed(path):
@@ -560,7 +572,8 @@ def _commit(folder, rest, framework, ci_base=None):
     except Exception as error:
         return 'deny', 'The no-new-comments check could not run before this commit (' + type(error).__name__ + ': ' \
             + str(error)[:300] + '); fix the hook setup or ask the owner.'
-    return _verdict(comments, violations, limits, 'this commit')
+    return _verdict(comments, violations, limits, 'this commit' + (
+        ' (after git add in the same line every changed file counts; on its own only what is staged does)' if added else ''))
 
 
 def _proposed(tool, data):

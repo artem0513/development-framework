@@ -94,7 +94,6 @@ class Continuity:
 
     def restore(self, task_id):
         from .delegations import DelegationRegistry
-        from .coordinator import CoordinatorEvents
         checkpoint = self.snapshot(task_id)
         current = _observation(self.store.repo)
         previous = checkpoint["observation"]
@@ -105,11 +104,9 @@ class Continuity:
                 "sessions": [dict(r) for r in self.store.db.execute("SELECT * FROM sessions WHERE task_id=? ORDER BY id DESC LIMIT 10", (task_id,))],
                 "checkpoint": checkpoint, "current": current, "drift": drift,
                 "coverage": self.coverage(task_id), "delegations": DelegationRegistry(self.store).snapshot(task_id),
-                "coordinator_events": CoordinatorEvents(self.store).snapshot(task_id),
                 "authority": "Observations only; no execution or publication authorization"}
 
     def brief(self, task_id):
-        from .coordinator import CoordinatorEvents
         from .obligations import report
         from .repositories import repository_path, task_repository
         from .tasks import TaskService, approval_words, owner_notes
@@ -127,7 +124,6 @@ class Continuity:
             source = {"repository": None, "branch": None, "commit": None, "worktree": "unknown: " + str(error)}
         no_git = ["unknown: no Git root in this folder"]
         changed = no_git if "limitation" in source else source["worktree"].splitlines()
-        events = CoordinatorEvents(self.store).pending(task_id)["events"]
         intent = contract.get("intent") or {}
         return {"task_id": task_id, "state": task["state"], "parent_task_id": contract.get("parent_task_id"),
                 "checkpoint": {key: checkpoint[key] for key in ("revision", "payload")},
@@ -146,8 +142,7 @@ class Continuity:
                                              else no_git if "limitation" in current else _drift(previous, current)),
                 "repository": source["repository"], "branch": source["branch"], "commit": source["commit"],
                 "uncommitted": changed[:20] + (["and " + str(len(changed) - 20) + " more: `git status`"] if len(changed) > 20 else []),
-                "unprocessed_events": len(events),
-                "more": "`ase restore " + task_id + " --full` adds the whole contract, sessions, helper records and events",
+                "more": "`ase restore " + task_id + " --full` adds the whole contract, sessions and helper records",
                 "authority": "Observations only; no execution or publication authorization"}
 
     def source_record(self, task_id, payload, expected_sequence):

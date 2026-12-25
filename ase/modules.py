@@ -97,7 +97,7 @@ MODULES = (
         'publishing.py transfer.py doctor.py hook_status.py', 'publishing_v2 publishing_observed_inputs transfer portable_install project_install project_local_install setup_project private_install ci_inspector public_content',
         ('storage','tasks','evidence','memory'), ('project-bootstrap','gh-fix-ci')),
     _module('coordination', 'CLI and workflow manager joining modules in the approved stage order.',
-        '__init__.py __main__.py workflow.py modules.py coordinator.py', 'cli_v2 workflow_v2 workflow_scenarios module_boundaries reasoning_rule_installation coordinator_events binary_asset_recovery bugfix_evidence meeting_copilot',
+        '__init__.py __main__.py workflow.py modules.py coordinator.py', 'cli_v2 workflow_v2 workflow_scenarios module_boundaries reasoning_rule_installation coordinator binary_asset_recovery bugfix_evidence meeting_copilot',
         ('tasks','discovery','implementation','testing','review','reporting','delegation','recovery'), ('task-orchestrator','meeting-copilot')),
     # core.py holds shared runtime used by v2 (execute, redact, protected paths, test counts, command
     # validation) plus LocalRecords (time, decisions, session summaries, read-only v1 history). The v1
