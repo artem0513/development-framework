@@ -16,23 +16,23 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 import tomllib
 from ase.framework import UNKNOWN
-from ase.hook_status import LOCAL, SHARED, _programs, framework_script, installed, local_files, missing_programs, report
+from ase.hook_status import LOCAL, SHARED, _programs, framework_script, installed, local_files, missing_programs, personal, report
 from ase.project_local import find_local_config, is_framework_source, validate_local_settings
 from scripts import install as installer
-from scripts.install_agent_hooks import COPILOT_DENIED, claude_hooks_deny_copilot, hide_from_git
+from scripts.install_agent_hooks import COPILOT_DENIED, claude_hooks_deny_copilot, codex_refusal, hide_from_git
 
-HOOK_AGENTS = ('claude', 'copilot')
 NESTED_DEPTH = 2
 STEP_TIMEOUT_SECONDS = 600
 HOOK_QUESTION = (
-    'Add the framework hooks for {agent}? They record your messages, so that an approval can point to your own words, and '
-    'stop {stops}.{looks} They are kept in a local file that Git does not see, and can be removed at any time. Recommended, '
-    'unless your workplace forbids hooks.')
-HOOK_STOPS = {'claude': 'a force push, --no-verify, a merge and an added code comment, and wait for your click before a push to the main branch',
-              'copilot': 'a push to the main branch, a force push, --no-verify and a merge'}
-HOOK_LOOKS = {'claude': ' They also send the bot back to look into the project when it asks, recommends or refuses after opening almost '
-                        'nothing, and over its own new code; that makes coding tasks longer and asks the haiku model.',
-              'copilot': ''}
+    'Add the framework hooks for {agents}? They record your messages, so that an approval can point to your own words. {effects} '
+    'They are kept in a local file that Git does not see, and can be removed at any time. Recommended, unless your workplace forbids hooks.')
+HOOK_EFFECTS = {
+    'claude': 'In Claude Code they stop a force push, --no-verify, a merge and an added code comment, and wait for your click before a push '
+              'to the main branch. They also send the bot back to look into the project when it asks, recommends or refuses after opening '
+              'almost nothing, and over its own new code; that makes coding tasks longer and asks the haiku model.',
+    'codex': 'In Codex they stop a push to the main branch, a force push, --no-verify, a merge and an added code comment, once you have '
+             'reviewed them in its hook settings.',
+    'copilot': 'In Copilot they stop a push to the main branch, a force push, --no-verify and a merge.'}
 AGAIN = 'Run the same command again with '
 LOCAL_MARKER = '.devframework/config.toml selects project-local configuration'
 SKILL_FOLDERS = {'codex': '.agents/skills', 'claude': '.claude/skills', 'copilot': '.github/skills'}
@@ -208,30 +208,34 @@ def _finish_setup(root, opened, requested, manifest, result, answer, clones, pre
     declared, uncovered = declare_clones(root, clones)
     _run(['-B', '-P', '-m', 'ase', '--repo', str(root), 'project', 'register', '--root', str(root)], root, runtime)
     in_git, warnings = installer.git_top(root) is not None, []
-    agent = next((target for target in requested if target in HOOK_AGENTS and (in_git or target != 'copilot')), None)
-    if agent is None and 'copilot' in requested:
-        warnings = ['Copilot loads hooks only in a Git repository, and this folder is none: no hooks here.']
+    refusal = codex_refusal(root) if 'codex' in requested else None
+    other = next((target for target in requested if target != 'codex' and (in_git or target != 'copilot')), None)
+    agents = [target for target in dict.fromkeys(requested) if target == other or target == 'codex' and not refusal]
+    if other is None and 'copilot' in requested:
+        warnings = ['Copilot loads hooks only in a Git repository, and this folder is none: no hooks for Copilot here.']
+    if refusal and 'codex' not in installed(root):
+        warnings.append(refusal)
     earlier = {name: {framework_script(script) for _, script in _programs(root / file)} for name, file in LOCAL.items()}
     refreshed = []
     for name, scripts in earlier.items():
-        if scripts and not (hooks and name == agent):
+        if scripts and not (hooks and name in agents) and not (name == 'codex' and codex_refusal(root)):
             try:
-                absent = _run(['-B', str(runtime / 'scripts/install_agent_hooks.py'), '--repo', str(root), '--target', name,
-                               '--renew'], root, runtime)['absent']
+                renewed = _run(['-B', str(runtime / 'scripts/install_agent_hooks.py'), '--repo', str(root), '--target', name,
+                                '--renew'], root, runtime)
+                absent = renewed['absent']
                 refreshed.append('The hooks for ' + name + ' that were already here are up to date with this version.'
                                  + (' Not installed here: ' + ', '.join(absent) + '; the same command with --target ' + name
                                     + ' --hooks adds them.' if absent else ''))
+                refreshed += renewed['warnings'] if name == 'codex' else []
             except Stopped as error:
                 refreshed.append('The hooks for ' + name + ' stay as they were: ' + str(error))
-    if _programs(root / SHARED['claude']) and not earlier['claude'] and not (hooks and agent == 'claude'):
+    if _programs(root / SHARED['claude']) and not earlier['claude'] and not (hooks and 'claude' in agents):
         refreshed.append('The team file ' + SHARED['claude'] + ' runs framework hooks of an earlier install. This update does '
                          'not change that file, so they stay old. The same command with --target claude --hooks puts current '
                          'ones into a local file; removing the old entries is for the owner of the file.')
-    if hooks and agent:
-        warnings = _run(['-B', str(runtime / 'scripts/install_agent_hooks.py'), '--repo', str(root), '--target', agent,
-                         *(['--ci-base', ci_base] if ci_base else [])], root, runtime)['warnings']
-    elif hooks and not warnings:
-        warnings = ['There are no hooks for ' + ', '.join(requested) + '; none were added.']
+    for agent in agents if hooks else []:
+        warnings += _run(['-B', str(runtime / 'scripts/install_agent_hooks.py'), '--repo', str(root), '--target', agent,
+                          *(['--ci-base', ci_base] if ci_base else [])], root, runtime)['warnings']
     denied = claude_hooks_deny_copilot(root)
     if denied and 'claude' in installed(root) and COPILOT_DENIED not in warnings:
         warnings = [*warnings, COPILOT_DENIED]
@@ -261,20 +265,22 @@ def _finish_setup(root, opened, requested, manifest, result, answer, clones, pre
     tell += refreshed + warnings
     if not complete:
         tell.append('The self-check is ' + doctor['status'] + ': ' + ', '.join(doctor['failing'] + doctor['unavailable']))
-    for name, file in LOCAL.items():
+    for name, file in personal(root).items():
         missing = missing_programs(root, {name: file})
         if missing:
             tell.append('The hooks for ' + name + ' start a program that is no longer there: ' + ', '.join(missing)
                         + '. Run the same command with --target ' + name + ' --hooks to repair them.')
     skill = (root / SKILL_FOLDERS[requested[0]] / 'task-orchestrator/SKILL.md').as_posix()
-    offer = agent if agent and not hooks and not installed(root) else None
+    present = installed(root).keys()
+    offers = [] if hooks else [agent for agent in agents if not present & ({'codex'} if agent == 'codex' else {'claude', 'copilot'})]
     return {**answer, 'status': 'INSTALLED' if complete else doctor['status'], 'backups': manifest['backup'],
             'hooks': doctor.get('hooks') or report(root), 'tell_user': tell,
-            'ask_user': HOOK_QUESTION.format(agent=offer, stops=HOOK_STOPS[offer], looks=HOOK_LOOKS[offer])
-            + (' ' + COPILOT_DENIED if denied and offer == 'claude' else '') if offer else None,
-            'if_yes': AGAIN + '--hooks' if offer else None,
+            'ask_user': HOOK_QUESTION.format(agents=' and '.join(offers), effects=' '.join(HOOK_EFFECTS[offer] for offer in offers))
+            + (' ' + COPILOT_DENIED if denied and 'claude' in offers else '') if offers else None,
+            'if_yes': AGAIN + '--hooks' + (' and only ' + ' '.join('--target ' + offer for offer in offers) if len(agents) > 1 else '')
+            + (', without a bot the user refused' if len(offers) > 1 else '') if offers else None,
             'next': 'Work by ' + skill + ' from now on: read it and continue with the task the user gave. A new session '
-                    'loads the skills and hooks by itself.'}
+                    'loads the skills and hooks by itself' + (', in Codex the hooks only after the review.' if 'codex' in requested else '.')}
 
 
 def main(argv=None):
@@ -282,7 +288,7 @@ def main(argv=None):
     parser.add_argument('--project', type=Path, default=Path('.'), help='Project folder; default: the current one')
     parser.add_argument('--target', action='append', required=True, choices=sorted(SKILL_FOLDERS),
                         help='The bot that runs this; repeat to add others the user named')
-    parser.add_argument('--hooks', action='store_true', help='The user agreed to the hooks (Claude Code or Copilot)')
+    parser.add_argument('--hooks', action='store_true', help='The user agreed to the hooks')
     parser.add_argument('--ci-base', help='With --hooks: also run `ase ci-check` against this base before a push')
     parser.add_argument('--replace', action='store_true',
                         help='The user agreed to replace an installed version that this download does not contain')

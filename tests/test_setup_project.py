@@ -91,7 +91,7 @@ class SetupProjectTests(unittest.TestCase):
         self.folder('desk/orders', git=True)
         self.folder('desk/src/billing', git=True)
         answer, code = self.run_script('--project', workspace, '--target', 'codex')
-        self.assertEqual((answer['status'], code, answer['ask_user']), ('INSTALLED', 0, None), answer)
+        self.assertEqual((answer['status'], code), ('INSTALLED', 0), answer)
         self.assertEqual(declared_repositories(workspace), ['orders', 'src/billing'])
         self.assertIn('orders, src/billing', ' '.join(answer['tell_user']))
         self.assertEqual(setup_project.project_root(workspace / 'orders'), workspace)
@@ -148,8 +148,66 @@ class SetupProjectTests(unittest.TestCase):
         status = subprocess.run(['git', '-C', str(project), 'status', '--porcelain', '--untracked-files=all'],
                                 capture_output=True, text=True, check=True).stdout
         self.assertEqual(status, '')
-        self.assertIn('no hooks for codex', ' '.join(self.run_script(
-            '--project', self.folder('other', git=True), '--target', 'codex', '--hooks')[0]['tell_user']))
+
+    def test_codex_is_offered_its_own_hooks_beside_those_of_another_bot(self):
+        project = self.folder('shop', git=True)
+        self.run_script('--project', project, '--target', 'claude', '--hooks')
+        question = self.run_script('--project', project, '--target', 'codex', '--target', 'claude')[0]['ask_user']
+        self.assertIn('hooks for codex?', question)
+        self.assertNotIn('In Claude Code', question)
+        self.assertTrue(self.run_script('--project', project, '--target', 'codex', '--target', 'claude')[0]['if_yes'].endswith(
+            '--hooks and only --target codex'))
+        self.assertIn('code comment', question)
+        answer, _ = self.run_script('--project', project, '--target', 'codex', '--hooks')
+        self.assertEqual((answer['status'], list(hook_status.installed(project)), self.visible(project)),
+                         ('INSTALLED', ['claude', 'codex'], ''))
+        self.assertIn('/hooks', ' '.join(answer['tell_user']))
+        answer, _ = self.run_script('--project', project, '--target', 'codex')
+        self.assertEqual((answer['ask_user'], '/hooks' in ' '.join(answer['tell_user'])), (None, False))
+        settings = project / '.codex/hooks.json'
+        settings.write_text(settings.read_text(encoding='utf-8').replace(' --codex', ''), encoding='utf-8')
+        self.assertIn('/hooks', ' '.join(self.run_script('--project', project, '--target', 'claude')[0]['tell_user']))
+
+    def test_both_bots_are_offered_and_get_their_hooks_whichever_is_named_first(self):
+        project = self.folder('shop', git=True)
+        targets = ('--project', project, '--target', 'codex', '--target', 'claude')
+        answer = self.run_script(*targets)[0]
+        for text in ('hooks for codex and claude?', 'In Codex', 'reviewed', 'In Claude Code'):
+            self.assertIn(text, answer['ask_user'])
+        self.assertIn('--hooks and only --target codex --target claude, without a bot the user refused', answer['if_yes'])
+        self.run_script(*targets, '--hooks')
+        self.assertEqual(list(hook_status.installed(project)), ['claude', 'codex'])
+        self.assertIsNone(self.run_script(*targets)[0]['ask_user'])
+
+    def test_a_linked_worktree_is_sent_to_the_main_checkout_for_codex_hooks(self):
+        project = self.folder('shop', git=True)
+        for args in (('config', 'user.email', 'dev@example.invalid'), ('config', 'user.name', 'dev'), ('commit', '-q', '--allow-empty', '-m', 'a'),
+                     ('worktree', 'add', '-q', str(project.parent / 'feature'))):
+            subprocess.run(['git', '-C', str(project), *args], check=True, capture_output=True)
+        answer, code = self.run_script('--project', project.parent / 'feature', '--target', 'codex', '--hooks')
+        self.assertEqual((answer['status'], code, answer['ask_user']), ('INSTALLED', 0, None), answer)
+        self.assertIn('main checkout', ' '.join(answer['tell_user']))
+        self.assertEqual(hook_status.installed(project.parent / 'feature'), {})
+        self.run_script('--project', project, '--target', 'codex', '--hooks')
+        answer, _ = self.run_script('--project', project.parent / 'feature', '--target', 'codex')
+        self.assertNotIn('main checkout', ' '.join(answer['tell_user']))
+
+    def test_a_codex_hooks_file_of_the_team_does_not_keep_claude_from_its_hooks(self):
+        project = self.folder('shop', git=True)
+        (project / '.codex').mkdir()
+        (project / '.codex/hooks.json').write_text('{"hooks": {}}', encoding='utf-8')
+        subprocess.run(['git', '-C', str(project), 'add', '-A'], check=True, capture_output=True)
+        targets = ('--project', project, '--target', 'codex', '--target', 'claude')
+        answer = self.run_script(*targets)[0]
+        self.assertIn('hooks for claude?', answer['ask_user'])
+        self.assertIn('The team keeps .codex/hooks.json in Git', ' '.join(answer['tell_user']))
+        answer = self.run_script(*targets, '--hooks')[0]
+        self.assertEqual((answer['status'], list(hook_status.installed(project))), ('INSTALLED', ['claude']))
+        self.assertEqual((project / '.codex/hooks.json').read_text(encoding='utf-8'), '{"hooks": {}}')
+        elsewhere = (Path(project.anchor) / 'elsewhere').as_posix()
+        (project / '.codex/hooks.json').write_text(json.dumps({'hooks': {'Stop': [{'hooks': [{
+            'type': 'command', 'command': '"%s/python" "%s/templates/hooks/stop_guard.py"' % (elsewhere, elsewhere)}]}]}}), encoding='utf-8')
+        self.assertEqual(self.run_script(*targets)[0]['status'], 'INSTALLED')
 
     def visible(self, project):
         return subprocess.run(['git', '-C', str(project), 'status', '--porcelain', '--untracked-files=all'],
@@ -172,15 +230,15 @@ class SetupProjectTests(unittest.TestCase):
         self.assertNotIn('Git does not see its files', answer['tell_user'][0])
         self.assertIn('.claude/settings.local.json', answer['tell_user'][1])
 
-    def test_the_hooks_go_to_the_first_named_bot_that_has_them(self):
+    def test_the_hooks_go_to_codex_and_one_of_the_other_two(self):
         project = self.folder('shop', git=True)
-        targets = ('--project', project, '--target', 'codex', '--target', 'claude', '--target', 'copilot')
+        targets = ('--project', project, '--target', 'claude', '--target', 'codex', '--target', 'copilot')
         on_windows = os.name == 'nt'
         question = self.run_script(*targets)[0]['ask_user']
-        self.assertEqual(('hooks for claude?' in question, 'deny Copilot' in question), (True, on_windows))
+        self.assertEqual(('hooks for claude and codex?' in question, 'deny Copilot' in question), (True, on_windows))
         for answer in (self.run_script(*targets, '--hooks')[0], self.run_script(*targets[:2], '--target', 'copilot')[0]):
             self.assertEqual(' '.join(answer['tell_user']).count('deny Copilot'), int(on_windows))
-        self.assertEqual(list(hook_status.installed(project)), ['claude'])
+        self.assertEqual(list(hook_status.installed(project)), ['claude', 'codex'])
 
     def test_a_removed_installation_can_be_set_up_again(self):
         project = self.folder('shop', git=True)

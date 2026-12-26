@@ -17,11 +17,13 @@ PREFIX = 'prompt:'
 MAX_TEXT = 20000
 PROGRAM_BLOCKS = re.compile(r'(?:\s*<(system-reminder|task-notification)\b.*?</\1>)*\s*', re.DOTALL)
 NOT_THE_OWNER = re.compile(r'<task-notification>|<cross-session-message|<side-sessions-event>|Another Claude session sent a message'
-                           r'|\w+ \(from the session that started this one\)')
+                           r'|\w+ \(from the session that started this one\)'
+                           r'|Review the (?:current code changes \(staged, unstaged, and untracked files\) and provide prioritized findings\.'
+                           r'|code changes (?:against the base branch|introduced by commit) .*Provide prioritized, actionable findings\.)')
 
 
 def current_session():
-    return os.environ.get('CLAUDE_CODE_SESSION_ID', '')
+    return next(filter(None, map(os.environ.get, ('CLAUDE_CODE_SESSION_ID', 'CODEX_SESSION_ID', 'CODEX_THREAD_ID'))), '')
 
 
 def owner_words(text):
@@ -37,7 +39,7 @@ def capture(store, event):
     prompt = event.get('prompt') if isinstance(event, dict) else None
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError('Hook event has no prompt text')
-    if not owner_wrote(prompt):
+    if event.get('agent_id') or not owner_wrote(prompt):
         return None
     digest = hashlib.sha256(prompt.encode('utf-8')).hexdigest()
     session, captured = str(event.get('session_id') or event.get('sessionId') or ''), now()

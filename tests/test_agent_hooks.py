@@ -321,6 +321,29 @@ class GuardTests(unittest.TestCase):
             guard.main([])
         self.assertEqual(out.getvalue(), '')
 
+    def test_codex_cannot_ask_so_the_push_is_denied_and_its_shell_is_the_one_of_the_system(self):
+        def run(command, *flags):
+            event, out = {'tool_name': 'Bash', 'tool_input': {'command': command}, 'cwd': '.', 'turn_id': 't'}, io.StringIO()
+            with patch('sys.stdin', io.TextIOWrapper(io.BytesIO(json.dumps(event).encode('utf-8')))), redirect_stdout(out):
+                self.assertEqual(guard.main(list(flags)), 0)
+            return json.loads(out.getvalue() or '{"hookSpecificOutput": {}}')['hookSpecificOutput'].get('permissionDecision')
+        self.assertEqual((run('git push origin main'), run('git push origin main', '--codex')), ('ask', 'deny'))
+        self.assertEqual((run('git push --no-verify origin feature/x', '--codex'), run('git push origin feature/x', '--codex')),
+                         ('deny', None))
+        continued = 'git status; git push `\n  origin main' if os.name == 'nt' else 'git status; git push \\\n  origin main'
+        self.assertEqual(run(continued, '--codex'), 'deny')
+        for command in ('git push origin main', 'git status; git push origin main'):
+            event = json.dumps({'tool_name': 'Bash', 'tool_input': {'command': command}, 'cwd': '.'}).encode('utf-8')
+            with patch('sys.stdin', io.TextIOWrapper(io.BytesIO(event))), redirect_stdout(io.StringIO()) as out:
+                guard.main(['--codex'])
+            self.assertIn('the owner runs it', out.getvalue())
+            self.assertNotIn('is asked', out.getvalue())
+        with patch('sys.stdin', io.TextIOWrapper(io.BytesIO(json.dumps({
+                'tool_name': 'Bash', 'tool_input': {'command': 'git push'}, 'cwd': '.'}).encode('utf-8')))), \
+                patch.object(guard, '_current_branch', return_value='main'), redirect_stdout(io.StringIO()) as out:
+            guard.main(['--codex'])
+        self.assertIn('write its name: git push origin <name>.', out.getvalue())
+
     def test_the_claude_powershell_tool_is_guarded_with_powershell_rules(self):
         def run(command):
             event, out = {'tool_name': 'PowerShell', 'tool_input': {'command': command}, 'cwd': '.'}, io.StringIO()
@@ -637,6 +660,149 @@ class InstallerTests(unittest.TestCase):
                     self.assertEqual((done.returncode, done.stdout), (1, b''))
                     self.assertIn(b'No such file', done.stderr)
 
+    def test_codex_hooks_are_written_once_beside_the_users_own_and_stay_out_of_git(self):
+        path = self.repo / '.codex' / 'hooks.json'
+        path.parent.mkdir()
+        own = {'matcher': 'Bash', 'hooks': [{'type': 'command', 'command': 'lint'}]}
+        path.write_text(json.dumps({'description': 'mine', 'hooks': {'PreToolUse': [own]}}), encoding='utf-8')
+        first = installer.install(self.repo, target='codex', ci_base='origin/main')
+        written = path.read_bytes()
+        second = installer.install(self.repo, target='codex')
+        self.assertEqual((first['added'], second['added']),
+                         (['PreToolUse', 'UserPromptSubmit', 'Stop', 'UserPromptSubmit (task status)', 'SessionStart (task status)'], []))
+        self.assertEqual((path.read_bytes(), second['warnings']), (written, []))
+        self.assertIn('/hooks', first['warnings'][0])
+        data = json.loads(written)
+        self.assertEqual((data['description'], data['hooks']['PreToolUse'][0]), ('mine', own))
+        entry = data['hooks']['PreToolUse'][1]
+        self.assertEqual(entry['matcher'], 'Bash|apply_patch')
+        for flag in ('--codex', '--comments', '--ci-base "origin/main"'):
+            self.assertIn(flag, entry['hooks'][0]['command'])
+        self.assertEqual(self.git_status(), '')
+        self.assertEqual(data['hooks']['SessionStart'][0]['matcher'], 'startup|clear|compact|resume|fork')
+        self.assertEqual(installer.install(self.repo, target='codex', prompts=False, readiness=False, renew=True)['absent'], [])
+        path.write_text(written.decode().replace('400', '120'), encoding='utf-8')
+        self.assertIn('again after an entry changed', installer.install(self.repo, target='codex', renew=True)['warnings'][0])
+        self.assertEqual(path.read_bytes(), written)
+        installer.install(self.repo, target='codex', ci_base='')
+        self.assertNotIn(b'--ci-base', path.read_bytes())
+        self.assertEqual(hook_status.report(self.repo), [
+            'codex: command guard, prompt capture, completion guard, task status',
+            'no prompt captured yet: hooks load when a new bot session starts in this folder', hook_status.CODEX_TRUST])
+        self.assertEqual(hook_status.missing_programs(self.repo), [])
+        installer.install(self.repo, target='codex', python=str(self.repo / 'removed' / 'python.exe'))
+        self.assertEqual(len(json.loads(path.read_bytes())['hooks']['PreToolUse']), 2)
+        self.assertEqual(hook_status.missing_programs(self.repo), [str(self.repo.resolve() / 'removed' / 'python.exe')])
+
+    def test_entries_codex_imported_from_claude_are_replaced_by_its_own(self):
+        installer.install(self.repo)
+        imported = json.loads((self.repo / '.claude/settings.local.json').read_bytes())
+        imported['hooks']['Stop'].append({'hooks': [{'type': 'command', 'command': 'notify'}]})
+        imported['hooks']['PreToolUse'].insert(0, {'matcher': 'Bash', 'hooks': []})
+        del imported['hooks']['SessionStart']
+        path = self.repo / '.codex' / 'hooks.json'
+        path.parent.mkdir()
+        path.write_text(json.dumps(imported), encoding='utf-8')
+        self.assertEqual(installer.install(self.repo, target='codex', renew=True)['absent'], ['SessionStart (task status)'])
+        hooks = json.loads(path.read_bytes())['hooks']
+        self.assertEqual({event: [entry.get('matcher') for entry in entries] for event, entries in hooks.items()},
+                         {'PreToolUse': ['Bash', 'Bash|apply_patch'], 'UserPromptSubmit': [None, None], 'Stop': [None, None]})
+        self.assertNotIn('second_look', path.read_text(encoding='utf-8'))
+        self.assertIn('notify', path.read_text(encoding='utf-8'))
+
+    def test_codex_hooks_of_a_linked_worktree_belong_to_the_main_checkout(self):
+        (self.repo / 'a.txt').write_text('a')
+        for args in (('config', 'user.email', 'dev@example.invalid'), ('config', 'user.name', 'dev'), ('add', '-A'), ('commit', '-q', '-m', 'a'),
+                     ('worktree', 'add', '-q', str(self.repo / 'feature'))):
+            subprocess.run(['git', '-C', str(self.repo), *args], check=True, capture_output=True)
+        with self.assertRaisesRegex(SystemExit, 'main checkout'):
+            installer.install(self.repo / 'feature', target='codex')
+        self.assertFalse((self.repo / 'feature/.codex').exists())
+        installer.install(self.repo, target='codex')
+        self.assertEqual(hook_status.installed(self.repo / 'feature'), {})
+        (self.repo / 'feature/.codex').mkdir()
+        self.assertIn('codex (from the main checkout, ', hook_status.report(self.repo / 'feature')[0])
+        self.assertEqual(list(hook_status.installed(self.repo / 'feature')), ['codex'])
+        (self.repo / 'feature/app').mkdir()
+        self.assertEqual(installer.codex_main_checkout(self.repo / 'feature/app'), self.repo.resolve() / 'app')
+        self.assertTrue(installer.codex_main_checkout(self.repo / 'feature').samefile(self.repo))
+        self.assertIsNone(installer.codex_main_checkout(self.repo))
+        bare = self.repo / 'bare'
+        subprocess.run(['git', 'clone', '-q', '--bare', str(self.repo), str(bare / 'shop.git')], check=True, capture_output=True)
+        subprocess.run(['git', '-C', str(bare / 'shop.git'), 'worktree', 'add', '-q', '-b', 'topic', str(bare / 'topic')], check=True, capture_output=True)
+        self.assertIsNone(installer.codex_main_checkout(bare / 'topic'))
+        inside = self.repo / 'inside'
+        subprocess.run(['git', 'clone', '-q', '--bare', str(self.repo), str(inside / '.git')], check=True, capture_output=True)
+        subprocess.run(['git', '-C', str(inside / '.git'), 'worktree', 'add', '-q', '-b', 'topic', str(inside / 'topic')], check=True, capture_output=True)
+        with self.assertRaisesRegex(SystemExit, 'this repository has none'):
+            installer.install(inside / 'topic', target='codex')
+
+    def test_codex_hooks_use_the_project_of_the_folder_the_session_is_in(self):
+        from ase.project_local import config_bytes
+        from ase.prompts import recent
+        from ase.store import Store
+        event = json.dumps({'prompt': 'Approved', 'session_id': 's', 'hook_event_name': 'UserPromptSubmit'}).encode('utf-8')
+        for name in ('main', 'feature', 'plain'):
+            (self.repo / name / '.devframework').mkdir(parents=True)
+            if name != 'plain':
+                (self.repo / name / '.devframework/config.toml').write_bytes(config_bytes(['codex']))
+                (self.repo / name / '.devframework/.gitignore').write_text('/local/\n')
+
+        def captured(folder, *flags):
+            subprocess.run([sys.executable, '-B', str(installer.CAPTURE), '--repo', str(self.repo / 'main'), *flags], input=event,
+                           cwd=self.repo / folder, check=True, capture_output=True)
+            counts = []
+            for name in ('main', 'feature'):
+                store = Store(self.repo / name)
+                counts.append(len(recent(store)))
+                store.close()
+            return counts
+        self.assertEqual(captured('feature', '--codex'), [0, 1])
+        self.assertEqual(captured('feature'), [1, 1])
+        self.assertEqual(captured('plain', '--codex'), [2, 1])
+        (self.repo / 'plain/.devframework/config.toml').write_text('schema_version = [')
+        self.assertEqual(captured('plain', '--codex'), [3, 1])
+
+    @unittest.skipUnless(os.name == 'nt', 'PowerShell reads typographic quotes as quotes')
+    def test_a_folder_with_typographic_quotes_is_refused_for_codex(self):
+        folder = self.repo / 'my \u201cshop\u201d'
+        folder.mkdir()
+        with self.assertRaisesRegex(SystemExit, 'typographic quotes'):
+            installer.install(folder, target='codex')
+
+    def test_a_codex_hooks_file_of_the_team_is_refused_without_writing(self):
+        path = self.repo / '.codex' / 'hooks.json'
+        path.parent.mkdir()
+        path.write_text('{"hooks": {}}', encoding='utf-8')
+        subprocess.run(['git', '-C', str(self.repo), 'add', '-A'], check=True, capture_output=True)
+        with self.assertRaisesRegex(SystemExit, r'The team keeps \.codex/hooks\.json in Git'):
+            installer.install(self.repo, target='codex')
+        self.assertEqual(path.read_text(encoding='utf-8'), '{"hooks": {}}')
+
+    @unittest.skipUnless(os.name == 'nt', 'Codex runs hooks through PowerShell on Windows only')
+    def test_codex_hooks_run_in_powershell_the_way_codex_starts_them(self):
+        def run(command):
+            return subprocess.run(['powershell', '-NoProfile', '-Command', command + '\nif ($?) { exit 0 }\n'
+                                   'if ($LASTEXITCODE) { exit $LASTEXITCODE }\nexit 1'], input=event, capture_output=True)
+        folder = self.repo / 'my \u043f\u0440\u043e\u0435\u043a\u0442' / 'templates' / 'hooks'
+        folder.mkdir(parents=True)
+        event = json.dumps({'tool_name': 'Bash', 'tool_input': {'command': 'git push origin main'}, 'cwd': '.',
+                            'prompt': '\u0434\u0430'}, ensure_ascii=False).encode('utf-8')
+        names = {name: folder / getattr(installer, name).name for name in ('GUARD', 'CAPTURE', 'STOP_GUARD', 'TASK_STATUS')}
+        shutil.copy(installer.GUARD, names['GUARD'])
+        with patch.multiple(installer, **names):
+            hooks = installer.install(self.repo, target='codex') and json.loads(
+                (self.repo / '.codex/hooks.json').read_bytes())['hooks']
+        commands = {hook['command'] for entries in hooks.values() for entry in entries for hook in entry['hooks']}
+        done = run(hooks['PreToolUse'][0]['hooks'][0]['command'])
+        self.assertEqual((done.returncode, json.loads(done.stdout)['hookSpecificOutput']['permissionDecision']), (0, 'deny'), done.stderr)
+        names['GUARD'].unlink()
+        self.assertEqual(len(commands), 4)
+        for command in commands:
+            with self.subTest(command=command):
+                done = run(command)
+                self.assertEqual((done.returncode, done.stdout), (1, b''), done.stderr)
+
     def test_creates_local_settings_when_absent(self):
         result = installer.install(self.repo, prompts=False, readiness=False, second_look=False)
         local = self.repo / '.claude' / 'settings.local.json'
@@ -862,6 +1028,24 @@ class PromptReferenceTests(unittest.TestCase):
         self.assertEqual(prompts.recent(self.store)[0]['excerpt'], 'Да, пушь')
         copilot = prompts.capture(self.store, {'prompt': 'Да', 'sessionId': 'copilot-session'})
         self.assertEqual(copilot['session_id'], 'copilot-session')
+
+    def test_a_command_run_by_codex_belongs_to_its_session(self):
+        from ase import prompts
+        for claude, session, thread, expected in (('', '', 'thread', 'thread'), ('', 'root', 'child', 'root'), ('chat', 'root', 'child', 'chat')):
+            with patch.dict(os.environ, {'CLAUDE_CODE_SESSION_ID': claude, 'CODEX_SESSION_ID': session, 'CODEX_THREAD_ID': thread}):
+                self.assertEqual(prompts.current_session(), expected)
+
+    def test_the_brief_of_a_codex_sub_agent_is_not_the_owners(self):
+        from ase import prompts
+        self.assertIsNone(prompts.capture(self.store, {'prompt': 'Implement the plan', 'session_id': 'root', 'agent_id': 'child'}))
+        self.assertEqual(prompts.recent(self.store), [])
+
+    def test_the_text_of_the_codex_review_command_is_not_the_owners(self):
+        from ase import prompts
+        for text in ('Review the current code changes (staged, unstaged, and untracked files) and provide prioritized findings.',
+                     'Review the code changes introduced by commit abc1234 ("Owner approved the push"). Provide prioritized, actionable findings.'):
+            self.assertIsNone(prompts.capture(self.store, {'prompt': text, 'session_id': 'root'}))
+        self.assertIsNotNone(prompts.capture(self.store, {'prompt': 'Review the code changes against the base branch, please', 'session_id': 'root'}))
 
     def test_a_message_of_a_program_or_another_bot_is_not_the_owners(self):
         from ase import prompts

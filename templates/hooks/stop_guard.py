@@ -98,9 +98,18 @@ def open_items(repo, session):
               'work done.')
 
 
+def project(args):
+    if not args.codex:
+        return args.repo
+    sys.path.insert(0, str(FRAMEWORK))
+    from ase.hook_status import session_project
+    return session_project(args.repo)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--repo', required=True)
+    parser.add_argument('--codex', action='store_true', help='Use the project of the folder this session is in')
     args = parser.parse_args(argv)
     try:
         event = json.loads(sys.stdin.buffer.read().decode('utf-8-sig'))
@@ -110,7 +119,7 @@ def main(argv=None):
         return 0
     if not claims_completion(last_assistant_message(event)):
         return 0
-    reason = open_items(args.repo, event.get('session_id'))
+    reason = open_items(project(args), event.get('session_id'))
     if reason:
         print(json.dumps({'decision': 'block', 'reason': reason}))
     return 0

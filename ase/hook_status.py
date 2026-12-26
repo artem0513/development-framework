@@ -2,11 +2,16 @@ import json
 from pathlib import Path
 import re
 
+from .project_local import _plain_git, find_local_config
+
 SCRIPTS = {"pretooluse_guard.py": "command guard", "prompt_capture.py": "prompt capture",
            "stop_guard.py": "completion guard", "task_status.py": "task status", "second_look.py": "second look"}
 ENTRIES = {"claude": {"pretooluse_guard.py": 2, "prompt_capture.py": 1, "stop_guard.py": 1, "task_status.py": 2, "second_look.py": 4},
+           "codex": {"pretooluse_guard.py": 1, "prompt_capture.py": 1, "stop_guard.py": 1, "task_status.py": 2},
            "copilot": {"pretooluse_guard.py": 1, "prompt_capture.py": 1}}
-LOCAL = {"claude": ".claude/settings.local.json", "copilot": ".github/copilot/settings.local.json"}
+LOCAL = {"claude": ".claude/settings.local.json", "codex": ".codex/hooks.json", "copilot": ".github/copilot/settings.local.json"}
+CODEX_TRUST = ("Codex runs these hooks only in a project the user trusts and only after the user has reviewed them, "
+               "again after an entry changed: /hooks in the CLI, Settings > Hooks in the app; until then it skips them")
 SHARED = {"claude": ".claude/settings.json"}
 TOKEN = re.compile(r'"([^"]*)"|(\S+)')
 OWN_SCRIPT = re.compile(r"[\\/]templates[\\/]hooks[\\/]([^\\/]+)$")
@@ -18,7 +23,7 @@ def framework_script(path):
 
 
 def parts(command):
-    return [quoted or plain for quoted, plain in TOKEN.findall(str(command))]
+    return [quoted or plain for quoted, plain in TOKEN.findall(str(command).removeprefix("& "))]
 
 
 def command_script(command):
@@ -45,15 +50,32 @@ def _programs(path):
 
 def installed(folder):
     found = {}
-    for agent, name in LOCAL.items():
-        rows = [row for file in (name, SHARED.get(agent)) if file for row in _programs(Path(folder) / file)]
+    for agent in LOCAL:
+        rows = [row for path in _places(folder, agent) for row in _programs(path)]
         if rows:
             found[agent] = rows
     return found
 
 
+def codex_main_checkout(folder):
+    folders = (_plain_git(folder, "rev-parse", "--git-dir", "--git-common-dir", "--show-prefix") or "").splitlines()
+    own, common = [(Path(folder) / name).resolve() for name in folders[:2]] or (None, None)
+    return common.parent.joinpath(*folders[2:]) if own != common and (common.parent / ".git").exists() else None
+
+
+def _places(folder, agent):
+    folder = Path(folder)
+    checkout = codex_main_checkout(folder) if agent == "codex" and (folder / ".codex").is_dir() else None
+    return [(checkout or folder) / LOCAL[agent], *([folder / SHARED[agent]] if agent in SHARED else [])]
+
+
+def personal(folder):
+    team = _plain_git(folder, "ls-files", "--", LOCAL["codex"])
+    return {agent: name for agent, name in LOCAL.items() if agent != "codex" or not team}
+
+
 def local_files(folder):
-    return [name for name in LOCAL.values() if _programs(Path(folder) / name)]
+    return [name for name in personal(folder).values() if _programs(Path(folder) / name)]
 
 
 def nested_only(folder):
@@ -70,8 +92,16 @@ def workspace_above(folder):
     return next((parent for parent in folder.parents if (parent / ".devframework/config.toml").is_file()), None)
 
 
-def missing_programs(folder, files=LOCAL):
-    return sorted({path for name in files.values() for row in _programs(Path(folder) / name) for path in row
+def session_project(repo):
+    try:
+        config = find_local_config()
+    except ValueError:
+        config = None
+    return str(config["root"]) if config else repo
+
+
+def missing_programs(folder, files=None):
+    return sorted({path for name in (files or personal(folder)).values() for row in _programs(Path(folder) / name) for path in row
                    if Path(path).is_absolute() and not Path(path).is_file()})
 
 
@@ -79,12 +109,13 @@ def report(folder, prompts=None):
     found = installed(folder)
     lines = []
     for agent in found:
-        files = [[framework_script(script) for _, script in _programs(Path(folder) / file)]
-                 for file in (LOCAL[agent], SHARED.get(agent)) if file]
+        places = _places(folder, agent)
+        files = [[framework_script(script) for _, script in _programs(path)] for path in places]
+        source = "" if places[0].is_relative_to(folder) else " (from the main checkout, " + str(places[0]) + ")"
         present = {name: max(names.count(name) for names in files) for name in SCRIPTS}
         absent = [SCRIPTS[name] + (" in " + str(count - present[name]) + " of " + str(count) + " places" if present[name] else "")
                   for name, count in ENTRIES[agent].items() if present[name] < count]
-        lines.append(agent + ": " + ", ".join(label for name, label in SCRIPTS.items() if present[name])
+        lines.append(agent + source + ": " + ", ".join(label for name, label in SCRIPTS.items() if present[name])
                      + ("; not installed: " + ", ".join(absent) if absent else ""))
     if not found:
         nested = [child.name for child in nested_only(folder)]
@@ -93,6 +124,8 @@ def report(folder, prompts=None):
     elif any(framework_script(script) == "prompt_capture.py" for rows in found.values() for _, script in rows):
         lines.append("last prompt captured " + prompts[0]["captured"] if prompts else
                      "no prompt captured yet: hooks load when a new bot session starts in this folder")
+    if "codex" in found:
+        lines.append(CODEX_TRUST)
     absent = missing_programs(folder, SHARED)
     if absent:
         lines.append("the team's " + SHARED["claude"] + " runs hooks that are not on this machine: " + ", ".join(absent)

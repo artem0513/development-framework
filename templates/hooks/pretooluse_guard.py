@@ -8,6 +8,7 @@ can still bypass any local hook; server-side branch protection is the real enfor
 """
 import argparse
 import fnmatch
+import functools
 import json
 import os
 import re
@@ -44,6 +45,13 @@ READINESS_TIMEOUT_SECONDS = 180
 READINESS_SUMMARY_LINES = 40
 TOOLS = {'git', 'gh', 'az'}
 WRITE_TOOLS = {'Write', 'Edit', 'MultiEdit', 'NotebookEdit'}
+CODEX_PATCH_TOOL = 'apply_patch'
+PATCHED_FILE = re.compile(r'\*\*\* (Add|Update|Delete) File: (.+)')
+PATCH_MOVE, PATCH_FILE_END, PATCH_END = '*** Move to: ', '*** End of File', '*** End Patch'
+TYPOGRAPHY = {**dict.fromkeys([*range(0x2010, 0x2016), 0x2212], '-'), **dict.fromkeys(range(0x2018, 0x201C), "'"),
+              **dict.fromkeys(range(0x201C, 0x2020), '"'), **dict.fromkeys([0xA0, *range(0x2002, 0x200B), 0x202F, 0x205F, 0x3000], ' ')}
+PUSH_NEEDS_OWNER = 'Pushing to the default branch needs explicit owner approval.'
+PLAIN_PUSH_ASKS = ' The owner is asked when it is its own plain command: git push origin <branch>.'
 WRAPPERS = {'env', 'sudo', 'time', 'command', 'nohup', 'nice', 'exec', 'timeout',
             'if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', '{'}
 PLAIN_PATH = r'''(?:"(?!-)[^"$`\n]+"|'(?!-)[^'\n]+'|[^-@\s"'$`|&;<>(){},#][^\s"'$`|&;<>(){},]*)'''
@@ -59,8 +67,13 @@ COMMIT_VALUES = {'-m', '--message', '-F', '--file', '-C', '--reuse-message', '-c
                  '--date', '-t', '--template', '--fixup', '--squash', '--cleanup', '--trailer', '--pathspec-from-file'}
 
 
-def _emit(decision):
+def _emit(decision, asks=True):
     kind, message = decision
+    if not asks:
+        kind = 'deny' if kind == 'ask' else kind
+        message = message.replace(PLAIN_PUSH_ASKS, '').replace(
+            PUSH_NEEDS_OWNER, PUSH_NEEDS_OWNER + ' Codex cannot ask here: name the command, and the owner runs it.').replace(
+            'write its name the same way.', 'write its name: git push origin <name>.')
     if kind in ('deny', 'ask'):
         print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse',
                                                  'permissionDecision': kind, 'permissionDecisionReason': message}}))
@@ -420,9 +433,9 @@ def check(command, cwd, ci_base=None, framework=None, depth=0, powershell=False,
                 name, sure = branches.get(repository, ('', False))
                 refs |= {name} if sure else {name, _current_branch(where)}
             if refs & protected:
-                needs = 'Pushing to the default branch needs explicit owner approval.'
+                needs = PUSH_NEEDS_OWNER
                 if unnamed or depth or not PLAIN_PUSH.fullmatch(command):
-                    return 'deny', needs + (' The owner is asked when it is its own plain command: git push origin <branch>.' + (
+                    return 'deny', needs + (PLAIN_PUSH_ASKS + (
                         ' To push a feature branch or a tag instead, write its name the same way.' if unnamed else ''))
                 decision = _ci(where, ci_base, framework) if ci_base else None
                 return decision if decision and decision[0] == 'deny' else ('ask', '\n'.join([needs, *(decision or ())[1:]]))
@@ -586,7 +599,7 @@ def _proposed(tool, data):
     except FileNotFoundError:
         current = None
     if tool == 'Write':
-        return path, current, data.get('content') or '', path
+        return path, data.get('before', current), data.get('content') or '', path
     if tool == 'NotebookEdit':
         if data.get('cell_type') == 'markdown' or data.get('edit_mode') == 'delete':
             return None
@@ -607,6 +620,86 @@ def _proposed(tool, data):
         else:
             text = text.replace(old, new) if edit.get('replace_all') else text.replace(old, new, 1)
     return path, current, text, path
+
+
+def _place(lines, wanted, start, ending=False):
+    if not wanted:
+        return start
+    start = max(start, len(lines) - len(wanted)) if ending else start
+    for same in (str, str.rstrip, str.strip, lambda line: line.strip().translate(TYPOGRAPHY)):
+        rows = [same(line) for line in wanted]
+        place = next((index for index in range(start, len(lines) - len(rows) + 1)
+                      if [same(line) for line in lines[index:index + len(rows)]] == rows), None)
+        if place is not None:
+            return place
+    return None
+
+
+def _patched(current, rows):
+    lines, at, chunks, changes = current.removesuffix('\n').split('\n') if current else [], 0, [('', [])], []
+    for row in rows:
+        if row.startswith('@@'):
+            chunks.append((row[3:], []))
+        else:
+            chunks[-1][1].append(row or ' ')
+    for heading, chunk in chunks:
+        if heading:
+            place = _place(lines, [heading], at)
+            if place is None:
+                return None
+            at = place + 1
+        ending = PATCH_FILE_END in chunk
+        chunk = chunk[:chunk.index(PATCH_FILE_END)] if ending else chunk
+        old = [row[1:] for row in chunk if row[0] != '+']
+        if not old:
+            changes.append((len(lines), 0, [row[1:] for row in chunk]))
+            continue
+        place = _place(lines, old, at, ending)
+        if place is None and not old[-1]:
+            old.pop()
+            place = _place(lines, old, at, ending)
+        if place is None:
+            return None
+        at, spot, gone, new = place + len(old), place, 0, []
+        for row in [*chunk, ' ']:
+            if row[0] == '+':
+                new.append(row[1:])
+            elif row[0] == '-':
+                gone += 1
+            else:
+                changes.append((spot, gone, new))
+                spot, gone, new = spot + gone + 1, 0, []
+    for place, length, new in reversed(sorted(changes, key=lambda change: change[0])):
+        lines[place:place + length] = new
+    return '\n'.join(lines) + '\n'
+
+
+def _patch_writes(event):
+    folder, files = event.get('cwd') or '.', []
+    patch = str((event.get('tool_input') or {}).get('command')).strip().replace('\r\n', '\n').split('\n')
+    for row in patch[:-1] if patch[-1].strip() == PATCH_END else patch:
+        header = PATCHED_FILE.fullmatch(row.rstrip() if files and files[-1]['kind'] == 'Update' else row.strip())
+        if header:
+            files.append({'kind': header[1], 'from': header[2], 'to': header[2], 'rows': []})
+        elif files and row.startswith(PATCH_MOVE):
+            files[-1]['to'] = row[len(PATCH_MOVE):].strip()
+        elif files:
+            files[-1]['rows'].append(row)
+    for file in files:
+        path, before = os.path.join(folder, file['to']), {}
+        if file['kind'] == 'Add':
+            text = '\n'.join(row[1:] for row in file['rows']) + '\n'
+        elif file['kind'] == 'Update':
+            try:
+                with open(os.path.join(folder, file['from']), 'rb') as stream:
+                    current = stream.read().decode('utf-8-sig').replace('\r\n', '\n')
+            except (OSError, UnicodeError):
+                continue
+            text, before = _patched(current, file['rows']), {'before': current} if file['to'] != file['from'] else {}
+        else:
+            continue
+        if text is not None:
+            yield {'tool_name': 'Write', 'tool_input': {'file_path': path, 'content': text, **before}}
 
 
 def _moving(repo, comments, relative, text, violations):
@@ -656,7 +749,7 @@ def _write(event, framework, ci_base=None):
 
         def base():
             try:
-                return [], {relative: ci_check._blob(repo, _since(ci_check, repo, ci_base), relative)}
+                return [], {relative: data['before'] if 'before' in data else ci_check._blob(repo, _since(ci_check, repo, ci_base), relative)}
             except ValueError:
                 return [], {}
         files, patterns = [(relative, current, text)], ci_check.comment_patterns(repo, 'HEAD')
@@ -674,6 +767,8 @@ def main(argv=None):
     parser.add_argument('--ci-base', help='Base ref for ase ci-check before push/PR, e.g. origin/main')
     parser.add_argument('--framework', help='Path to the DevelopmentFramework checkout providing `ase`')
     parser.add_argument('--comments', action='store_true', help='Check commits and file writes for new code comments')
+    parser.add_argument('--codex', action='store_true',
+                        help='Codex runs this: its hooks cannot ask, so they deny, and on Windows its shell is PowerShell')
     args = parser.parse_args(argv)
     try:
         # Claude Code and Copilot send UTF-8; the Windows console code page must not decode it.
@@ -682,9 +777,11 @@ def main(argv=None):
         return 0
     if not isinstance(event, dict):
         return 0
-    if event.get('tool_name') in WRITE_TOOLS and args.framework and args.comments:
-        decision = _write(event, args.framework, args.ci_base)
-        return _emit(decision) if decision else 0
+    if event.get('tool_name') in {*WRITE_TOOLS, CODEX_PATCH_TOOL} and args.framework and args.comments:
+        writes = _patch_writes(event) if event['tool_name'] == CODEX_PATCH_TOOL else [event]
+        decisions = [found for write in writes if (found := _write(write, args.framework, args.ci_base))]
+        decisions = [found for found in decisions if found[0] == 'deny'] or decisions
+        return _emit((decisions[0][0], '\n'.join(message for _, message in decisions))) if decisions else 0
     if 'toolName' in event:
         if event.get('toolName') not in COPILOT_SHELL_TOOLS:
             return 0
@@ -695,13 +792,14 @@ def main(argv=None):
             except ValueError:
                 arguments = {}
     elif event.get('tool_name') in CLAUDE_SHELL_TOOLS:
-        arguments, emit = event.get('tool_input'), _emit
+        arguments, emit = event.get('tool_input'), functools.partial(_emit, asks=not args.codex)
     else:
         return 0
     command = (arguments if isinstance(arguments, dict) else {}).get('command') or ''
     try:
         decision = check(command, event.get('cwd') or '.', args.ci_base, args.framework,
-                         powershell=COPILOT_POWERSHELL_TOOL in (event.get('toolName'), str(event.get('tool_name')).lower()),
+                         powershell=args.codex and os.name == 'nt'
+                         or COPILOT_POWERSHELL_TOOL in (event.get('toolName'), str(event.get('tool_name')).lower()),
                          comments=args.comments)
     except Exception as error:
         decision = ('deny', 'The guard could not read this command (' + type(error).__name__ + ': ' + str(error)[:300]

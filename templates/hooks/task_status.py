@@ -33,9 +33,18 @@ def status(repo, event, session):
     return '\n'.join(lines)[:STATUS_LIMIT_CHARACTERS]
 
 
+def project(args):
+    if not args.codex:
+        return args.repo
+    sys.path.insert(0, str(FRAMEWORK))
+    from ase.hook_status import session_project
+    return session_project(args.repo)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--repo', required=True)
+    parser.add_argument('--codex', action='store_true', help='Use the project of the folder this session is in')
     args = parser.parse_args(argv)
     try:
         sent = json.loads(sys.stdin.buffer.read().decode('utf-8-sig'))
@@ -43,7 +52,7 @@ def main(argv=None):
     except (OSError, AttributeError, ValueError):
         event, session = 'UserPromptSubmit', None
     try:
-        context = status(args.repo, event, session)
+        context = status(project(args), event, session)
     except Exception:
         context = None
     if context:

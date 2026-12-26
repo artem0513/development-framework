@@ -585,6 +585,56 @@ class HookTests(unittest.TestCase):
         return guard({'tool_name': tool, 'cwd': str(self.repo.path),
                       'tool_input': {'file_path': self.file, 'old_string': old, 'new_string': new, **extra}})
 
+    def patch(self, *lines):
+        return guard({'tool_name': 'apply_patch', 'cwd': str(self.repo.path), 'turn_id': 't', 'tool_input': {
+            'command': '\n'.join(['*** Begin Patch', *lines, '*** End Patch'])}}, '--comments', '--codex')
+
+    def test_a_codex_patch_is_checked_before_the_write(self):
+        self.repo.write('b.py', 'class A:\n    def run(self):\n        return 1\n\n\nclass B:\n    def run(self):\n        return 1\n')
+        self.repo.write('c.py', 'TEXT = """\n*** Delete File: a.py\n"""\n')
+        self.repo.write('d.py', 'X = """\nx = 1\n"""\nt = "a \u2014 b"\nx = 1\n')
+        self.repo.write('tabs.py', 'def a():\n\tx = 1\n\ty = 2\n')
+        self.repo.commit('classes')
+        self.repo.write('draft.py', '# written by the user\nx = 1\n')
+        for lines, expected in (
+                (('*** Add File: n.py', '+# total', '+x = 1'), 'n.py:1: no_new_comments: # total'),
+                (('*** Update File: app.py', '@@ def add(a, b):', '     # adds two numbers', '-    return a + b', '+    return a + b  # sum'),
+                 'app.py:3: no_new_comments: # sum'),
+                (('*** Update File: b.py', '@@ class B:', '     def run(self):', '-        return 1', '+        return 2  # two'),
+                 'b.py:8: no_new_comments: # two'),
+                (('*** Update File: b.py', '@@', '     def run(self):   ', '+        # first', '         return 1'),
+                 'b.py:3: no_new_comments: # first'),
+                (('*** Update File: b.py', '+# last',), 'b.py:9: no_new_comments: # last'),
+                (('*** Update File: c.py', ' *** Delete File: a.py', ' """', '+# after'), 'c.py:4: no_new_comments: # after'),
+                (('*** Update File: b.py', '@@ class B:', '@@     def run(self):', '-        return 1', '+        return 2  # two', ''),
+                 'b.py:8: no_new_comments: # two'),
+                (('*** Update File: b.py', '@@', '+x = 1  # tail', '@@', '-class A:', '+class C:'), 'b.py:9: no_new_comments: # tail'),
+                (('*** Update File: b.py', '@@', '         return 1', '', '', '+# between', ' class B:'), 'b.py:6: no_new_comments: # between'),
+                (('*** Update File: d.py', '@@', ' t = "a - b"', '+u = 1  # ascii'), 'd.py:5: no_new_comments: # ascii'),
+                (('*** Update File: d.py', '@@', '-x = 1', '+x = 1  # end', '*** End of File'), 'd.py:5: no_new_comments: # end'),
+                (('*** Delete File: c.py', ' *** Add File: n.py', '+x = 1  # added'), 'n.py:1: no_new_comments: # added'),
+                (('*** Add File: copy.py', '+# adds two numbers', '*** Add File: n.py', '+# total'), 'n.py:1: no_new_comments: # total'),
+                (('*** Update File: draft.py', '*** Move to: final.py', '-x = 1', '+x = 1  # more'), 'final.py:2: no_new_comments: # more'),
+                (('*** Add File: ok.py', '+x = 1', '*** Update File: app.py', '-    return a + b', '+    return a + b  # sum'),
+                 'app.py:3: no_new_comments: # sum')):
+            with self.subTest(lines=lines):
+                decision, reason = self.patch(*lines)
+                self.assertEqual(decision, 'deny')
+                self.assertIn(expected, reason)
+        for lines in (('*** Add File: n.py', '+x = 1'), ('*** Delete File: b.py',),
+                      ('*** Update File: app.py', '@@', '     # adds two numbers', '-    return a + b', '+    return b + a', '*** End of File'),
+                      ('*** Update File: app.py', '-    # adds two numbers'),
+                      ('*** Update File: app.py', '*** Move to: moved.py', '-    return a + b', '+    return b + a'),
+                      ('*** Update File: draft.py', '*** Move to: final.py', '-x = 1', '+x = 2'),
+                      ('*** Update File: tabs.py', '@@', ' def a():', '     x = 1', '-\ty = 2', '+\ty = 3'),
+                      ('*** Update File: app.py', '-no such line', '+x = 1  # sum'), ('*** Update File: absent.py', '+# sum'),
+                      ('*** Add File: notes.md', '+# Heading')):
+            with self.subTest(lines=lines):
+                self.assertEqual(self.patch(*lines), (None, ''))
+        self.assertEqual(self.patch('*** Add File: copy.py', '+# adds two numbers')[0], 'warn')
+        _, reason = self.patch('*** Add File: n.py', '+# total', '*** Add File: m.py', '+# sum')
+        self.assertTrue('n.py:1' in reason and 'm.py:1' in reason, reason)
+
     def test_every_editing_tool_is_checked_before_the_write(self):
         decision, reason = self.edit('    return a + b', '    return a + b  # sum')
         self.assertEqual(decision, 'deny')

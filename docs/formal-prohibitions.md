@@ -64,7 +64,7 @@ prints `describe()`: `path:line: no_new_comments: <comment> (remove this comment
 | Point | Content checked | Effect | Needs |
 | --- | --- | --- | --- |
 | Runtime candidate edits (`ase` implementation sessions, `prepare_local_edits`) | each file a candidate would write, against the file on disk and HEAD | **prevented before the write**: the candidate is held | nothing |
-| Pre-write hook (Claude Code `PreToolUse` on Write, Edit, MultiEdit, NotebookEdit) | the proposed file against the file on disk and the base, files inside a Git repository | **prevented before the write**: the tool call is denied; a whole comment another tracked file already holds as a comment (a possible move with its code) is only warned about and left to the gate and finish | `scripts/install_agent_hooks.py --repo PROJECT` (opt-in, never installed automatically; the guard runs with `--comments`) |
+| Pre-write hook (`PreToolUse`: Claude Code on Write, Edit, MultiEdit, NotebookEdit, Codex on `apply_patch`) | the proposed file against the file on disk and the base, files inside a Git repository | **prevented before the write**: the tool call is denied; a whole comment another tracked file already holds as a comment (a possible move with its code) is only warned about and left to the gate and finish | `scripts/install_agent_hooks.py --repo PROJECT`, for Codex with `--target codex` and the user's review in `/hooks` (opt-in, never installed automatically; the guard runs with `--comments`) |
 | Gate (`ase gate`, `ase task finish`, `ase publish`) | the task's working tree against its recorded baseline (or the one taken at approval), every software task; without either it lists the rule as not checked | blocks APPROVED | nothing |
 | Commit guard (same hook, `git commit` in Bash or PowerShell) | the index; with `-a`, `--patch`, paths (files, folders, globs) or `--pathspec-from-file`, also the working tree it commits; when the line starts with a plain `git add` (after `cd` if needed), every changed and new file; `cd` and `-C` are followed | **commit denied**; a commit chained after any other command (`python make.py && git commit`, `git add -f`, `git add $FILES`, also inside `sh -c`) is denied with a request to run it on its own, because the hook runs before the line | the hook with `--comments` |
 | `ase task finish` | commits `merge-base..HEAD` (via ci-check), the index, the working tree and new files, each against its own stage and the merge-base | NOT_READY, with stage labels | nothing |
@@ -81,7 +81,7 @@ diff budget, test removal, skipped tests or protected paths, never skips it.
 
 - **Prevention before a write exists for the runtime's own candidate edits and, with the hook,
   for the editing tools it intercepts.** A file written through the shell (`printf ... > file`, a
-  script, `sed -i`) or by another host (Codex, Copilot CLI) is not seen before the write. It is
+  script, `sed -i`) or by another host (Copilot CLI) is not seen before the write. It is
   found afterwards by the gate, finish, the commit guard and ci-check. No local mechanism
   physically prevents a write.
 - **The local rules live in the project's private configuration.** Locally the comment families

@@ -556,7 +556,8 @@ class OpenItemsCliTests(unittest.TestCase):
         return json.loads(run.stdout)
 
     def chat(self, session, *arguments):
-        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": session}), redirect_stdout(io.StringIO()) as out:
+        with patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": session, "CODEX_SESSION_ID": "", "CODEX_THREAD_ID": ""}), \
+                redirect_stdout(io.StringIO()) as out:
             main(["--home", str(self.base / "state"), "--repo", str(self.repo), *arguments])
         return json.loads(out.getvalue())
 
