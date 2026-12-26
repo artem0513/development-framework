@@ -472,7 +472,10 @@ class IntentAndConfigTests(unittest.TestCase):
             self.assertEqual((patterns['helper_files'], patterns['defensive'], patterns['failure_contract']),
                              (['*/[Kk]it/*'], [r'\bguard\('], [r'\bfail\(']))
             config.write_text("[change_justification]\ndefensive = ['(']\n", encoding='utf-8')
-            with self.assertRaises(Exception):
+            with self.assertRaisesRegex(ValueError, r'change_justification\.defensive holds an invalid expression \('):
+                load_patterns(folder)
+            config.write_text("[change_justification]\ndefinitions = ['^fun \\w+']\n", encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'definitions needs a group for the name'):
                 load_patterns(folder)
 
     def test_ledger_structure_is_validated(self):

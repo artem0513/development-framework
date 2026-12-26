@@ -64,6 +64,15 @@ class ProjectLocalStateTests(unittest.TestCase):
             self.assertEqual(resolve_state_home(self.shared, project=self.second), self.shared)
             self.assertEqual(resolve_state_home(project="nonexistent-project-id"), self.shared)
 
+    def test_the_documented_rules_section_is_accepted_and_used(self):
+        from ase.review.hunks import load_patterns
+        path = self.first / ".devframework" / "config.toml"
+        path.write_text(path.read_text(encoding="utf-8") + "[change_justification]\nhash_comments = []\n", encoding="utf-8")
+        with closing(Store(self.first)) as store:
+            self.assertEqual(store.project.timezone, "UTC")
+        self.assertEqual(load_patterns(self.first)["hash_comments"], [])
+        self.assertNotEqual(load_patterns(self.second)["hash_comments"], [])
+
     def test_two_local_stores_preserve_independent_memory_and_defaults(self):
         identities = []
         for root, zone, retention in ((self.first, "UTC", 9), (self.second, "Europe/Bucharest", 17)):

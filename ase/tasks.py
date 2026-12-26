@@ -83,6 +83,8 @@ def record_baseline(store, task_id, contract, *, kind="baseline"):
             for guard in ADDITION_GUARDS:
                 if guard in enabled or (existing or {}).get(guard):
                     baseline[guard] = True
+    if "owner_rules" in (existing or {}):
+        baseline = {**baseline, "owner_rules": existing["owner_rules"]}
     with transaction(store.db) as db:
         old = read_record(db, kind, task_id)
         if old["payload"] and baseline_repository(old["payload"]) == wanted:

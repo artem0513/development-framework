@@ -86,11 +86,10 @@ diff budget, test removal, skipped tests or protected paths, never skips it.
   physically prevents a write.
 - **The local rules live in the project's private configuration.** Locally the comment families
   and exemptions come from `.devframework/config.toml`. In a private installation that file is
-  excluded from Git, so the gate's source snapshot does not see an edit to it: an agent that turns
-  a comment family off there changes what the local checks see, and nothing local reports it.
+  excluded from Git; the gate compares its rules with those recorded at approval and rejects a
+  change the owner did not allow, but the other local checks read the edited file at once.
   finish shows the rules version it judged by (`ci_check.checked.rules`); CI reads only a
-  configuration the base revision tracks. Making private protected files visible to the gate is
-  separate, pending work.
+  configuration the base revision tracks.
 - **Without `--ci-base` the hook knows no branch base.** Its commit and pre-write checks then
   compare with HEAD, so they deny restoring a comment that an earlier commit of the branch
   removed; finish and ci-check accept it. Installing the hook with `--ci-base` removes this.

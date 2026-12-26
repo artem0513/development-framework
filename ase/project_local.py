@@ -16,7 +16,7 @@ DOTNET_PACKAGE_GUARD = 'guard_dotnet_package_additions'
 EFCORE_SCHEMA_GUARD = 'guard_efcore_schema_additions'
 ARM_RESOURCE_GUARD = 'guard_arm_resource_additions'
 ADDITION_GUARDS = {DOTNET_PACKAGE_GUARD, EFCORE_SCHEMA_GUARD, ARM_RESOURCE_GUARD}
-OPTIONAL_FIELDS = {'repositories', *ADDITION_GUARDS}
+OPTIONAL_FIELDS = {'repositories', 'change_justification', *ADDITION_GUARDS}
 # Marks a private installation in .git/info/exclude: the framework is invisible to that repository.
 PRIVATE_BEGIN = '# autonomous-se private files begin (local only, never commit)'
 PRIVATE_END = '# autonomous-se private files end'
@@ -73,6 +73,12 @@ def validate_local_settings(value):
     if (not isinstance(repositories, list) or len(repositories) > 100
             or not all(isinstance(item, str) and 0 < len(item) <= 500 for item in repositories)):
         raise ValueError('Project-local repositories must be a list of workspace-relative paths')
+    section = value.get('change_justification', {})
+    if not isinstance(section, dict):
+        raise ValueError('Project-local change_justification must be a table')
+    misplaced = sorted((FIELDS | OPTIONAL_FIELDS) & section.keys())
+    if misplaced:
+        raise ValueError('Project-local ' + ', '.join(misplaced) + ' must stand before the [change_justification] section')
     for key in sorted(ADDITION_GUARDS & value.keys()):
         if type(value[key]) is not bool:
             raise ValueError('Project-local ' + key + ' must be a boolean')
@@ -133,13 +139,23 @@ def find_local_config(start=None):
             continue
         _managed(root, path)
         if not path.is_file() or path.stat().st_size > 65536:
-            raise ValueError('Invalid project-local configuration file')
+            raise ValueError('Invalid project-local configuration file ' + str(path))
         try:
             settings = validate_local_settings(tomllib.loads(path.read_bytes().decode('utf-8')))
-        except (UnicodeError, tomllib.TOMLDecodeError, KeyError, TypeError) as error:
-            raise ValueError('Invalid project-local configuration') from error
+        except (ValueError, KeyError, TypeError) as error:
+            raise ValueError('Invalid project-local configuration ' + str(path) + ': ' + str(error)) from error
         return {'root': root, **settings}
     return None
+
+
+def owner_rules(root):
+    from .core import PROJECT_PROTECTED_FILE, project_protected_paths
+    config = find_local_config(root)
+    settings = config if config and config['root'] == root else {}
+    rules = {DIRECTORY + '/config.toml': {key: settings[key] for key in OPTIONAL_FIELDS - {'repositories'}
+                                         if settings.get(key) not in (None, {})},
+             PROJECT_PROTECTED_FILE: sorted(set(project_protected_paths(root)))}
+    return {name: json.dumps(rule, sort_keys=True, default=str) for name, rule in rules.items() if rule}
 
 
 def enabled_addition_guards(root):

@@ -18,6 +18,7 @@ from unittest import mock
 
 from ase.__main__ import main
 from ase.gates import GateService, source_snapshot
+from ase.project_local import config_bytes
 from ase.state import read_record
 from ase.store import Store
 from ase.tasks import TaskService
@@ -145,6 +146,127 @@ class ProtectedAuthorizationTests(unittest.TestCase):
                 self.assertEqual((code, result["status"]), (3, "BLOCKED"), result)
         self.assertIsNone(read_record(self.store.db, "protected_approval", "guarded")["payload"])
 
+    def record_baseline(self, **drop):
+        baseline = source_snapshot(self.store, TaskService(self.store).snapshot("guarded")["contract"], task_id="guarded")
+        for key in drop:
+            baseline.pop(key)
+        WorkflowController(self.store, runner=None)._save("baseline", "guarded", baseline)
+
+    def test_a_directory_is_refused(self):
+        self.change(".github/workflows/new.yml", "on: push\n")
+        for path in (".github/workflows", "."):
+            with self.subTest(path=path):
+                code, result = self.cli("task", "authorize-protected", "guarded", "--path", "AGENTS.md", "--path", path,
+                                        "--reason", "explicit user authorization", "--user-message-ref", "chat:protected")
+                self.assertEqual((code, result["error"]), (3, "Protected authorization names exact files, not a directory: " + path))
+        self.assertIsNone(read_record(self.store.db, "protected_approval", "guarded")["payload"])
+
+    def test_a_file_replaced_by_a_directory_can_be_authorized(self):
+        self.change(".agents/notes", "notes\n")
+        self.record_baseline()
+        (self.repo / ".agents/notes").unlink()
+        self.change(".agents/notes/first.md", "notes\n")
+        self.assertEqual(len(self.protected_reasons()), 1)
+        self.authorize(".agents/notes", ".agents/notes/first.md")
+        self.assertEqual(self.protected_reasons(), [])
+
+    def configure(self, rules="", targets=("claude",)):
+        self.change(".devframework/config.toml", config_bytes(list(targets)).decode() + rules)
+
+    def hide_settings(self):
+        (self.repo / ".git/info/exclude").write_text("/.devframework/\n/src/orders/\n")
+        self.change("migrations/one.sql", "select 1;\n")
+        self.configure("guard_dotnet_package_additions = true\n[change_justification]\naccess = []\nstatuses = []\n")
+        self.change(".devframework/protected-paths.txt", "migrations/*\n")
+
+    def test_a_weakened_setting_hidden_from_git_rejects_until_authorized(self):
+        self.hide_settings()
+        self.record_baseline()
+        self.assertEqual(self.protected_reasons(), [])
+        self.change("migrations/one.sql", "drop table orders;\n")
+        self.change(".devframework/protected-paths.txt", "")
+        self.configure("guard_dotnet_package_additions = false\n")
+        reasons = self.protected_reasons()
+        self.assertEqual(sorted(reasons[0].split(": ", 1)[1].split(", ")),
+                         [".devframework/config.toml", ".devframework/protected-paths.txt"])
+        self.authorize(".devframework/config.toml", ".devframework/protected-paths.txt")
+        self.assertEqual(self.protected_reasons(), [])
+        self.configure("[change_justification]\nhash_comments = []\n")
+        self.assertEqual(len(self.protected_reasons()), 1)
+
+    def test_a_deleted_or_added_hidden_setting_rejects(self):
+        self.hide_settings()
+        (self.repo / ".devframework/config.toml").unlink()
+        self.record_baseline()
+        self.configure("guard_dotnet_package_additions = false\n")
+        self.assertEqual(self.protected_reasons(), ["Unauthorized protected file changes: .devframework/config.toml"])
+        (self.repo / ".devframework/config.toml").unlink()
+        (self.repo / ".devframework/protected-paths.txt").unlink()
+        self.assertEqual(self.protected_reasons(), ["Unauthorized protected file changes: .devframework/protected-paths.txt"])
+
+    def test_an_update_of_the_framework_leaves_an_open_task_alone(self):
+        self.hide_settings()
+        self.change(".devframework/autonomous-se/ase/core.py", "earlier\n")
+        self.record_baseline()
+        self.change()
+        self.authorize("AGENTS.md")
+        self.change(".devframework/autonomous-se/ase/core.py", "later\n")
+        self.change(".devframework/protected-paths.txt", "migrations/*\n\nmigrations/*\n")
+        self.configure("repositories = [\"src/orders\"]\nguard_dotnet_package_additions = true\n"
+                       "[change_justification]\nstatuses = []\naccess = []\n", targets=("claude", "codex"))
+        self.assertEqual(self.protected_reasons(), [])
+
+    def test_a_new_file_with_the_default_settings_changes_no_rule(self):
+        self.hide_settings()
+        (self.repo / ".devframework/config.toml").unlink()
+        self.record_baseline()
+        self.configure("[change_justification]\n")
+        self.assertEqual(self.protected_reasons(), [])
+
+    def test_a_revised_contract_keeps_the_rules_of_the_first_approval(self):
+        from ase.tasks import record_baseline
+        self.hide_settings()
+        self.record_baseline()
+        self.configure("guard_dotnet_package_additions = false\n")
+        self.assertEqual(len(self.protected_reasons()), 1)
+        tasks = TaskService(self.store)
+        task = tasks.snapshot("guarded")
+        tasks.revise("guarded", {**task["contract"], "repository": {"path": ".", "base": "HEAD"}}, expected_revision=task["revision"])
+        for kind in ("approval_baseline", "baseline"):
+            self.assertIsNotNone(record_baseline(self.store, "guarded", tasks.snapshot("guarded")["contract"], kind=kind))
+        self.assertEqual(self.protected_reasons(), ["Unauthorized protected file changes: .devframework/config.toml"])
+
+    def test_a_branch_that_hides_a_tracked_setting_is_compared_with_its_base(self):
+        from ase.tasks import record_baseline
+        self.configure("guard_dotnet_package_additions = true\n")
+        for args in (("add", "."), ("commit", "-m", "settings"), ("branch", "base"), ("rm", "-r", "-q", "--cached", ".devframework")):
+            subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True)
+        (self.repo / ".git/info/exclude").write_text("/.devframework/\n")
+        self.configure("guard_dotnet_package_additions = false\n")
+        tasks = TaskService(self.store)
+        task = tasks.snapshot("guarded")
+        tasks.revise("guarded", {**task["contract"], "repository": {"path": ".", "base": "base"}}, expected_revision=task["revision"])
+        self.assertIsNotNone(record_baseline(self.store, "guarded", tasks.snapshot("guarded")["contract"]))
+        self.assertEqual(self.protected_reasons(), ["Unauthorized protected file changes: .devframework/config.toml"])
+
+    def test_records_from_before_the_settings_were_watched_stay_valid(self):
+        self.hide_settings()
+        self.record_baseline(owner_rules=True)
+        self.change()
+        self.authorize("AGENTS.md")
+        approval = read_record(self.store.db, "protected_approval", "guarded")["payload"]
+        approval.pop("owner_rules")
+        WorkflowController(self.store, runner=None)._save("protected_approval", "guarded", approval)
+        self.configure("guard_dotnet_package_additions = false\n")
+        self.assertEqual(self.protected_reasons(), [])
+
+    def test_a_settings_file_git_lists_is_compared_as_a_whole(self):
+        self.configure()
+        self.record_baseline()
+        self.assertEqual(self.protected_reasons(), [])
+        self.configure(targets=("claude", "codex"))
+        self.assertEqual(self.protected_reasons(), ["Unauthorized protected file changes: .devframework/config.toml"])
+
 
 class NonSoftwareProtectedTests:
     """A document task has no repository snapshot; its protected files are observed on their own."""
@@ -211,6 +333,15 @@ class NonSoftwareProtectedTests:
         self.assertEqual(len(reasons), 1, reasons)
         self.assertIn(".github/workflows/new.yml", reasons[0])
         self.assertNotIn("AGENTS.md", reasons[0])
+
+    def test_a_file_replaced_by_a_directory_can_be_authorized(self):
+        self.write(".agents/notes", "notes\n")
+        self.record_baseline()
+        (self.repo / ".agents/notes").unlink()
+        self.write(".agents/notes/first.md", "notes\n")
+        self.assertEqual(len(self.protected_reasons()), 1)
+        self.authorize(".agents/notes", ".agents/notes/first.md")
+        self.assertEqual(self.protected_reasons(), [])
 
     def test_deleting_a_protected_file_rejects(self):
         (self.repo / "AGENTS.md").unlink()
@@ -312,6 +443,15 @@ class NonSoftwareProtectedTests:
 
 
 class GitWorkspaceProtectedTests(NonSoftwareProtectedTests, unittest.TestCase):
+    def test_a_weakened_setting_hidden_from_git_rejects(self):
+        (self.repo / ".git/info/exclude").write_text("/.devframework/\n")
+        self.write(".devframework/protected-paths.txt", "docs/*\n")
+        self.record_baseline()
+        self.write(".devframework/protected-paths.txt", "")
+        self.assertEqual(self.protected_reasons(), ["Unauthorized protected file changes: .devframework/protected-paths.txt"])
+        self.authorize(".devframework/protected-paths.txt")
+        self.assertEqual(self.protected_reasons(), [])
+
     def test_ignored_files_are_not_observed(self):
         before = self.snapshot()
         self.write(".agents/cache/state.json", "{}")

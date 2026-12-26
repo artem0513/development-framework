@@ -127,7 +127,7 @@ def declare_clones(root, names):
     if declared or not names:
         return [], [name for name in names if name not in declared]
     config = root / '.devframework/config.toml'
-    text = config.read_text(encoding='utf-8').rstrip('\n') + '\nrepositories = ' + json.dumps(names, ensure_ascii=False) + '\n'
+    text = 'repositories = ' + json.dumps(names, ensure_ascii=False) + '\n' + config.read_text(encoding='utf-8')
     try:
         validate_local_settings(tomllib.loads(text))
     except ValueError:

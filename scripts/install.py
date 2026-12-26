@@ -631,7 +631,7 @@ def _local_config_bytes(path, targets, timezone):
         # preserving comments, whitespace, retention and the user's timezone.
         tokens = _toml_tokens(existing)
         replacements, index = [], 0
-        while index < len(tokens):
+        while index < len(tokens) and tokens[index][0] != '[':
             if tokens[index][0] == '\n':
                 index += 1
                 continue

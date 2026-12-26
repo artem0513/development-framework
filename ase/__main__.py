@@ -586,6 +586,12 @@ def _task_command(store, action, args):
         if action == "authorize-protected":
             from .workflow import _target
             payload["paths"] = list(dict.fromkeys(_target(store.repo.resolve(), value).relative_to(store.repo).as_posix() for value in args.paths))
+            payload["owner_rules"] = source["owner_rules"]
+            before = GateService(store)._baseline(task) or {}
+            known = {*before.get("files", ()), *before.get("protected_files", ())}
+            folder = next((name for name in payload["paths"] if name not in known and (store.repo / name).is_dir()), None)
+            if folder is not None:
+                raise ValueError("Protected authorization names exact files, not a directory: " + folder)
             kind = "protected_approval"
         with transaction(store.db) as db:
             old = read_record(db, kind, args.task_id)

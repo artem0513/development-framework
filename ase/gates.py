@@ -542,6 +542,8 @@ def source_snapshot(store, contract, task_id=None, *, _excluded_files=(), _runti
                                                **({"protected_files": protected} if protected else {})}),
                     "files": files, "unavailable": unavailable, "protected_files": protected, "protected_patterns": patterns,
                     "workspace_id": store.workspace_id, "timestamp": now()}
+    from .project_local import owner_rules
+    observed["owner_rules"] = owner_rules(root)
     if policy_sha256 is not None:
         observed["fingerprint"] = hash_value({"source_fingerprint": observed["fingerprint"], "discovery_policy_sha256": policy_sha256})
         observed["discovery_policy_sha256"] = policy_sha256
@@ -673,10 +675,14 @@ class GateService:
             # baseline has no before state. A baseline from before this record is not compared.
             before, after = baseline["protected_files"], source["protected_files"]
             observed = baseline.get("protected_patterns", [])
+        rules = source["owner_rules"]
+        if "owner_rules" in baseline:
+            before, after = {**baseline["owner_rules"], **before}, {**rules, **after}
         changed = [p for p in set(before) | set(after) if before.get(p) != after.get(p) and (
             observed is None or p in before or any(fnmatch.fnmatchcase(p, pattern) for pattern in observed))]
         authorization = read_record(self.store.db, "protected_approval", task["task_id"])["payload"]
-        allowed = authorization.get("paths", []) if self._approved_source(task, source, authorization) else []
+        allowed = (authorization.get("paths", []) if self._approved_source(task, source, authorization)
+                   and ("owner_rules" not in baseline or authorization.get("owner_rules") == rules) else [])
         return [p for p in changed if p not in allowed and any(fnmatch.fnmatchcase(p, pattern) for pattern in patterns)]
 
     def _approved_source(self, task, source, approval):

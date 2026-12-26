@@ -262,7 +262,12 @@ def patterns_from(text):
                              + ' and a list of strings')
         if key not in ('shared_files', 'ablation_links', 'helper_files'):
             for item in value:
-                re.compile(item)
+                try:
+                    groups = re.compile(item).groups
+                except (re.error, OverflowError, RecursionError) as error:
+                    raise ValueError('change_justification.' + key + ' holds an invalid expression ' + item + ': ' + str(error)) from error
+                if key == 'definitions' and not groups:
+                    raise ValueError('change_justification.definitions needs a group for the name: ' + item)
         patterns[key] = list(value)
     return patterns
 

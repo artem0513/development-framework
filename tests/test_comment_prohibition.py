@@ -372,6 +372,23 @@ class AddedCommentTests(unittest.TestCase):
         self.assertEqual(found('src/a.py', 'x = 1\n', 'x = 1  # off\n"""doc"""\n', patterns), [])
         self.assertEqual(found('web/a.ts', 'let a = 1;\n', 'let a = 1; // on\n', patterns), [(1, '// on')])
 
+    def test_a_declared_clone_is_judged_by_the_rules_of_its_workspace(self):
+        from ase.project_local import config_bytes
+        repository = Repository(self)
+        config = repository.root / '.devframework' / 'config.toml'
+        config.parent.mkdir()
+        for declared, expected in (('', 1), ('repositories = ["work"]\n', 0),
+                                   *([('repositories = ["Work"]\n', 0)] if os.name == 'nt' else [])):
+            with self.subTest(declared=declared):
+                config.write_text(config_bytes(['claude']).decode() + declared + '[change_justification]\nhash_comments = []\n',
+                                  encoding='utf-8')
+                repository.write('app.py', 'def add(a, b):\n    # adds two numbers\n    return a + b  # sum\n')
+                self.assertEqual(len(repository.violations('worktree')), expected)
+        inside = repository.path / 'vendor'
+        inside.mkdir()
+        repository.git('init', '-q', cwd=inside)
+        self.assertNotEqual(ci_check.comment_patterns(inside, 'HEAD')['hash_comments'], [])
+
     def test_the_rules_version_names_what_judged_a_result(self):
         changed = {**PATTERNS, 'comment_directives': [*PATTERNS['comment_directives'], r'^\s*#\s*license\b']}
         self.assertNotEqual(comments.rules_version(PATTERNS), comments.rules_version(changed))

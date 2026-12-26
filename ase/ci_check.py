@@ -140,7 +140,13 @@ def comment_patterns(repo, base):
         return patterns_from(tracked)
     listed = subprocess.run(['git', '-C', str(repo), 'ls-files', '--error-unmatch', PROJECT_CONFIG_FILE],
                             capture_output=True, timeout=60).returncode == 0
-    return patterns_from('') if listed else load_patterns(repo)
+    if listed:
+        return patterns_from('')
+    from .hook_status import workspace_above
+    from .repositories import declared_repositories
+    workspace = None if (Path(repo) / PROJECT_CONFIG_FILE).is_file() else workspace_above(repo)
+    cloned = workspace and Path(repo).resolve() in {workspace / name for name in declared_repositories(workspace)}
+    return load_patterns(workspace if cloned else repo)
 
 
 def _blob(repo, revision, path):

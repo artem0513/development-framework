@@ -73,7 +73,8 @@ class ProjectLocalInstallTests(unittest.TestCase):
         original = ('# team timezone\nschema_version=1\nmode="project-local"\n'
                     'targets=["claude"] # prior backend\ntimezone="Europe/Bucharest"\nlog_retention_days=14\n'
                     'guard_dotnet_package_additions = true # pilot setting\n'
-                    'guard_efcore_schema_additions = true\nguard_arm_resource_additions = false\n')
+                    'guard_efcore_schema_additions = true\nguard_arm_resource_additions = false\n'
+                    '[change_justification]\n# hash_comments = []\n')
         config = self.home / 'config.toml'
         config.write_text(original)
         installer.apply_install(self.plan(['codex']))
@@ -86,6 +87,7 @@ class ProjectLocalInstallTests(unittest.TestCase):
         self.assertIn('guard_dotnet_package_additions = true # pilot setting', body)
         self.assertIs(tomllib.loads(body)['guard_efcore_schema_additions'], True)
         self.assertIs(tomllib.loads(body)['guard_arm_resource_additions'], False)
+        self.assertTrue(body.endswith('[change_justification]\n# hash_comments = []\n'))
         self.assertEqual(installer.apply_install(self.plan(['codex']))['changed'], [])
 
     def test_policy_upgrade_flags_open_review_follow_up(self):
@@ -107,6 +109,10 @@ class ProjectLocalInstallTests(unittest.TestCase):
         self.home.mkdir()
         config = self.home / 'config.toml'
         for body in ('unknown=true\n', 'schema_version=1\nmode="project-local"\ntargets=[]\n',
+                     'schema_version=1\nmode="project-local"\ntargets=["codex"]\ntimezone="UTC"\nlog_retention_days=9\n'
+                     'change_justification=[]\n',
+                     'schema_version=1\nmode="project-local"\ntargets=["codex"]\ntimezone="UTC"\nlog_retention_days=9\n'
+                     '[change_justification]\nguard_dotnet_package_additions=true\n',
                      'schema_version=1\nmode="project-local"\ntargets=["codex"]\ntimezone="UTC"\nlog_retention_days=0\n'):
             config.write_text(body)
             before = snapshot(self.base)

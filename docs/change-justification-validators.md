@@ -23,7 +23,7 @@ for tuning the checks and for understanding a result.
    the independent code review judges that (validator 6). Tuned per project
    in `.devframework/config.toml` under `[change_justification]`; never skipped. Keys (regular
    expressions unless noted): `access`, `access_predicates`, `conditions`, `visibility`,
-   `signatures`, `definitions`, `error_types`, `messages`, `statuses`, `registrations`,
+   `signatures`, `definitions` (group 1 holds the name), `error_types`, `messages`, `statuses`, `registrations`,
    `global_handlers`, `new_values`, `member_conditions` (group 1 holds the members),
    `enum_definitions` (group 1 holds the enum type's name), `defensive`, `failure_contract`,
    `slash_comments`, `hash_comments`, `markup_comments`, `sql_comments`, `template_comments`, `test_markers`,

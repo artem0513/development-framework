@@ -218,6 +218,16 @@ class SetupProjectTests(unittest.TestCase):
         self.assertEqual(setup_project.declare_clones(workspace, ['caf\u00e9 \U0001f600']), (['caf\u00e9 \U0001f600'], []))
         self.assertEqual(declared_repositories(workspace), ['caf\u00e9 \U0001f600'])
 
+    def test_clones_are_declared_before_the_rules_section(self):
+        workspace = self.folder('desk')
+        config = workspace / '.devframework/config.toml'
+        self.run_script('--project', workspace, '--target', 'codex')
+        kept = config.read_text(encoding='utf-8') + '[change_justification]\nhash_comments = []\n'
+        config.write_text(kept, encoding='utf-8')
+        self.assertEqual(setup_project.declare_clones(workspace, ['orders']), (['orders'], []))
+        self.assertEqual(declared_repositories(workspace), ['orders'])
+        self.assertTrue(config.read_text(encoding='utf-8').endswith(kept))
+
     def test_a_folder_that_cannot_be_listed_is_skipped(self):
         workspace = self.folder('desk')
         self.folder('desk/orders', git=True)
