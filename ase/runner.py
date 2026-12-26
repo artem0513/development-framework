@@ -391,6 +391,54 @@ class Runner:
         return {"receipt": receipt, "result": result}
 
 
+def _message(said):
+    if isinstance(said, dict):
+        return _message(said.get("message") or said.get("error"))
+    if isinstance(said, list):
+        return "; ".join(filter(None, map(_message, said)))
+    if not isinstance(said, str):
+        return ""
+    try:
+        inner = decode_json(said)
+    except (ValueError, TypeError):
+        return said
+    return isinstance(inner, dict) and _message(inner) or said
+
+
+def _said(root, result):
+    stdout, stderr = (_read(root / name, 8388608).decode("utf-8", "replace").splitlines() for name in ("stdout.jsonl", "stderr.log"))
+    for line in reversed(stdout):
+        try:
+            event = decode_json(line)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(event, dict):
+            said = _message(event.get("error") or (event.get("message") if event.get("type") == "error" else
+                                                   event.get("errors") or event.get("result") if event.get("is_error") else None))
+            if said.strip():
+                return said
+    return next((line for line in reversed(stderr) if line.strip()), "") if result["terminal"] is None else ""
+
+
+def session_failure(receipt):
+    from .core import redact
+    from .state import encode, text
+    blocker = ""
+    try:
+        root = checked_path(receipt["artifact_root"], directory=True)
+        result = decode_json(_read(root / "result.json", 8388608))
+        blocker = str(result["blocker"] or "")
+        if blocker == "PROCESS_CANCELLED":
+            return blocker
+        said = (_said(root, result) or _message(receipt.get("error"))).replace("\0", "").replace('"', "")
+        said = redact(redact(" ".join("".join(char if char.isprintable() else " " for char in said).split())))[:300]
+        named = blocker + ": " + said if said and said != blocker else blocker
+        text(encode(named), "session failure")
+        return named
+    except (ValueError, OSError, KeyError, TypeError, RecursionError):
+        return blocker
+
+
 def verify_receipt(receipt, *, expected_bindings=None, require_current_policy=True):
     """Revalidate persisted bytes, terminal/schema and caller-supplied current inputs.
 
@@ -398,7 +446,8 @@ def verify_receipt(receipt, *, expected_bindings=None, require_current_policy=Tr
     Legacy v1 receipts are left untouched and require their existing validator.
     """
     if not isinstance(receipt, dict) or receipt.get("receipt_version") != 2 or receipt.get("status") != "COMPLETE":
-        raise ValueError("No completed v2 subprocess receipt")
+        failure = session_failure(receipt)
+        raise ValueError("The session did not complete: " + failure if failure else "No completed v2 subprocess receipt")
     if type(receipt.get("pid")) is not int or receipt["pid"] <= 0 or type(receipt.get("exit_code")) is not int or receipt["exit_code"] != 0 or any(receipt.get(k) for k in ("error", "timed_out", "output_limited", "cancelled")):
         raise ValueError("Subprocess did not finish successfully")
     return _verify_capture(receipt, expected_bindings=expected_bindings,

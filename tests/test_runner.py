@@ -139,6 +139,76 @@ if case == 'exit': sys.exit(9)
 UNHURRIED_SECONDS = 20
 
 
+class SessionFailureTests(unittest.TestCase):
+    def failure(self, result, stdout='', stderr='', **receipt):
+        with tempfile.TemporaryDirectory(prefix='ase-failure-') as folder:
+            for name, text in (('result.json', json.dumps(result)), ('stdout.jsonl', stdout), ('stderr.log', stderr)):
+                if text is not None:
+                    Path(folder, name).write_text(text, encoding='utf-8')
+            with self.assertRaises(ValueError) as refused:
+                verify_receipt({'receipt_version': 2, 'status': 'BLOCKED', 'artifact_root': str(Path(folder).resolve()), **receipt})
+        return str(refused.exception).removeprefix('The session did not complete: ')
+
+    def test_a_failed_session_is_refused_with_the_words_of_its_backend(self):
+        limit = 'You have reached your limit, try again at 3:10 PM.'
+        started, noise = json.dumps({'type': 'thread.started', 'thread_id': 't'}), 'WARN plugin sync failed'
+        envelope = {'type': 'result', 'subtype': 'success', 'is_error': True, 'result': 'The login has ended.', 'session_id': 's'}
+        refusal = {'type': 'result', 'is_error': True, 'error': json.dumps({'error': {'message': 'Invalid key', 'code': 'x'}})}
+        answer = {'type': 'result', 'is_error': False, 'result': '{"verdict": true}'}
+        several = {'type': 'result', 'subtype': 'error_max_turns', 'is_error': True, 'errors': ['No valid answer', 'Gave up']}
+        spoken = {'type': 'item.completed', 'message': 'The code is fine.'}
+        for result, stdout, stderr, expected in (
+                ({'blocker': 'PROCESS_FAILED', 'terminal': None}, '\n'.join([
+                    started, json.dumps({'type': 'error', 'message': limit}),
+                    json.dumps({'type': 'turn.failed', 'error': {'message': limit}})]), noise, 'PROCESS_FAILED: ' + limit),
+                ({'blocker': 'PROCESS_FAILED', 'terminal': None}, '\n'.join([started, json.dumps({'type': 'error', 'message': limit})]), noise,
+                 'PROCESS_FAILED: ' + limit),
+                ({'blocker': 'PROCESS_FAILED', 'terminal': None}, started, noise + '\nError: Input  is too long\n\n',
+                 'PROCESS_FAILED: Error: Input is too long'),
+                ({'blocker': 'PROCESS_FAILED', 'terminal': envelope}, json.dumps(envelope), noise, 'PROCESS_FAILED: The login has ended.'),
+                ({'blocker': 'BACKEND_ERROR', 'terminal': refusal}, json.dumps(refusal), '', 'BACKEND_ERROR: Invalid key'),
+                ({'blocker': 'BACKEND_ERROR', 'terminal': several}, json.dumps(several), '', 'BACKEND_ERROR: No valid answer; Gave up'),
+                ({'blocker': 'PROCESS_FAILED', 'terminal': None}, '\n'.join([
+                    json.dumps({'type': 'error', 'message': 'Reconnecting'}), json.dumps({'type': 'error', 'message': limit}),
+                    json.dumps(spoken), '[1]', '"text"', '{broken']), noise, 'PROCESS_FAILED: ' + limit),
+                ({'blocker': 'SCHEMA_INVALID', 'terminal': answer}, json.dumps(answer), noise, 'SCHEMA_INVALID'),
+                ({'blocker': 'PROCESS_CANCELLED', 'terminal': None}, started, noise, 'PROCESS_CANCELLED'),
+                ({'blocker': 'API_KEY_MISSING', 'terminal': None}, None, None, 'API_KEY_MISSING'),
+                ({'blocker': 'PROCESS_FAILED', 'terminal': None}, 'plain text', '', 'PROCESS_FAILED')):
+            with self.subTest(expected=expected, stdout=stdout):
+                self.assertEqual(self.failure(result, stdout, stderr), expected)
+
+    def test_the_words_are_short_and_hold_no_secret_and_an_unreadable_session_keeps_the_plain_refusal(self):
+        failed = {'blocker': 'PROCESS_FAILED', 'terminal': None}
+        self.assertNotIn('ghp_', self.failure(failed, '', 'refused for ghp_' + 'a1' * 20))
+        self.assertEqual(len(self.failure(failed, '', 'x' * 5000)), len('PROCESS_FAILED: ') + 300)
+        self.assertEqual(self.failure({}, '', 'x'), 'No completed v2 subprocess receipt')
+        self.assertEqual(self.failure({'blocker': 'PROCESS_FAILED'}, '', 'x'), 'PROCESS_FAILED')
+        self.assertEqual(self.failure(failed, error='The paging file is too small'), 'PROCESS_FAILED: The paging file is too small')
+        self.assertEqual(self.failure(failed, error='PROCESS_FAILED'), 'PROCESS_FAILED')
+        for receipt in (None, {}, {'receipt_version': 1, 'status': 'COMPLETE'}):
+            with self.subTest(receipt=receipt), self.assertRaisesRegex(ValueError, 'No completed v2 subprocess receipt'):
+                verify_receipt(receipt)
+
+
+    def test_no_words_of_a_backend_can_stop_the_record_that_quotes_them(self):
+        from ase.state import encode, text
+        failed = {'blocker': 'PROCESS_FAILED', 'terminal': None}
+        for stdout, stderr, expected in (
+                ('', 'E\0r\0r\0o\0r\0', 'PROCESS_FAILED: Error'), ('', 'a\x1b[31mred', 'PROCESS_FAILED: a [31mred'),
+                (json.dumps({'type': 'error', 'message': 'broken \ud83d sign'}), '', 'PROCESS_FAILED: broken sign'),
+                ('', '401 invalid token: Bearer ' + 'eyJhbGciOiJIUzI1NiJ9.abc', 'PROCESS_FAILED: 401 invalid [REDACTED]'),
+                ('', 'Unexpected token: "<html" in the answer', 'PROCESS_FAILED: Unexpected token: <html in the answer'),
+                ('', 'refused {"access_token":"' + 'abcdEFGH1234ijkl5678' + '"}', 'PROCESS_FAILED: refused {access_[REDACTED]'),
+                ('', 'password: token: secret: ' + 'abcdefgh12345', 'PROCESS_FAILED'),
+                ('{"error":' * 3000 + '1' + '}' * 3000, '', 'PROCESS_FAILED')):
+            with self.subTest(stdout=stdout[:60], stderr=stderr):
+                named = self.failure(failed, stdout, stderr)
+                self.assertEqual(text(named, 'summary'), named)
+                self.assertEqual(text(encode({'summary': named}), 'record'), encode({'summary': named}))
+                self.assertEqual(named, expected)
+
+
 class TransportFixture(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="ase-transport-")

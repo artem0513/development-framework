@@ -224,6 +224,19 @@ class BinaryAssetRecoveryTests(unittest.TestCase):
         self.assertEqual(_proposal(self.store, task, self.tasks.execution_plan(TASK), other,
                                    source_snapshot(self.store, task["contract"], task_id=TASK))["status"], "NOT_CAPTURED")
 
+    def test_the_answer_names_why_the_implementer_session_failed(self):
+        with patch("ase.runner.session_failure", return_value="PROCESS_FAILED: limit reached") as named:
+            self.assertEqual(self.run_stage(resume=False)["blocked_reasons"][0], "PROCESS_FAILED: limit reached")
+        self.assertEqual(named.call_args.args[0]["execution_id"], self.blocked_attempt()["execution_id"])
+
+    def test_words_that_look_like_a_credential_or_broken_text_do_not_stop_the_run(self):
+        for words in ("401 invalid token: Bearer " + "eyJhbGciOiJIUzI1NiJ9.abc", "E\0r\0r\0o\0r", 'Unexpected token: "<html" in it', "\ud83d"):
+            with self.subTest(words=words), patch("ase.runner._said", return_value=words):
+                answer = self.run_stage(resume=True)
+                self.assertEqual(answer["status"], "BLOCKED")
+                self.assertTrue(answer["blocked_reasons"][0].startswith("SOURCE_COVERAGE_MISSING"), answer["blocked_reasons"])
+                self.assertIsNone(read_record(self.store.db, "active_workflow", TASK)["payload"])
+
     def test_blocked_attempt_is_settled_and_resume_reaches_a_complete_candidate_and_gate(self):
         first = self.run_stage(resume=False)
         self.assertEqual(first["status"], "BLOCKED")

@@ -1712,15 +1712,16 @@ class WorkflowController:
                 + task_id + '`: it runs the whole-task ' + checks + ', so their '
                 'missing whole-task receipts here are expected until then.'}
 
-    def _settle_blocked_candidate(self, task, stage, progress, result, sequence):
+    def _settle_blocked_candidate(self, task, stage, progress, candidate, sequence):
         """Record a terminal blocked implementation attempt as settled, not interrupted.
 
         The attempt proposed no edits, so explicit resume may reserve a fresh
         candidate once the reported blocker is resolved.
         """
         from .core import redact
-        task_id = task["task_id"]
-        reasons = [result.get("blocker") or "Implementation attempt ended blocked"]
+        from .runner import session_failure
+        task_id, result = task["task_id"], candidate["result"]
+        reasons = [session_failure(candidate["receipt"]) or result.get("blocker") or "Implementation attempt ended blocked"]
         reasons += ["Implementation packet coverage gap: " + redact(gap) for gap in result.get("missing_coverage", [])[:5]]
         remaining = len(result.get("missing_coverage", [])) - 5
         if remaining > 0:
@@ -1804,7 +1805,7 @@ class WorkflowController:
                             self._save('blocked_implementation', blocked_attempt_key(progress_key, settled_blocked['receipt']),
                                        settled_blocked['receipt'])
                         # Explicit resume continues with a fresh candidate that sees this feedback.
-                        candidate_feedback = self._settle_blocked_candidate(task, stage, progress, settled_blocked['result'], sequence)
+                        candidate_feedback = self._settle_blocked_candidate(task, stage, progress, settled_blocked, sequence)
                         progress = read_record(self.store.db, 'cycle', progress_key)['payload']
                     elif progress.get('candidate_blocker'):
                         return progress['candidate_blocker']
@@ -1952,7 +1953,7 @@ class WorkflowController:
                     return {'status': 'BLOCKED', 'blocked_reasons': [launch_denial['reason']],
                         'next_action': launch_denial['next_action'], 'needs_owner_input': False}
                 if blocked_attempt:
-                    return self._settle_blocked_candidate(task, stage, progress, candidate["result"], sequence)
+                    return self._settle_blocked_candidate(task, stage, progress, candidate, sequence)
                 if not read_record(self.store.db, "baseline_implementation", task_id)["payload"]:
                     self._save("baseline_implementation", task_id, candidate["receipt"])
                 # File writes share the same linearized authority boundary as

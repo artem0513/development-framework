@@ -104,6 +104,8 @@ class DeepSeekAdapterTests(FakeApiFixture):
         self.assertEqual(outcome["result"]["terminal"]["status"], 401)
         self.assertIn("[REDACTED]", outcome["result"]["terminal"]["error"])
         self.assertNotIn(FAKE_KEY.encode(), self.artifact_bytes(outcome))
+        with self.assertRaisesRegex(ValueError, r'^The session did not complete: BACKEND_ERROR: invalid key \[REDACTED\]$'):
+            verify_receipt(outcome["receipt"])
 
     def test_truncated_or_non_json_answers_block(self):
         FakeApi.reply = (200, completion('{"verdict": "PA', finish_reason="length"))
@@ -118,6 +120,8 @@ class DeepSeekAdapterTests(FakeApiFixture):
     def test_without_a_key_nothing_is_sent(self):
         outcome = self.run_deepseek(key=None)
         self.assertEqual((outcome["result"]["status"], outcome["result"]["blocker"]), ("BLOCKED", "API_KEY_MISSING"))
+        with self.assertRaisesRegex(ValueError, '^The session did not complete: API_KEY_MISSING$'):
+            verify_receipt(outcome["receipt"])
         self.assertEqual(outcome["receipt"]["capabilities"]["auth_availability"], "key-missing")
         self.assertEqual(FakeApi.seen, [])
 
