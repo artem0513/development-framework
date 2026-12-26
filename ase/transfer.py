@@ -406,11 +406,9 @@ def _historical_import(db, manifest, context, mode):
                     publication = {**publication, "state": "UNKNOWN"}
                     publication.pop("confirmation", None)
                 write_record(db, kind, key, publication, expected_revision=0)
-            elif kind in {"execution_plan", "budget", "knowledge_dependencies"}:
+            elif kind in {"execution_plan", "budget"}:
                 write_record(db, kind, key, _json(data), expected_revision=0)
         db.execute("UPDATE tasks SET status='AWAITING_APPROVAL',updated=?", (now(),))
-        for (claim_id,) in db.execute("SELECT id FROM knowledge_claims").fetchall():
-            write_record(db, "knowledge_validity", str(claim_id), {"validity": "UNKNOWN", "reasons": ["Imported history has no current workspace observations"]}, expected_revision=0)
         write_record(db, "import_origin", "origin", {"origin_project_id": manifest["project"]["project_id"],
                      "origin_workspace_id": manifest["project"]["workspace_id"], "origin_root": manifest["project"].get("root"),
                      "mode": mode, "imported_at_utc": now(), "historical_only": True}, expected_revision=0)

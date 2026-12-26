@@ -102,7 +102,7 @@ class UniversalCLITests(unittest.TestCase):
         self.assertEqual(self.cli("task", "gate", "guide", ok=3)["status"], "BLOCKED")
         self.cli("task", "stop", "guide", "--reason", "Wait for reviewed approval")
 
-    def test_session_closure_reports_and_knowledge(self):
+    def test_session_closure_and_reports(self):
         self.create()
         self.cli("session", "start", "guide", "editing")
         finish = {"finish_reason": "paused", "summary": "Saved guide", "next_action": "Review guide", "context": {"summary": "Guide awaits review"}, "blockers": []}
@@ -114,11 +114,6 @@ class UniversalCLITests(unittest.TestCase):
         worklog = self.cli("worklog", "--start", "2026-01-01", "--until", "2027-01-01")
         self.assertTrue(worklog["events"])
         self.cli("meeting", "--start", "2026-01-01", "--until", "2027-01-01")
-        knowledge = self.cli("knowledge", "retrieve", "--file", self.payload({"scope": {}}))
-        self.assertEqual(knowledge["claims"], [])
-        observations = self.cli("knowledge", "observations", "--expected-revision", str(knowledge["revision"]), "--file", self.payload({"observations": [], "dependencies": []}))
-        self.assertEqual(observations["revision"], knowledge["revision"] + 1)
-        self.cli("knowledge", "observations", "--expected-revision", "0", "--file", self.payload({"observations": [], "dependencies": []}), ok=3)
 
     def test_public_legacy_execution_is_blocked_before_invocation(self):
         with closing(Store(self.root, self.home)) as store, store.db:

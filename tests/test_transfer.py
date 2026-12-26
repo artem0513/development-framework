@@ -54,6 +54,7 @@ class TransferTests(unittest.TestCase):
             write_record(self.store.db, "operation", "external", {"state": "PREPARED", "task_id": "portable", "action_id": "external"}, expected_revision=0)
             self.store.db.execute("INSERT INTO knowledge_claims(topic,statement,observed_at,source_refs,created) VALUES(?,?,?,?,?)", ("policy", "Review local requirements", now(), "[]", now()))
             write_record(self.store.db, "knowledge_validity", "1", {"validity": "CURRENT"}, expected_revision=0)
+            write_record(self.store.db, "knowledge_dependencies", "1", [{"claim_id": 1, "source_id": "guide"}], expected_revision=0)
             self.store.db.execute("INSERT INTO sessions(task_id,started,summary) VALUES(?,?,?)", ("portable", now(), "Retain this summary"))
         folder = self.store.root / "tasks" / "portable"
         folder.mkdir(parents=True)
@@ -149,7 +150,10 @@ class TransferTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "hash"):
                 TaskService(store).approve("portable", proposal_hash="old", user_message_ref="old", approved_stage_ids=["draft"])
             self.assertEqual(read_record(store.db, "operation", "external")["payload"]["state"], "UNKNOWN")
-            self.assertEqual(read_record(store.db, "knowledge_validity", "1")["payload"]["validity"], "UNKNOWN")
+            self.assertEqual(store.db.execute("SELECT statement FROM knowledge_claims").fetchone()[0], "Review local requirements")
+            self.assertIsNone(read_record(store.db, "knowledge_validity", "1")["payload"])
+            self.assertEqual(read_record(store.db, "historical_knowledge_validity", "1")["payload"], {"validity": "CURRENT"})
+            self.assertEqual(read_record(store.db, "historical_knowledge_dependencies", "1")["payload"][0]["source_id"], "guide")
             self.assertEqual(store.db.execute("SELECT summary FROM sessions").fetchone()[0], "Retain this summary")
             self.assertFalse((store.root / "tasks").exists())
             historical = store.root / "historical" / "tasks" / "portable" / "check.json"

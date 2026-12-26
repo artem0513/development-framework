@@ -1,4 +1,4 @@
-"""Canonical SQLite task handoffs and optional source coverage, never authority."""
+"""Canonical SQLite task handoffs, never authority."""
 import json
 import re
 from pathlib import Path
@@ -103,7 +103,7 @@ class Continuity:
                 "decisions": [dict(r) for r in self.store.db.execute("SELECT * FROM decisions WHERE task_id=? ORDER BY id DESC LIMIT 20", (task_id,))],
                 "sessions": [dict(r) for r in self.store.db.execute("SELECT * FROM sessions WHERE task_id=? ORDER BY id DESC LIMIT 10", (task_id,))],
                 "checkpoint": checkpoint, "current": current, "drift": drift,
-                "coverage": self.coverage(task_id), "delegations": DelegationRegistry(self.store).snapshot(task_id),
+                "delegations": DelegationRegistry(self.store).snapshot(task_id),
                 "authority": "Observations only; no execution or publication authorization"}
 
     def brief(self, task_id):
@@ -145,78 +145,3 @@ class Continuity:
                 "more": "`ase restore " + task_id + " --full` adds the whole contract, sessions and helper records",
                 "authority": "Observations only; no execution or publication authorization"}
 
-    def source_record(self, task_id, payload, expected_sequence):
-        self.store.task(task_id)
-        if type(expected_sequence) is not int or expected_sequence < 0:
-            raise ValueError("expected_sequence must be a nonnegative integer")
-        allowed = {"id", "locator", "revision", "extent", "unit", "ranges", "gaps", "status", "analysis", "blocker"}
-        if not isinstance(payload, dict) or set(payload) - allowed:
-            raise ValueError("Unknown source fields")
-        for key in ("id", "locator", "revision"):
-            _text(payload.get(key), key)
-        if type(payload.get("extent")) is not int or payload["extent"] < 1:
-            raise ValueError("extent must be a positive integer; use consistent line or cue units")
-        if payload.get("unit") not in {"lines", "cues", "bytes"}:
-            raise ValueError("unit must be lines, cues or bytes")
-        status = payload.get("status")
-        if status not in {"discovered", "acquired", "fully_read", "analyzed", "blocked"}:
-            raise ValueError("Invalid source status")
-        ranges = payload.get("ranges", [])
-        if not isinstance(ranges, list) or len(ranges) > 10000:
-            raise ValueError("ranges must be a bounded list")
-        for item in ranges:
-            if not isinstance(item, list) or len(item) != 2 or any(type(n) is not int for n in item) or not 1 <= item[0] <= item[1] <= payload["extent"]:
-                raise ValueError("Invalid inclusive source range")
-        merged = []
-        for start, end in sorted(ranges):
-            if merged and start <= merged[-1][1] + 1:
-                merged[-1][1] = max(end, merged[-1][1])
-            else:
-                merged.append([start, end])
-        value = dict(payload, ranges=merged, gaps=_strings(payload.get("gaps", []), "gaps"))
-        for key in ("analysis", "blocker"):
-            if key in value:
-                _text(value[key], key)
-        full = merged == [[1, value["extent"]]]
-        if status in {"fully_read", "analyzed"} and not full:
-            raise ValueError("Source status requires complete range coverage")
-        if status == "analyzed" and (value["gaps"] or not value.get("analysis")):
-            raise ValueError("Analyzed requires analysis reference and no unresolved gaps")
-        if status == "blocked" and not value.get("blocker"):
-            raise ValueError("Blocked source requires a concrete blocker")
-        # Each record replaces all ranges for that revision. Old revisions are
-        # retained as history; nothing is inherited when a source changes.
-        db = self.store.db
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            actual = db.execute("SELECT COALESCE(MAX(sequence),0) FROM source_history WHERE task_id=? AND source_id=?", (task_id, value["id"])).fetchone()[0]
-            if actual != expected_sequence:
-                raise ValueError("Stale source sequence; reload and reconcile before saving")
-            db.execute("INSERT INTO source_history(task_id,source_id,payload,created) VALUES(?,?,?,?)",
-                                  (task_id, value["id"], json.dumps(value, ensure_ascii=False), now()))
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        return self.coverage(task_id)
-
-    def coverage(self, task_id):
-        self.store.task(task_id)
-        rows = self.store.db.execute("SELECT sequence,payload FROM source_history WHERE sequence IN (SELECT MAX(sequence) FROM source_history WHERE task_id=? GROUP BY source_id) ORDER BY source_id", (task_id,)).fetchall()
-        sources = []
-        for row in rows:
-            source = json.loads(row["payload"])
-            source["sequence"] = row["sequence"]
-            unread, cursor = [], 1
-            for start, end in source["ranges"]:
-                if cursor < start:
-                    unread.append([cursor, start - 1])
-                cursor = end + 1
-            if cursor <= source["extent"]:
-                unread.append([cursor, source["extent"]])
-            source["unread_ranges"] = unread
-            sources.append(source)
-        complete = bool(sources) and all(s["status"] == "analyzed" and not s["gaps"] and not s["unread_ranges"] for s in sources)
-        status = "UNCONFIGURED" if not sources else "COMPLETE" if complete else "BLOCKED" if any(s["status"] == "blocked" for s in sources) else "PARTIAL"
-        return {"task_id": task_id, "status": status, "complete": complete, "sources": sources,
-                "limitation": "Declared source inventory and ranges; not proof of semantic analysis or independent gate approval"}

@@ -575,7 +575,7 @@ class OpenItemsCliTests(unittest.TestCase):
         self.assertEqual((self.owned("creator"), self.owned("reader")), (["orders"], []))
         self.chat("approver", "task", "approve", "orders", "--proposal-hash", task["proposal_hash"], "--stage", "draft",
                   "--user-message-ref", "chat:approved")
-        for command in (("status",), ("report",), ("gate",), ("coverage",), ("continuity-snapshot",),
+        for command in (("status",), ("report",), ("gate",), ("continuity-snapshot",),
                         *(("task", name) for name in ("status", "gate", "open-items", "findings", "hunks"))):
             with self.subTest(command=command):
                 self.assertNotIn("error", self.chat("reader", *command, "orders"))

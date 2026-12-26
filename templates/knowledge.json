@@ -6,8 +6,6 @@
   "scope": {
     "paths": ["docs/storage-decision.md"]
   },
-  "refresh_policy": {},
-  "dependencies": [],
   "source_refs": [
     "local:docs/storage-decision.md"
   ]

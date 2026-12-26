@@ -122,8 +122,6 @@ class ProjectLocalBoundaryTests(ProjectLocalFixture):
 class ProjectLocalSourceTests(ProjectLocalFixture):
     def test_hardlink_to_private_state_cannot_be_fingerprinted_or_read_as_knowledge(self):
         from ase.inspection import safe_snapshot
-        from ase.knowledge import Knowledge
-        from types import SimpleNamespace
         self.git('init', '--quiet')
         local = self.owned / 'local'
         local.mkdir()
@@ -131,7 +129,6 @@ class ProjectLocalSourceTests(ProjectLocalFixture):
         private.write_text('private-state-canary', encoding='utf-8')
         os.link(private, self.root / 'notes.txt')
         with self.assertRaises(ValueError): safe_snapshot(self.root)
-        with self.assertRaises(ValueError): Knowledge(SimpleNamespace(repo=self.root))._local_path('local:notes.txt')
 
     def test_hardlink_to_private_state_cannot_be_discovered(self):
         from ase.discovery import discover_capabilities

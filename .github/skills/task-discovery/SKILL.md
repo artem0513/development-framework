@@ -24,7 +24,7 @@ Before proposing implementation, search for similar work in the authorized proje
 
 If the user explicitly says not to use templates/examples or not to search for analogues, skip deliberate example search and reuse for that task, including cached pattern retrieval and delegated searches. Continue necessary target/dependency inspection and applicable mandatory rules. Apply this choice before retrieving example records from memory; do not turn a task-specific opt-out into the next task's default.
 
-Retrieve project context and relevant source-backed knowledge before rescanning. Check source versions and current observations: Git commit alone does not cover dirty/untracked bytes, external settings or non-Git workspaces. Refresh affected records and their transitive dependents; retain historical provenance and explicit unknowns. Memory is local to this computer and project identity, with no automatic cloud synchronization.
+Retrieve project context and relevant source-backed knowledge before rescanning. Check source versions and current observations: Git commit alone does not cover dirty/untracked bytes, external settings or non-Git workspaces. Record a new claim for what changed; retain historical provenance and explicit unknowns. Memory is local to this computer and project identity, with no automatic cloud synchronization.
 
 Read skill metadata and local resources first, loading bodies/references only for the active step. Choose one leading workflow plus applicable domain tools. For financial analysis or document production use domain capabilities and the corresponding acceptance profile; software checks apply to actual code/config changes. Do not install packages merely to enlarge the catalog.
 

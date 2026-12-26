@@ -1,6 +1,7 @@
 """Dated project knowledge behavior, not semantic truth validation."""
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -11,6 +12,7 @@ import unittest
 
 from ase.store import Store, now
 from ase.knowledge import Knowledge
+from ase.projects import ProjectRegistry
 
 
 class KnowledgeTests(unittest.TestCase):
@@ -57,7 +59,10 @@ class KnowledgeTests(unittest.TestCase):
         self.assertEqual(len(self.api.query()["claims"]), 2)
 
     def test_invalid_dates_sources_revision_and_credentials_rejected_without_writes(self):
-        for change in ({"observed_at": "2026-01-01"}, {"observed_at": "bad"}, {"source_refs": []}, {"source_refs": "url"}, {"repository_revision": "a" * 40}, {"repository": "local:repo", "repository_revision": "bad"}, {"statement": "token=ghp_" + "x" * 40}, {"unknown": True}):
+        for change in ({"observed_at": "2026-01-01"}, {"observed_at": "bad"}, {"source_refs": []}, {"source_refs": "url"}, {"repository_revision": "a" * 40}, {"repository": "local:repo", "repository_revision": "bad"}, {"statement": "token=ghp_" + "x" * 40}, {"unknown": True},
+                       {"source_refs": ["https://example.invalid/doc?access_token=x"]}, {"source_refs": ["https://example.invalid/doc?%74oken=x"]},
+                       {"source_refs": ["https://u:password@example.invalid/doc"]}, {"scope": {"workspace_id": "foreign"}},
+                       {"scope": {"paths": ["../outside.txt"]}}, {"scope": {"claim_ids": [1]}}, {"dependencies": []}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.api.record(dict(self.claim, **change))
         self.assertEqual(self.api.query()["claims"], [])
@@ -81,6 +86,31 @@ class KnowledgeTests(unittest.TestCase):
             self.assertEqual(Knowledge(store).query()["claims"], [])
             with self.assertRaises(ValueError):
                 Knowledge(store).record(dict(self.claim, supersedes=record["id"]))
+
+    def test_a_foreign_workspace_cannot_supersede_a_claim(self):
+        original = self.api.record({**self.claim, "scope": {"paths": ["decision.txt"]}})
+        self.assertNotIn("validity", original)
+        other = self.base / "other-workspace"
+        other.mkdir()
+        with closing(ProjectRegistry(self.base / "state")) as registry:
+            context = registry.attach(self.store.project_id, other, expected_revision=self.store.project.revision)
+        events = self.store.db.execute("SELECT count(*) FROM runtime_events").fetchone()[0]
+        with closing(Store(context)) as other_store, self.assertRaisesRegex(ValueError, "another workspace"):
+            Knowledge(other_store).record({**self.claim, "observed_at": "2026-01-02T00:00:00Z", "supersedes": original["id"]})
+        self.assertIsNone(self.api.query("storage")["claims"][0]["superseded_by"])
+        self.assertEqual(self.store.db.execute("SELECT count(*) FROM runtime_events").fetchone()[0], events)
+
+    def test_a_claim_is_found_through_a_folder_link_and_a_link_out_of_the_project_is_refused(self):
+        for alias, target in ((self.repo / "alias", self.repo / "real"), (self.repo / "out", self.base / "outside")):
+            target.mkdir()
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(target)], check=True, capture_output=True)
+            else:
+                alias.symlink_to(target, target_is_directory=True)
+        self.api.record({**self.claim, "scope": {"paths": ["alias/config.txt"]}})
+        self.assertEqual(self.api.about(["real/config.txt"]), ["2026-01-01 storage: Use SQLite"])
+        with self.assertRaisesRegex(ValueError, "outside the selected workspace"):
+            self.api.record({**self.claim, "scope": {"paths": ["out/config.txt"]}})
 
     def test_concurrent_superseders_have_one_winner(self):
         first = self.api.record(self.claim)

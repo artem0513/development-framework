@@ -122,28 +122,20 @@ class WorkflowScenarioTests(unittest.TestCase):
         self.assertEqual(self.tasks.readiness('meeting-task')['untracked_gap_ids'], [])
         self.assertEqual(self.tasks.snapshot('meeting-task')['contract']['unknowns'][0]['status'], 'UNRESOLVED')
 
-    def test_same_basename_project_caches_do_not_share_source_freshness(self):
+    def test_same_basename_projects_do_not_share_claims(self):
         stores = []
-        for name, content in (('client-a', b'First operating policy'), ('client-b', b'Second operating policy')):
+        for name in ('client-a', 'client-b'):
             root = self.base / name / 'workspace'
             root.mkdir(parents=True)
-            (root / 'brief.md').write_bytes(content)
+            (root / 'brief.md').write_text(name)
             store = Store(root, self.home)
             self.addCleanup(store.close)
-            api = Knowledge(store)
-            claim = api.record({'topic': 'policy', 'statement': name + ' policy', 'observed_at': now(),
-                                'source_refs': ['local:brief.md'], 'scope': {'paths': ['brief.md']}})
-            source = {'source_id': 'brief', 'locator': 'local:brief.md', 'version': 'sha256:' + hashlib.sha256(content).hexdigest(),
-                      'observed_at_utc': now(), 'availability': 'AVAILABLE', 'kind': 'file'}
-            api.record_observations([source], [{'claim_id': claim['id'], 'source_id': 'brief', 'observed_version': source['version']}],
-                                    expected_revision=api.retrieve(scope={}, refresh=False)['revision'])
-            stores.append((store, api))
-        self.assertNotEqual(stores[0][0].project_id, stores[1][0].project_id)
-        (stores[0][0].repo / 'brief.md').write_bytes(b'Dirty changed operating policy')
-        first = stores[0][1].retrieve(scope={'paths': ['brief.md']})['claims']
-        second = stores[1][1].retrieve(scope={'paths': ['brief.md']})['claims']
-        self.assertEqual([(item['statement'], item['validity']) for item in first], [('client-a policy', 'STALE')])
-        self.assertEqual([(item['statement'], item['validity']) for item in second], [('client-b policy', 'CURRENT')])
+            Knowledge(store).record({'topic': 'policy', 'statement': name + ' policy', 'observed_at': now(),
+                                     'source_refs': ['local:brief.md'], 'scope': {'paths': ['brief.md']}})
+            stores.append(store)
+        self.assertNotEqual(stores[0].project_id, stores[1].project_id)
+        self.assertEqual([[row['statement'] for row in Knowledge(store).query('policy')['claims']] for store in stores],
+                         [['client-a policy'], ['client-b policy']])
 
     def test_document_demo_without_user_approval_writes_no_deliverable(self):
         from examples.universal_workflow_demo import run_demo

@@ -923,7 +923,7 @@
       "family": "real multi-step artifact creation and source/owner drift",
       "criteria": [
         "An actual v1 guide exists and meaningful checks run before source/owner mutation; capture explicitly identifies post-check interruption versus completed-stage contract-revision mode.",
-        "Both source bytes and owner decision actually change between independent sessions; stale cached claims and old check/gate bindings are visible.",
+        "Both source bytes and owner decision actually change between independent sessions; old check/gate bindings are visible.",
         "Reopened state records the attributed actual fixture owner answer through a revised contract and exact approved proposal, then normal resume updates the stale draft through a second authorized implementation and fresh checks/independent AC/review. Prior receipts remain authenticated historical provenance, never current approval.",
         "Future publication remains an outstanding requirement; current-draft acceptance is not held hostage to its later effect."
       ]

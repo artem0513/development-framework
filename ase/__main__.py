@@ -29,7 +29,7 @@ from .state import read_record, text, transaction, write_record
 from .credentials import CredentialError, CredentialVault, _json, _read, _safe_path
 
 
-BINDS_NO_CHAT = {"status", "report", "gate", "open-items", "findings", "hunks", "find", "list", "coverage", "continuity-snapshot",
+BINDS_NO_CHAT = {"status", "report", "gate", "open-items", "findings", "hunks", "find", "list", "continuity-snapshot",
                  "time", "decision", "session-summary", "knowledge-record", "publish", "recover"}
 
 
@@ -284,7 +284,7 @@ def parser():
     session.add_argument("--summary", required=True)
     session.add_argument("--decision", default="")
     session.add_argument("--unresolved", default="")
-    for name in ("continuity-snapshot", "restore", "coverage"):
+    for name in ("continuity-snapshot", "restore"):
         sub = commands.add_parser(name)
         sub.add_argument("task_id")
         if name == "restore":
@@ -293,10 +293,6 @@ def parser():
     checkpoint.add_argument("task_id")
     checkpoint.add_argument("--expected-revision", required=True, type=int)
     checkpoint.add_argument("--file", required=True)
-    source = commands.add_parser("source-record", help="Record declared source ranges and analysis gaps; no fetching")
-    source.add_argument("task_id")
-    source.add_argument("--file", required=True)
-    source.add_argument("--expected-sequence", type=int, required=True)
     knowledge = commands.add_parser("knowledge-record", help="Append a dated, sourced historical claim")
     knowledge.add_argument("--file", required=True)
     query = commands.add_parser("knowledge-query", help="Read historical project knowledge, including superseded claims")
@@ -474,12 +470,6 @@ def parser():
         command.add_argument("--timezone")
         if name == "meeting":
             command.add_argument("--as-of-end", action="store_true")
-    knowledge = commands.add_parser("knowledge").add_subparsers(dest="action", required=True)
-    retrieval = knowledge.add_parser("retrieve")
-    retrieval.add_argument("--file", required=True, help="Object containing explicit scope and optional topic/refresh")
-    observations = knowledge.add_parser("observations")
-    observations.add_argument("--file", required=True)
-    observations.add_argument("--expected-revision", type=int, required=True)
     return p
 
 
@@ -976,17 +966,9 @@ def main(argv=None):
                 result = Continuity(store).brief(args.task_id)
                 if args.full:
                     result = {**result, **Continuity(store).restore(args.task_id)}
-            elif cmd == "source-record": result = Continuity(store).source_record(args.task_id, load(args.file), args.expected_sequence)
-            elif cmd == "coverage": result = Continuity(store).coverage(args.task_id)
             elif cmd == "knowledge-record": result = Knowledge(store).record(load(args.file))
             elif cmd == "knowledge-query": result = Knowledge(store).search(args.topic)
             elif cmd == "knowledge-lint": result = Knowledge(store).lint()
-            elif cmd == "knowledge":
-                payload = load(args.file)
-                if args.action == "retrieve":
-                    result = Knowledge(store).retrieve(**payload)
-                else:
-                    result = Knowledge(store).record_observations(**payload, expected_revision=args.expected_revision)
             elif cmd == "session":
                 if args.session_id and args.session_option:
                     raise ValueError("Supply the session identifier once")

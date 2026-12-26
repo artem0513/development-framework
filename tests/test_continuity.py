@@ -1,4 +1,4 @@
-"""Behavioral tests for project-local handoff and source coverage."""
+"""Behavioral tests for project-local handoff."""
 import json
 from unittest.mock import patch
 from contextlib import closing
@@ -91,62 +91,6 @@ class ContinuityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.api.checkpoint("one", -1, self.payload)
 
-    def source(self, **changes):
-        return {"id": "spec", "locator": "local:spec.md", "revision": "sha256:abc", "extent": 10, "unit": "lines",
-                "ranges": [[1, 5]], "gaps": [], "status": "acquired", **changes}
-
-    def record(self, task_id, payload):
-        sources = self.api.coverage(task_id)["sources"]
-        sequence = next((s["sequence"] for s in sources if s["id"] == payload["id"]), 0)
-        return self.api.source_record(task_id, payload, sequence)
-
-    def test_empty_source_inventory_is_unconfigured_and_never_complete(self):
-        result = self.api.coverage("one")
-        self.assertEqual(result["status"], "UNCONFIGURED")
-        self.assertFalse(result["complete"])
-
-    def test_source_requires_full_read_before_analyzed_and_preserves_revision_history(self):
-        self.record("one", self.source())
-        self.assertEqual(self.api.coverage("one")["sources"][0]["unread_ranges"], [[6, 10]])
-        with self.assertRaisesRegex(ValueError, "complete"):
-            self.record("one", self.source(status="analyzed"))
-        full = self.source(ranges=[[4, 10], [1, 5]], status="analyzed", analysis="outputs/spec-findings.md")
-        self.record("one", full)
-        self.assertTrue(self.api.coverage("one")["complete"])
-        self.record("one", self.source(revision="sha256:new", ranges=[]))
-        result = self.api.coverage("one")
-        self.assertFalse(result["complete"])
-        self.assertEqual(result["sources"][0]["unread_ranges"], [[1, 10]])
-        self.assertEqual(self.store.db.execute("SELECT count(*) FROM source_history").fetchone()[0], 3)
-
-    def test_source_gaps_block_success_and_bad_ranges_and_missing_blocker_rejected(self):
-        self.record("one", self.source(ranges=[[1, 10]], gaps=["linked appendix unavailable"], status="fully_read"))
-        self.assertFalse(self.api.coverage("one")["complete"])
-        for changes in ({"ranges": [[0, 2]]}, {"ranges": [[3, 2]]}, {"ranges": [[1, 11]]},
-                        {"extent": True}, {"status": "blocked"}, {"status": "fully_read"}):
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                self.record("one", self.source(**changes))
-        self.record("one", self.source(status="blocked", blocker="Owner must provide appendix"))
-        self.assertEqual(self.api.coverage("one")["status"], "BLOCKED")
-
-    def test_source_revision_or_locator_change_cannot_reuse_old_ranges_implicitly(self):
-        self.record("one", self.source(ranges=[[1, 10]], status="analyzed", analysis="findings.md"))
-        self.record("one", self.source(revision="new", ranges=[], status="discovered"))
-        self.assertFalse(self.api.coverage("one")["complete"])
-        self.assertEqual(self.api.coverage("two")["sources"], [])
-
-    def test_stale_source_writer_cannot_overwrite_new_revision_or_gaps(self):
-        initial = self.record("one", self.source(ranges=[[1, 10]], status="analyzed", analysis="analysis.md"))
-        stale = initial["sources"][0]["sequence"]
-        updated = self.api.source_record("one", self.source(revision="new", ranges=[], status="blocked", blocker="Missing revised document"), stale)
-        with self.assertRaisesRegex(ValueError, "Stale source"):
-            self.api.source_record("one", self.source(ranges=[[1, 10]], status="analyzed", analysis="old.md"), stale)
-        result = self.api.coverage("one")
-        self.assertEqual(result["status"], "BLOCKED")
-        self.assertEqual(result["sources"][0]["revision"], "new")
-        self.assertEqual(result["sources"][0]["sequence"], updated["sources"][0]["sequence"])
-        self.assertEqual(self.store.db.execute("SELECT count(*) FROM source_history").fetchone()[0], 2)
-
     def test_simultaneous_writers_have_exactly_one_winner(self):
         barrier = threading.Barrier(2)
         results = []
@@ -171,7 +115,7 @@ class ContinuityTests(unittest.TestCase):
         self.assertEqual(sum("Stale" in value for value in results), 1)
         self.assertEqual(self.api.snapshot("one")["revision"], 1)
 
-    def test_cli_checkpoint_restore_and_coverage_round_trip_and_stale_exit(self):
+    def test_cli_checkpoint_and_restore_round_trip_and_stale_exit(self):
         payload = self.base / "handoff.json"
         payload.write_text(json.dumps(self.payload), encoding="utf-8")
         prefix = [sys.executable, "-m", "ase", "--repo", str(self.repo), "--home", str(self.base / "state")]
@@ -183,9 +127,6 @@ class ContinuityTests(unittest.TestCase):
         self.assertEqual(cli("checkpoint", "one", "--expected-revision", "0", "--file", str(payload))["revision"], 1)
         self.assertEqual(cli("restore", "one")["checkpoint"]["payload"]["next_action"], "Run unit checks")
         self.assertIn("Stale", cli("checkpoint", "one", "--expected-revision", "0", "--file", str(payload), expected=3)["error"])
-        self.assertEqual(cli("coverage", "one")["status"], "UNCONFIGURED")
-        payload.write_text(json.dumps(self.source()), encoding="utf-8")
-        self.assertEqual(cli("source-record", "one", "--expected-sequence", "0", "--file", str(payload))["status"], "PARTIAL")
 
     def test_v2_migration_preserves_data_and_backs_up_original_schema(self):
         self.store.close()

@@ -1,6 +1,5 @@
 """Project-selected local state stays isolated from process and global context."""
 from contextlib import closing, contextmanager
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -128,20 +127,11 @@ class ProjectLocalStateTests(unittest.TestCase):
     def test_relocated_local_state_requires_explicit_attach_and_fresh_workspace_evidence(self):
         from ase.knowledge import Knowledge
         (self.first / "guide.txt").write_bytes(b"Preserved source")
-        source = {"source_id": "guide", "locator": "local:guide.txt", "kind": "file",
-                  "version": "sha256:" + hashlib.sha256(b"Preserved source").hexdigest(),
-                  "availability": "AVAILABLE", "observed_at_utc": now()}
         claim_data = {"topic": "guide", "statement": "Preserve this decision", "kind": "user_decision",
                       "observed_at": now(), "source_refs": ["local:guide.txt"]}
         with closing(Store(self.first)) as store:
             project = store.project
-            source["workspace_id"] = project.workspace_id
-            api = Knowledge(store)
-            claim = api.record(claim_data)
-            api.record_observations([source], [{"claim_id": claim["id"], "source_id": "guide",
-                                               "observed_version": source["version"]}],
-                                    expected_revision=api.retrieve(scope={}, refresh=False)["revision"])
-            self.assertEqual(api.retrieve(scope={})["claims"][0]["validity"], "CURRENT")
+            claim = Knowledge(store).record(claim_data)
         moved = self.base / "first-relocated"
         self.first.rename(moved)
         with self.assertRaisesRegex(ValueError, "[Aa]ttach|reattach|[Rr]ecovery"):
@@ -163,20 +153,12 @@ class ProjectLocalStateTests(unittest.TestCase):
             self.assertEqual(store.project_id, project.project_id)
             self.assertEqual(store.project.storage_key, project.storage_key)
             api = Knowledge(store)
-            history = api.retrieve(scope={})["claims"]
-            self.assertEqual(history[0]["id"], claim["id"])
-            self.assertEqual(history[0]["statement"], claim_data["statement"])
-            self.assertEqual(history[0]["validity"], "UNKNOWN")
+            self.assertEqual([(row["id"], row["statement"]) for row in api.query("guide")["claims"]],
+                             [(claim["id"], claim_data["statement"])])
             with self.assertRaisesRegex(ValueError, "another workspace"):
-                api.record_observations([source], [], expected_revision=0)
-            fresh_claim = api.record({**claim_data, "statement": "Fresh workspace evidence"})
-            api.record_observations([{**source, "workspace_id": store.workspace_id}],
-                                    [{"claim_id": fresh_claim["id"], "source_id": "guide",
-                                      "observed_version": source["version"]}],
-                                    expected_revision=api.retrieve(scope={}, refresh=False)["revision"])
-            claims = {row["id"]: row for row in api.retrieve(scope={})["claims"]}
-            self.assertEqual(claims[claim["id"]]["validity"], "UNKNOWN")
-            self.assertEqual(claims[fresh_claim["id"]]["validity"], "CURRENT")
+                api.record({**claim_data, "statement": "Changed after the move", "supersedes": claim["id"]})
+            api.record({**claim_data, "statement": "Recorded in the new folder"})
+            self.assertEqual(len(api.query("guide")["claims"]), 2)
         with closing(ProjectRegistry(moved / ".devframework" / "local")) as registry:
             self.assertEqual(registry.db.execute("SELECT count(*) FROM projects").fetchone()[0], 1)
             self.assertEqual(registry.db.execute("SELECT count(*) FROM workspaces").fetchone()[0], 2)

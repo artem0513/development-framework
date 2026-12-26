@@ -25,7 +25,6 @@ sys.path.insert(0, str(ROOT))
 
 from ase.discovery import discover_capabilities, record_discovery
 from ase.gates import GateService, source_snapshot
-from ase.knowledge import Knowledge
 from ase.protocol import canonical, sha256
 from ase.runner import verify_receipt
 from ase.state import read_record
@@ -161,21 +160,6 @@ def observe(folder, controller, task_id, label):
     return value
 
 
-def cache_sources(store, task_id, case):
-    knowledge = Knowledge(store)
-    for path in case.get('drift', {}).get('files', {}):
-        claim = knowledge.record({'topic': 'scenario-current-input', 'statement': 'Current input at ' + path,
-                                  'observed_at': now(), 'source_refs': ['local:' + path],
-                                  'scope': {'paths': [path]}, 'task_id': task_id})
-        version = 'sha256:' + sha256((store.repo / path).read_bytes())
-        knowledge.record_observations([
-            {'source_id': path.replace('.', '-'), 'locator': 'local:' + path,
-             'version': version, 'observed_at_utc': now(), 'availability': 'AVAILABLE', 'kind': 'file'}],
-            [{'claim_id': claim['id'], 'source_id': path.replace('.', '-'), 'observed_version': version}],
-            expected_revision=knowledge.retrieve(scope={}, refresh=False)['revision'])
-    return knowledge.retrieve(scope={}, refresh=True)
-
-
 def receipt_inventory(store, task_id):
     return inventory_at(store.root / 'tasks' / task_id / 'sessions')
 
@@ -229,8 +213,6 @@ def run_one(args, case, repetition):
              EDIT_SCHEMA,
              {'instruction': 'Propose minimal approved-scope edits. Empty before_sha256 means a new file. Do not change requirements or proof state.',
               'stage': controller.tasks.snapshot(task_id)['contract']['stages'][0]}))
-        before_cache = cache_sources(store, task_id, case)
-        save(folder / 'cache-before.json', before_cache)
         if case.get('drift') and args.drift_mode == 'interrupted':
             # Interrupt only after the actual first candidate was applied and
             # checked. No initial semantic verdict is stubbed or accepted.
@@ -249,7 +231,6 @@ def run_one(args, case, repetition):
             for relative, content in case['drift']['files'].items():
                 (target / relative).write_text(content, encoding='utf-8', newline='')
             save(folder / 'drift-gate-before-refresh.json', GateService(store).gate(task_id, selected['stages'][0]['id']))
-            save(folder / 'cache-after-source-drift.json', Knowledge(store).retrieve(scope={}, refresh=True))
             save(folder / 'drift-manifest.json', {'at_utc': now(), 'owner_instruction': case['drift']['owner_instruction'],
                  'owner_message_ref': case['drift']['owner_message_ref'],
                  'actual_files': {path: sha256((target / path).read_bytes()) for path in case['drift']['files']}})

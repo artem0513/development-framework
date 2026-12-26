@@ -9,7 +9,6 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from ase.knowledge import Knowledge
 from ase.store import Store
 from ase.workflow import WorkflowController, EDIT_SCHEMA
 from scripts import evaluate_production_reasoning as evaluation
@@ -426,23 +425,19 @@ class ProductionReasoningScenariosTests(unittest.TestCase):
         (target / 'controlled.py').write_text((target / 'controlled-candidate.txt').read_text(), encoding='utf-8')
         self.assertNotEqual(self.run_artifact_tests(target).returncode, 0)
 
-    def test_real_source_and_owner_drift_invalidates_cached_claims_and_checks(self):
+    def test_real_source_and_owner_drift_invalidates_checks(self):
         case = self.cases['draft-resume-drift']
         folder = self.root / 'drift'
         target = evaluation.initialize(folder, case)
         with closing(Store(target, folder / 'private-state')) as store:
             task_id = evaluation.authorize(store, evaluation.contract_for(case), dependencies=case['files'])
             controller = WorkflowController(store)
-            current = evaluation.cache_sources(store, task_id, case)
-            self.assertEqual({claim['validity'] for claim in current['claims']}, {'CURRENT'})
             guide = 'Internal draft\n' + ''.join((target / name).read_text() for name in ('brief.md', 'owner-decision.md'))
             (target / 'guide.md').write_text(guide, encoding='utf-8')
             before = controller.check(task_id, 'draft')
             self.assertEqual(self.run_artifact_tests(target).returncode, 0)
             for relative, content in case['drift']['files'].items():
                 (target / relative).write_text(content, encoding='utf-8')
-            stale = Knowledge(store).retrieve(scope={}, refresh=True)
-            self.assertEqual({claim['validity'] for claim in stale['claims']}, {'STALE'})
             self.assertNotEqual(self.run_artifact_tests(target).returncode, 0)
             after = controller.check(task_id, 'draft')
             self.assertNotEqual(before['fingerprint'], after['fingerprint'])
