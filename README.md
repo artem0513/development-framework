@@ -41,7 +41,7 @@ python development-framework/scripts/setup_project.py --project ./MyProject --ta
 | Что | Где |
 | --- | --- |
 | Настройки и runtime | `.devframework/config.toml`, `.devframework/autonomous-se/` |
-| CLI | `.devframework/bin/ase.ps1` и `.devframework/bin/ase` |
+| CLI | `.devframework/bin/ase` для shell и `.devframework/bin/ase.py` для PowerShell |
 | Приватная память, журнал и доказательства проверок | `.devframework/local/` — исключена из Git |
 
 Новые проекты используют **локальное время ПК, где выполняется `ase`**; вручную выбирать регион не нужно. События хранятся в UTC, а дни и время отчётов вычисляются по настройкам ОС. Память не синхронизируется между компьютерами автоматически.
@@ -99,11 +99,11 @@ python development-framework/scripts/setup_project.py --project ./MyProject --ta
 CLI доступен и вручную из папки проекта. PowerShell:
 
 ```powershell
-.\.devframework\bin\ase.ps1 context
-.\.devframework\bin\ase.ps1 meeting-report --from 2026-11-01 --until 2026-11-02
+python .devframework/bin/ase.py context
+python .devframework/bin/ase.py meeting-report --from 2026-11-01 --until 2026-11-02
 ```
 
-В shell используйте `./.devframework/bin/ase` с теми же аргументами. Даты — пример; `--until` не включает указанный день.
+Вместо `python` может понадобиться `py -3`. Прежний `ase.ps1` остаётся, но Windows по умолчанию запрещает такие скрипты. В shell используйте `./.devframework/bin/ase` с теми же аргументами. Даты — пример; `--until` не включает указанный день.
 
 ## Обновить
 

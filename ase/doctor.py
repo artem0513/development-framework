@@ -235,7 +235,7 @@ def check_project_state(project, state_home, current, package_root):
 
 
 def check_hooks(project, state_home=None):
-    from .hook_status import missing_programs, report
+    from .hook_status import codex_main_checkout, missing_programs, personal, report
     from .prompts import recent
     folder = Path(project).expanduser()
     if not folder.is_dir():
@@ -249,9 +249,13 @@ def check_hooks(project, state_home=None):
                 store.close()
     except Exception:
         prompts = []
-    missing = missing_programs(folder)
+    missing = [(agent, path) for agent, name in personal(folder).items() for path in missing_programs(folder, {agent: name})]
+    checkout = codex_main_checkout(folder) if 'codex' in dict(missing) else None
     check = _check('agent hooks can run', FAIL if missing else PASS,
-                   ['missing: ' + path + '; run install_agent_hooks.py again' for path in missing])
+                   ['missing: ' + path + ('; run setup_project.py --project "' + str(checkout) + '" --target codex --hooks'
+                                          if agent == 'codex' and checkout else
+                                          '; run install_agent_hooks.py again' + (' with --target ' + agent if agent != 'claude' else ''))
+                    for agent, path in missing])
     return check, report(folder, prompts)
 
 

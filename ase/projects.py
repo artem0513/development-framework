@@ -170,7 +170,8 @@ class ProjectRegistry:
             else:
                 if valid_local_home and self.db.execute("SELECT 1 FROM projects LIMIT 1").fetchone():
                     raise ValueError("Existing project-local identity requires explicit project attach after relocation: "
-                                     "in that folder `.devframework/bin/ase project list` (`ase.ps1` in PowerShell) shows "
+                                     "in that folder `.devframework/bin/ase project list` (in PowerShell write `python .devframework/bin/ase.py` for "
+                                     "`.devframework/bin/ase` in both commands) shows "
                                      "its project_id and revision, then `.devframework/bin/ase project attach PROJECT_ID "
                                      "--root \"" + str(root) + "\" --expected-revision REVISION`")
                 config = local_config(root)

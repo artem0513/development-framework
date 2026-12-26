@@ -16,7 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 import tomllib
 from ase.framework import UNKNOWN
-from ase.hook_status import LOCAL, SHARED, _programs, framework_script, installed, local_files, missing_programs, personal, report
+from ase.hook_status import LOCAL, SHARED, _programs, codex_main_checkout, framework_script, installed, local_files, missing_programs, personal, report
 from ase.project_local import find_local_config, is_framework_source, validate_local_settings
 from scripts import install as installer
 from scripts.install_agent_hooks import COPILOT_DENIED, claude_hooks_deny_copilot, codex_refusal, hide_from_git
@@ -268,8 +268,10 @@ def _finish_setup(root, opened, requested, manifest, result, answer, clones, pre
     for name, file in personal(root).items():
         missing = missing_programs(root, {name: file})
         if missing:
+            checkout = codex_main_checkout(root) if name == 'codex' else None
             tell.append('The hooks for ' + name + ' start a program that is no longer there: ' + ', '.join(missing)
-                        + '. Run the same command with --target ' + name + ' --hooks to repair them.')
+                        + '. Run the same command with ' + ('--project "' + str(checkout) + '" ' if checkout else '')
+                        + '--target ' + name + ' --hooks to repair them.')
     skill = (root / SKILL_FOLDERS[requested[0]] / 'task-orchestrator/SKILL.md').as_posix()
     present = installed(root).keys()
     offers = [] if hooks else [agent for agent in agents if not present & ({'codex'} if agent == 'codex' else {'claude', 'copilot'})]

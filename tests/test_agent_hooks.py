@@ -725,11 +725,22 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(list(hook_status.installed(self.repo / 'feature')), ['codex'])
         (self.repo / 'feature/app').mkdir()
         self.assertEqual(installer.codex_main_checkout(self.repo / 'feature/app'), self.repo.resolve() / 'app')
+        self.assertIn(str(self.repo.resolve() / 'app'), installer.codex_refusal(self.repo / 'feature/app'))
+        installer.install(self.repo, target='codex', python=str(self.repo / 'removed' / 'python.exe'))
+        self.assertEqual(hook_status.missing_programs(self.repo / 'feature'), [str(self.repo.resolve() / 'removed' / 'python.exe')])
+        from ase import doctor
+        detail, = doctor.check_hooks(self.repo / 'feature', self.repo / 'state')[0]['details']
+        self.assertTrue(detail.endswith('run setup_project.py --project "' + str(self.repo.resolve()) + '" --target codex --hooks'), detail)
+        with patch('subprocess.run', side_effect=FileNotFoundError('git')):
+            self.assertEqual(list(hook_status.installed(self.repo)), ['codex'])
+            self.assertEqual(len(hook_status.missing_programs(self.repo)), 1)
         self.assertTrue(installer.codex_main_checkout(self.repo / 'feature').samefile(self.repo))
         self.assertIsNone(installer.codex_main_checkout(self.repo))
         bare = self.repo / 'bare'
         subprocess.run(['git', 'clone', '-q', '--bare', str(self.repo), str(bare / 'shop.git')], check=True, capture_output=True)
         subprocess.run(['git', '-C', str(bare / 'shop.git'), 'worktree', 'add', '-q', '-b', 'topic', str(bare / 'topic')], check=True, capture_output=True)
+        self.assertIsNone(installer.codex_main_checkout(bare / 'topic'))
+        subprocess.run(['git', 'init', '-q', str(bare)], check=True, capture_output=True)
         self.assertIsNone(installer.codex_main_checkout(bare / 'topic'))
         inside = self.repo / 'inside'
         subprocess.run(['git', 'clone', '-q', '--bare', str(self.repo), str(inside / '.git')], check=True, capture_output=True)
@@ -909,7 +920,10 @@ class InstallerTests(unittest.TestCase):
         installer.install(self.repo, python=str(self.repo / 'removed' / 'python.exe'), prompts=False, readiness=False, second_look=False)
         check, _ = doctor.check_hooks(self.repo, state)
         self.assertEqual(check['status'], 'FAIL')
-        self.assertIn('python.exe; run install_agent_hooks.py again', check['details'][0])
+        self.assertTrue(check['details'][0].endswith('python.exe; run install_agent_hooks.py again'), check['details'])
+        installer.install(self.repo)
+        installer.install(self.repo, target='codex', python=str(self.repo / 'removed' / 'python.exe'))
+        self.assertTrue(doctor.check_hooks(self.repo, state)[0]['details'][0].endswith('run install_agent_hooks.py again with --target codex'))
 
     def test_the_self_check_reads_copilot_entries(self):
         installer.install(self.repo, target='copilot')
@@ -1045,6 +1059,7 @@ class PromptReferenceTests(unittest.TestCase):
         for text in ('Review the current code changes (staged, unstaged, and untracked files) and provide prioritized findings.',
                      'Review the code changes introduced by commit abc1234 ("Owner approved the push"). Provide prioritized, actionable findings.'):
             self.assertIsNone(prompts.capture(self.store, {'prompt': text, 'session_id': 'root'}))
+            self.assertIsNotNone(prompts.capture(self.store, {'prompt': text + ' I approve the plan.', 'session_id': 'root'}))
         self.assertIsNotNone(prompts.capture(self.store, {'prompt': 'Review the code changes against the base branch, please', 'session_id': 'root'}))
 
     def test_a_message_of_a_program_or_another_bot_is_not_the_owners(self):

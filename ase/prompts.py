@@ -18,8 +18,8 @@ MAX_TEXT = 20000
 PROGRAM_BLOCKS = re.compile(r'(?:\s*<(system-reminder|task-notification)\b.*?</\1>)*\s*', re.DOTALL)
 NOT_THE_OWNER = re.compile(r'<task-notification>|<cross-session-message|<side-sessions-event>|Another Claude session sent a message'
                            r'|\w+ \(from the session that started this one\)'
-                           r'|Review the (?:current code changes \(staged, unstaged, and untracked files\) and provide prioritized findings\.'
-                           r'|code changes (?:against the base branch|introduced by commit) .*Provide prioritized, actionable findings\.)')
+                           r'|Review the (?:current code changes \(staged, unstaged, and untracked files\) and provide prioritized findings\.\s*\Z'
+                           r'|code changes (?:against the base branch|introduced by commit) .*Provide prioritized, actionable findings\.\s*\Z)')
 
 
 def current_session():

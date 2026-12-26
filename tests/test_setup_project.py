@@ -191,6 +191,11 @@ class SetupProjectTests(unittest.TestCase):
         self.run_script('--project', project, '--target', 'codex', '--hooks')
         answer, _ = self.run_script('--project', project.parent / 'feature', '--target', 'codex')
         self.assertNotIn('main checkout', ' '.join(answer['tell_user']))
+        settings = project / '.codex/hooks.json'
+        gone = (project / 'removed/python.exe').as_posix()
+        settings.write_text(settings.read_text(encoding='utf-8').replace(json.dumps(sys.executable)[1:-1], gone), encoding='utf-8')
+        told = ' '.join(self.run_script('--project', project.parent / 'feature', '--target', 'codex')[0]['tell_user'])
+        self.assertIn('Run the same command with --project "' + str(project) + '" --target codex --hooks', told)
 
     def test_a_codex_hooks_file_of_the_team_does_not_keep_claude_from_its_hooks(self):
         project = self.folder('shop', git=True)

@@ -520,8 +520,9 @@ def _routing(skill_root, project_local=False, private=False, codex_override=Fals
             'Distinguish retrievable facts from owner-only decisions; ask only for a material remaining gap, with checked evidence and a concise hypothesis/recommendation. '
             + LOOK_FIRST_RULE + SOURCE_FIRST_RULE + FAILURE_DECISION_RULE + OUT_OF_SCOPE_RULE + HELPER_RULE +
             'Independent acceptance and review plus the evidence gate are required for verified completion.'
-            + (' Use this project\'s .devframework/bin/ase.ps1 (PowerShell) or .devframework/bin/ase (shell) '
-               'for framework commands; .devframework/config.toml selects project-local configuration and '
+            + (' Use this project\'s .devframework/bin/ase (shell) or `python .devframework/bin/ase.py` (PowerShell; `py -3` where '
+               'there is no `python`) for framework commands; '
+               '.devframework/config.toml selects project-local configuration and '
                '.devframework/local holds private state. Do not substitute a shared/global runtime or state home.'
                if project_local else '')
             + (PRIVATE_RULE if private else '') + (CODEX_OVERRIDE_RULE if codex_override else '')
@@ -549,6 +550,26 @@ def _launcher_bytes(runtime):
     shell = ('#!/bin/sh\nexec ' + shlex.quote(sys.executable) + ' -P -c ' + shlex.quote(_SHELL_BOOTSTRAP)
              + ' ' + shlex.quote(str(runtime)) + ' "$@"\n')
     return powershell.encode('utf-8'), shell.encode('utf-8')
+
+
+def _python_launcher(project_local):
+    select = ("if not (home / 'config.toml').is_file():\n"
+              "    sys.exit('Project-local installation requires its config.toml')\n"
+              "if not any(argument == '--repo' or argument.startswith('--repo=') for argument in arguments):\n"
+              "    arguments = ['--repo', str(home.parent), *arguments]\n") if project_local else ''
+    return ("import runpy\nimport subprocess\nimport sys\nfrom pathlib import Path\n\n"
+            "home, arguments = Path(__file__).resolve().parents[1], sys.argv[1:]\n"
+            "if sys.version_info < (3, 11):\n"
+            f"    recorded = {str(Path(sys.executable))!a}\n"
+            "    try:\n"
+            "        code = None if recorded == sys.executable else subprocess.call([recorded, __file__, *arguments])\n"
+            "    except OSError:\n"
+            "        code = None\n"
+            "    sys.exit('Python 3.11+ is required' if code is None else code)\n"
+            + select +
+            "sys.argv[1:] = arguments\n"
+            "sys.path[:] = [str(home / 'autonomous-se/runtime'), *(path for path in sys.path if path != str(Path(__file__).parent))]\n"
+            "runpy.run_module('ase', run_name='__main__', alter_sys=True)\n").encode('ascii')
 
 
 def _powershell_call(command):
@@ -852,6 +873,7 @@ def _plan_install(targets, project, *, runtime_home=None, legacy_global=False, s
     ps, shell = _local_launcher_bytes() if project_local else _launcher_bytes(runtime)
     add(home / 'bin/ase.ps1', ps)
     add(home / 'bin/ase', shell)
+    add(home / 'bin/ase.py', _python_launcher(project_local))
     from ase.doctor import installation
     record, current_files, kept, edited = installation(home) or {}, {Path(path) for path in seen}, [], []
     for item in [*record.get('owned_files', []), *record.get('edited_files_left', [])]:
@@ -888,7 +910,7 @@ def _plan_install(targets, project, *, runtime_home=None, legacy_global=False, s
                'project_id': getattr(context, 'project_id', None),
                'skills': destinations.get('codex'), 'skill_destinations': destinations,
                'instruction_file': instruction_files.get('codex'), 'instruction_files': instruction_files,
-               'launcher': str(home / 'bin/ase.ps1'), 'remote_push_enabled': False,
+               'launcher': str(home / 'bin/ase.py'), 'remote_push_enabled': False,
                'private': private, 'git_exclude': str(exclude['path']) if exclude else None,
                'git_exclude_scope': str(exclude['scope']) if exclude else None,
                'git_top': str(exclude['top']) if exclude else None,

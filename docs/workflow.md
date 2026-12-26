@@ -13,7 +13,7 @@ stage/action context. Legacy saved tasks are not silently rewritten.
 
 Explicit adoption of a selected project/workspace activates this workflow. It supports software, infrastructure, documents, research and mixed work. A template, shared runtime or optional integration does not activate other projects. Ordinary questions use their domain workflow without a managed contract. Choose profiles by actual action: financial report warnings do not turn analysis into software debugging.
 
-Use the installed `ase` / `ase.ps1` launcher, or `python -m ase` in the source checkout. Global `--project PROJECT_ID` (or compatibility `--repo ROOT`) and `--home` precede the subcommand. State selection is explicit `--home`, selected project-local config, `ASE_HOME`, then the platform AutonomousSE directory. In [project-local mode](project-local.md) use `.devframework/bin/ase.ps1` or `.devframework/bin/ase`: settings/runtime are project-owned and memory/journal/receipts live in ignored `.devframework/local`. Local project UUIDs and explicit workspace aliases isolate the memory; Git is not required.
+Use the installed launcher, or `python -m ase` in the source checkout. Global `--project PROJECT_ID` (or compatibility `--repo ROOT`) and `--home` precede the subcommand. State selection is explicit `--home`, selected project-local config, `ASE_HOME`, then the platform AutonomousSE directory. In [project-local mode](project-local.md) use `.devframework/bin/ase` in a POSIX shell and `python .devframework/bin/ase.py` in PowerShell: settings/runtime are project-owned and memory/journal/receipts live in ignored `.devframework/local`. Local project UUIDs and explicit workspace aliases isolate the memory; Git is not required.
 
 ## Intake and discovery
 

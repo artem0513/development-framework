@@ -58,7 +58,7 @@ class ProjectLocalInstallTests(unittest.TestCase):
         self.assertIn('/local/', (self.home / '.gitignore').read_text().splitlines())
         for pointer in ('AGENTS.md', 'CLAUDE.md', '.github/copilot-instructions.md'):
             content = (self.project / pointer).read_text()
-            self.assertIn('.devframework/bin/ase', content)
+            self.assertIn('.devframework/bin/ase (shell) or `python .devframework/bin/ase.py` (PowerShell', content)
             self.assertIn('.devframework/config.toml', content)
         backups = [Path(item['backup']) for item in manifest['files'] if item['backup']]
         self.assertTrue(backups)
@@ -147,11 +147,13 @@ class ProjectLocalInstallTests(unittest.TestCase):
             self.plan()
         self.assertEqual(external.read_text(), 'outside')
 
-    def run_launcher(self, project, args, shell=False):
+    def run_launcher(self, project, args, shell=False, python=None):
         unrelated = self.base / 'unrelated cwd'
         unrelated.mkdir(exist_ok=True)
         env = dict(os.environ, ASE_HOME=str(self.base / 'hostile shared state'))
-        if shell:
+        if python:
+            command = [*python, str(project / '.devframework/bin/ase.py'), *args]
+        elif shell:
             executable = shutil.which('sh') or ('C:/Program Files/Git/bin/bash.exe' if os.name == 'nt' else None)
             if not executable or not Path(executable).exists():
                 self.skipTest('POSIX shell unavailable')
@@ -263,6 +265,50 @@ class ProjectLocalInstallTests(unittest.TestCase):
         (self.home / '.gitignore').write_text(' /local/\n')
         installer.apply_install(self.plan())
         self.assertIn('/local/', (self.home / '.gitignore').read_text().splitlines())
+
+    def test_the_python_launcher_selects_its_project_and_keeps_every_argument(self):
+        installer.apply_install(self.plan())
+        other = self.base / 'second project'
+        other.mkdir()
+        installer.apply_install(installer.plan_install(['codex'], other, project_local=True))
+        planted = self.home / 'bin' / 'json.py'
+        planted.write_text("raise SystemExit('planted')\n")
+        for python in ([sys.executable], [sys.executable, '-P'], [sys.executable, '-I']):
+            with self.subTest(python=python):
+                self.assertEqual(self.run_launcher(self.project, ['status'], python=python)['root'], str(self.project))
+        planted.unlink()
+        first = self.run_launcher(self.project, ['status'], python=[sys.executable])
+        self.assertEqual(self.run_launcher(self.project, ['status'], shell=True)['project_id'], first['project_id'])
+        for selector in (['--repo', str(other)], ['--repo=' + str(other)], ['--project', str(other)]):
+            self.assertEqual(self.run_launcher(self.project, [*selector, 'status'], python=[sys.executable])['root'], str(other))
+        words = 'first line\n100% of %PATH% & "\u0434\u0430" | x^y'
+        self.run_launcher(self.project, ['decision', '--context', 'c', '--decision', words, '--rationale', 'r'], python=[sys.executable])
+        self.assertIn(json.dumps(words), json.dumps(self.run_launcher(self.project, ['context'], python=[sys.executable])))
+
+    @unittest.skipUnless(os.name == 'nt', 'Only Windows forbids PowerShell scripts')
+    def test_the_python_launcher_runs_where_windows_forbids_scripts(self):
+        installer.apply_install(self.plan())
+        def run(name):
+            return subprocess.run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Restricted', '-Command',
+                                   '& ' + name + ' status; exit $LASTEXITCODE'], cwd=self.project, stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, timeout=LAUNCHER_TIMEOUT_SECONDS)
+        self.assertIn('cannot be loaded', run('.devframework/bin/ase.ps1').stderr)
+        done = run("'" + sys.executable + "' .devframework/bin/ase.py")
+        self.assertEqual((done.returncode, json.loads(done.stdout)['root']), (0, str(self.project)), done.stderr)
+
+    def test_an_older_python_hands_over_to_the_one_of_the_installation(self):
+        installer.apply_install(self.plan())
+        launcher = self.home / 'bin' / 'ase.py'
+        written = launcher.read_text()
+        other = str(self.base / 'python')
+        older = written.replace('sys.version_info < (3, 11)', "'older' in sys.argv").replace(
+            '__file__, *arguments]', "__file__, *(argument for argument in arguments if argument != 'older')]")
+        launcher.write_text(older.replace('recorded == sys.executable', 'False'))
+        self.assertEqual(self.run_launcher(self.project, ['older', 'status'], python=[sys.executable])['root'], str(self.project))
+        for text in (older, older.replace(ascii(str(Path(sys.executable))), ascii(other))):
+            launcher.write_text(text)
+            done = subprocess.run([sys.executable, str(launcher), 'older', 'status'], capture_output=True, text=True, timeout=LAUNCHER_TIMEOUT_SECONDS)
+            self.assertEqual((done.returncode, done.stderr.strip()), (1, 'Python 3.11+ is required'))
 
     def test_launchers_fall_back_when_original_interpreter_is_unavailable(self):
         installer.apply_install(self.plan())
@@ -382,13 +428,11 @@ class ProjectLocalInstallTests(unittest.TestCase):
         (self.home / 'config.toml').unlink()
         powershell = shutil.which('pwsh') or shutil.which('powershell')
         shell = shutil.which('sh') or ('C:/Program Files/Git/bin/bash.exe' if os.name == 'nt' else None)
-        commands = []
+        commands = [[sys.executable, str(self.home / 'bin/ase.py'), 'status']]
         if powershell:
             commands.append([powershell, '-NoProfile', '-File', str(self.home / 'bin/ase.ps1'), 'status'])
         if shell and Path(shell).exists():
             commands.append([shell, str(self.home / 'bin/ase'), 'status'])
-        if not commands:
-            self.skipTest('PowerShell/POSIX shell unavailable')
         for index, command in enumerate(commands):
             with self.subTest(launcher=command[0]):
                 shared = self.base / ('hostile-global-state-' + str(index))

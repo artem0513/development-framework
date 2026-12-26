@@ -57,15 +57,19 @@ def installed(folder):
     return found
 
 
+def _git_folders(folder):
+    lines = (_plain_git(folder, "rev-parse", "--git-dir", "--git-common-dir", "--show-prefix") or "").splitlines()
+    return [*((Path(folder) / line).resolve() for line in lines[:2]), *lines[2:]] or [None, None]
+
+
 def codex_main_checkout(folder):
-    folders = (_plain_git(folder, "rev-parse", "--git-dir", "--git-common-dir", "--show-prefix") or "").splitlines()
-    own, common = [(Path(folder) / name).resolve() for name in folders[:2]] or (None, None)
-    return common.parent.joinpath(*folders[2:]) if own != common and (common.parent / ".git").exists() else None
+    own, common, *inside = _git_folders(folder)
+    return common.parent.joinpath(*inside) if own != common and _git_folders(common.parent)[1] == common else None
 
 
 def _places(folder, agent):
     folder = Path(folder)
-    checkout = codex_main_checkout(folder) if agent == "codex" and (folder / ".codex").is_dir() else None
+    checkout = codex_main_checkout(folder) if agent == "codex" and (folder / ".codex").is_dir() and not (folder / ".git").is_dir() else None
     return [(checkout or folder) / LOCAL[agent], *([folder / SHARED[agent]] if agent in SHARED else [])]
 
 
@@ -101,7 +105,8 @@ def session_project(repo):
 
 
 def missing_programs(folder, files=None):
-    return sorted({path for name in (files or personal(folder)).values() for row in _programs(Path(folder) / name) for path in row
+    paths = [_places(folder, agent)[0] if agent == "codex" else Path(folder) / name for agent, name in (files or personal(folder)).items()]
+    return sorted({path for file in paths for row in _programs(file) for path in row
                    if Path(path).is_absolute() and not Path(path).is_file()})
 
 

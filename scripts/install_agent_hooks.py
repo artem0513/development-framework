@@ -95,7 +95,8 @@ def codex_refusal(repo):
     checkout = codex_main_checkout(repo)
     if checkout is None:
         return None
-    if (_plain_git(checkout, 'rev-parse', '--is-inside-work-tree') or '').strip() != 'true':
+    present = next(folder for folder in (checkout, *checkout.parents) if folder.is_dir())
+    if (_plain_git(present, 'rev-parse', '--is-inside-work-tree') or '').strip() != 'true':
         return 'Codex looks for the hooks of a linked worktree in the main checkout, and this repository has none: no hooks for Codex here.'
     return ('Hooks for Codex are optional, and a linked worktree gets them from the main checkout: to have them, install them there: '
             + str(checkout))

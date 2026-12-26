@@ -16,7 +16,8 @@ MyProject/
   .devframework/
     config.toml                  project settings, no secrets
     .gitignore                   excludes /local/
-    bin/ase.ps1                  PowerShell launcher
+    bin/ase.py                   launcher for PowerShell: python .devframework/bin/ase.py
+    bin/ase.ps1                  PowerShell launcher, where Windows allows scripts
     bin/ase                      shell launcher
     autonomous-se/runtime/       self-contained framework runtime
     local/                       private, excluded from Git
@@ -34,13 +35,13 @@ Native instruction files select project skills and the same local launcher. Nons
 ## Everyday commands
 
 ```powershell
-.\.devframework\bin\ase.ps1 status
-.\.devframework\bin\ase.ps1 project register --root .
-.\.devframework\bin\ase.ps1 worklog --from 2026-11-12 --until 2026-11-13
-.\.devframework\bin\ase.ps1 meeting-report --from 2026-11-12 --until 2026-11-13
+python .devframework/bin/ase.py status
+python .devframework/bin/ase.py project register --root .
+python .devframework/bin/ase.py worklog --from 2026-11-12 --until 2026-11-13
+python .devframework/bin/ase.py meeting-report --from 2026-11-12 --until 2026-11-13
 ```
 
-Use the shell launcher analogously. Dates are examples; `--until` is exclusive. Journal entries reflect real task/check/session records; installation does not invent history. New installations use `timezone="local"`: reporting follows the OS local timezone on the computer running ase, including the rules for each event/date and daylight-saving transitions. UTC event timestamps remain unchanged. New registrations default to the configured timezone. Existing registered metadata/history remains unchanged; report commands can override reporting timezone.
+In a POSIX shell `.devframework/bin/ase` takes the same arguments. Dates are examples; `--until` is exclusive. Journal entries reflect real task/check/session records; installation does not invent history. New installations use `timezone="local"`: reporting follows the OS local timezone on the computer running ase, including the rules for each event/date and daylight-saving transitions. UTC event timestamps remain unchanged. New registrations default to the configured timezone. Existing registered metadata/history remains unchanged; report commands can override reporting timezone.
 
 Subdirectories find the nearest local configuration. An absolute local launcher path selects its own project even from another directory. Explicit `--repo`, `--project PATH` and `--home` remain available. `--project UUID` is a key within the selected registry, never a reason to fall back silently to global state. State selection is explicit `--home` > selected local config > `ASE_HOME` > platform default. Each project has independent registry/UUIDs, memory, journal and vault; its three bots share that state. Existing shared memory is not copied automatically.
 

@@ -27,8 +27,11 @@ FRAMEWORK_REMOTE = re.compile(r'^(?:https?://(?:[^@/]+@)?(?:www\.)?|ssh://git@|g
 
 def _plain_git(top, *args):
     import subprocess
-    done = subprocess.run(['git', '-c', 'safe.directory=' + Path(top).as_posix(), '-C', str(top), *args],
-                          capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
+    try:
+        done = subprocess.run(['git', '-c', 'safe.directory=' + Path(top).as_posix(), '-C', str(top), *args],
+                              capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
+    except OSError:
+        return None
     return done.stdout.decode('utf-8', 'replace') if done.returncode == 0 else None
 
 

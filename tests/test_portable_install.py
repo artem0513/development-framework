@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -245,6 +246,9 @@ class PortableInstallTests(unittest.TestCase):
         self.assertFalse((self.home / "config.toml").exists())
         launcher = (self.home / "bin/ase.ps1").read_text()
         self.assertNotIn("$env:CODEX_HOME", launcher)
+        done = subprocess.run([sys.executable, str(self.home / 'bin/ase.py'), '--home', str(self.base / 'state'), '--repo', str(self.project), 'status'],
+                              cwd=self.base, capture_output=True, text=True)
+        self.assertEqual(json.loads(done.stdout)['root'], str(self.project), done.stderr)
         with self.assertRaises(ValueError):
             self.plan([])
         with self.assertRaises(ValueError):
