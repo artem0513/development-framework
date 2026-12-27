@@ -308,7 +308,7 @@ def _refuse_early(store, task):
     from ..lead_review import LeadReview
     from ..tasks import run_command
     unfinished = open_stages(store, task)
-    changed = None if unfinished else LeadReview(store).changed_stage(task['task_id'])
+    changed = None if unfinished or task['state'] == 'COMPLETED' else LeadReview(store).changed_stage(task['task_id'])
     if unfinished or changed:
         raise ValueError(('Not complete for the current contract: stage ' + ', '.join(unfinished) if unfinished else
                           'The source, the checks or the framework changed after stage ' + changed
@@ -316,7 +316,8 @@ def _refuse_early(store, task):
                          + '. No session was started: run ' + run_command(store, task) + ' first')
     lead = LeadReview(store).gate(task['task_id'])
     if lead['status'] == 'BLOCKED':
-        raise ValueError('Lead review: ' + '; '.join(lead['blocked_reasons']) + '. No session was started. ' + lead['next_action'])
+        raise ValueError('Lead review: ' + '; '.join(lead['blocked_reasons']) + '. No session was started'
+                         + ('' if lead['next_action'] in lead['blocked_reasons'] else '. ' + lead['next_action']))
 
 
 def _change(context, task, task_id, stage_id):

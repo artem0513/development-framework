@@ -93,6 +93,8 @@ def _validate(args):
     command, *options = args
     if command == "rev-parse" and options in (["HEAD"], ["--show-toplevel"], ["--git-path", "info/exclude"]):
         return
+    if command == "config" and options == ["--bool", "core.sparseCheckout"]:
+        return
     if (command == "rev-parse" and len(options) == 3 and options[:2] == ["--verify", "--end-of-options"]
             and options[2].endswith("^{commit}") and is_ref_name(options[2][:-len("^{commit}")])):
         return
@@ -108,7 +110,7 @@ def _validate(args):
         return
     if command == "status" and options in (["--porcelain"], ["--porcelain=v1"], ["--porcelain=v2"], SOURCE_STATUS):
         return
-    if command == "ls-files" and set(options).issubset({"--cached", "--others", "--exclude-standard", "-z", "--stage"}):
+    if command == "ls-files" and set(options).issubset({"--cached", "--others", "--exclude-standard", "-z", "--stage", "-t"}):
         return
     if command == "check-ignore" and options == ["-z", "--no-index", "--stdin"]:
         return

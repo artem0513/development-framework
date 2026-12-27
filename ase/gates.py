@@ -437,8 +437,9 @@ def source_snapshot(store, contract, task_id=None, *, _excluded_files=(), _runti
     discovery = json.loads(row[0]) if row else None
     policy_sha256 = hash_value(normalized_discovery_policy(discovery)) if discovery is not None else None
     base = None
-    from .repositories import task_repository, declared_repositories, owner, snapshot as repository_snapshot
-    repository = task_repository(store.repo, contract)["path"] if has_software(contract) else None
+    from .repositories import task_repository, declared_repositories, left_out_entries, owner, snapshot as repository_snapshot
+    wanted = task_repository(store.repo, contract) if has_software(contract) else {"path": None, "base": None}
+    repository = wanted["path"]
     if has_software(contract):
         base = repository_snapshot(store.repo, repository, _excluded_files=_excluded_files)
     files, missing = dict(base["files"]) if base else {}, []
@@ -529,8 +530,9 @@ def source_snapshot(store, contract, task_id=None, *, _excluded_files=(), _runti
             # declared stage requirements; path-safety ValueErrors still raise.
             unavailable[resource] = {"status": "UNAVAILABLE", "error": type(ex).__name__, "errno": ex.errno}
     if base:
-        additions = {"dependencies": dependencies, "unavailable": unavailable}
-        observed = {**base, "fingerprint": hash_value({"base": base["fingerprint"], **additions}) if dependencies or unavailable else base["fingerprint"],
+        entries = left_out_entries(root, repository) if wanted["base"] else {}
+        additions = {"dependencies": dependencies, "unavailable": unavailable, **({"left_out": entries} if entries else {})}
+        observed = {**base, "fingerprint": hash_value({"base": base["fingerprint"], **additions}) if dependencies or unavailable or entries else base["fingerprint"],
                     "files": files, "unavailable": unavailable, "dependency_paths": sorted(dependencies)}
     else:
         # No repository snapshot: the protected files are observed on their own, so the gate
@@ -678,7 +680,9 @@ class GateService:
         rules = source["owner_rules"]
         if "owner_rules" in baseline:
             before, after = {**baseline["owner_rules"], **before}, {**rules, **after}
-        changed = [p for p in set(before) | set(after) if before.get(p) != after.get(p) and (
+        from .repositories import left_out
+        absent = left_out(self.store.repo, baseline, source["files"])
+        changed = [p for p in set(before) | set(after) if before.get(p) != after.get(p) and p not in absent and (
             observed is None or p in before or any(fnmatch.fnmatchcase(p, pattern) for pattern in observed))]
         authorization = read_record(self.store.db, "protected_approval", task["task_id"])["payload"]
         allowed = (authorization.get("paths", []) if self._approved_source(task, source, authorization)
@@ -818,8 +822,8 @@ class GateService:
                     continue
                 receipts.append(record)
         baseline = self._baseline(task)
-        changed_paths = ([p for p in set(baseline["files"]) | set(source["files"]) if baseline["files"].get(p) != source["files"].get(p)]
-                         if baseline else [])
+        from . import repositories
+        changed_paths = repositories.changed_paths(self.store.repo, baseline, source["files"]) if baseline else []
         current["protected_changed"] = self.unauthorized_protected(task, source)
         high = read_record(self.store.db, "high_risk_approval", task_id)["payload"]
         current["high_risk_approved"] = self._approved_source(task, source, high)
@@ -838,8 +842,10 @@ class GateService:
             extra.extend(approval_blockers(tasks, task, stage_id, baseline, source, changed_paths))
             comment_reasons, comment_limits = task_blockers(self.store, task, baseline, source)
             extra.extend(comment_reasons)
-            if comment_limits:
-                result['not_checked'] = comment_limits
+            absent = repositories.left_out(self.store.repo, baseline, source['files'])
+            if comment_limits or absent:
+                result['not_checked'] = comment_limits + (
+                    [str(len(absent)) + ' file(s): ' + repositories.SPARSE_NOTE] if absent else [])
         lead = lead_service.gate(task_id, stage_id=stage_id)
         result['lead_review'] = lead
         extra.extend('Lead review: ' + reason for reason in lead['blocked_reasons'])

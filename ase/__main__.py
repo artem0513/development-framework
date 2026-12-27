@@ -17,6 +17,7 @@ from .projects import ProjectRegistry, local_config, resolve_state_home
 from .project_local import validate_local_state
 from .store import Store
 from .tasks import PROPOSAL_EXAMPLE, TERMINAL_STATES, TaskService
+from .lead_review import CLASSIFICATION_EXAMPLE
 from .review.justification import LEDGER_EXAMPLE
 from .review.justification_sessions import ANSWERS_EXAMPLE
 from .workflow import WorkflowController
@@ -135,7 +136,7 @@ def parser():
             command.add_argument('--expected-revision', required=True, type=int)
         if name in {'classify', 'record'}:
             command.add_argument('--file', required=True, help='handoff.capture_template of `ase lead-review prepare`, filled in'
-                                 if name == 'record' else None)
+                                 if name == 'record' else 'Classification JSON, e.g. ' + CLASSIFICATION_EXAMPLE)
         if name == 'record':
             command.add_argument('--attempt', required=True)
     events = commands.add_parser('events', help='Bind the original chat that leads a task')

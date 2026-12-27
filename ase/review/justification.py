@@ -452,7 +452,14 @@ def unverified(intent, entries):
 
 def corpora(store, baseline, source, files):
     """(current, base) text of the repository the gate searches; `files` holds the changed paths' (before, after)."""
-    current = tracing.read_corpus(store.repo, sorted(source['files']))
+    from ..repositories import left_out
+    absent = left_out(store.repo, baseline, source['files'])
+
+    def now():
+        texts, skipped = tracing.read_texts(store.repo, sorted({*source['files'], *absent}),
+                                            {path: files[path][0] for path in absent if path in files})
+        return texts, skipped + sorted(absent - files.keys())
+    current = tracing.Corpus(now)
     changed = {path for path in set(baseline['files']) | set(source['files'])
                if baseline['files'].get(path) != source['files'].get(path)}
 
@@ -814,14 +821,18 @@ def current_hunks(store, contract, task_id, baseline, source):
     except ValueError as error:
         return [], {}, ['Change justification: ' + str(error)]
     files, unreadable = changed_texts(store, baseline, source)
+    from ..repositories import left_out
+    absent = left_out(store.repo, baseline, source['files'])
+    own = {path: versions for path, versions in files.items() if path not in absent}
     # Binary, non-UTF-8, oversized or unavailable: one opaque hunk that still needs its ledger entry.
-    opaque = [opaque_hunk(path, baseline['files'].get(path), source['files'].get(path), patterns) for path in unreadable]
-    hunks = diff_hunks([(path, before, after) for path, (before, after) in files.items()], patterns,
+    opaque = [opaque_hunk(path, baseline['files'].get(path), source['files'].get(path), patterns)
+              for path in unreadable if path not in absent]
+    hunks = diff_hunks([(path, before, after) for path, (before, after) in own.items()], patterns,
                        project_enums(store.repo, patterns, list(source['files'])))
     # A mode-only or line-ending-only change alters the file hash but no line: it is a hunk too.
     texts = {hunk['path'] for hunk in hunks}
     opaque.extend(opaque_hunk(path, baseline['files'].get(path), source['files'].get(path), patterns)
-                  for path in files if path not in texts)
+                  for path in own if path not in texts)
     return sorted(hunks + opaque, key=lambda hunk: hunk['path']), files, []
 
 

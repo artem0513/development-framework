@@ -116,7 +116,7 @@ def unfinishable(store, task, source):
     from .ci_check import _holds_key
     from .inspection import safe_git
     from .profiles import has_software
-    from .repositories import repository_path
+    from .repositories import left_out, repository_path
     from .review.comments import task_blockers
     from .review.justification import changed_texts
     from .tasks import changed_before_approval, contract_repository
@@ -135,7 +135,8 @@ def unfinishable(store, task, source):
         if before != after:
             old, new = _line_counts(before), _line_counts(after)
             changed[path] = (new - old, old - new)
-    outside = {*baseline.get('dependency_paths', ()), *source.get('dependency_paths', ())}
+    outside = {*baseline.get('dependency_paths', ()), *source.get('dependency_paths', ()),
+               *left_out(store.repo, baseline, source['files'])}
     prefix = folder + '/' if folder else ''
     changed = {path.removeprefix(prefix): row for path, row in changed.items() if path not in outside}
     gone = sum((removed for _, removed in changed.values()), Counter())

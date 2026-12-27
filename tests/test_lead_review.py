@@ -490,6 +490,51 @@ class LeadReviewTests(unittest.TestCase):
                     self.assertRaisesRegex(RuntimeError, 'a session starts'):
                 controller.verify('lead')
 
+    def test_a_completed_exempted_task_that_is_edited_later_is_led_to_the_step_that_works(self):
+        from ase.__main__ import parser
+        from ase.gates import GateService
+        from ase.tasks import status_next_action
+        task = self.tasks.snapshot('lead')
+        self.tasks.revise('lead', {**copy.deepcopy(task['contract']), 'risk': 'LOW'}, expected_revision=task['revision'])
+        self.approve('A mechanical wording change')
+        exempt = {**json.loads(self.module.CLASSIFICATION_EXAMPLE), 'evidence_ids': ['ready'], 'source_refs': ['guide.txt']}
+        controller = self.verifying_controller()
+        with self.independent_boundary():
+            self.finished_stage(controller)
+            self.service.classify('lead', exempt, thread_id=OWNER, expected_revision=self.service.snapshot('lead')['revision'])
+            task = self.tasks.snapshot('lead')
+            approved = {'status': 'APPROVED', 'contract_hash': task['contract_hash'], 'plan_hash': self.tasks.execution_plan('lead')['plan_hash']}
+            with patch('ase.gates.GateService.gate', return_value=approved):
+                self.tasks.transition('lead', 'COMPLETED', expected_revision=task['revision'], reason='Verified')
+            (self.root / 'guide.txt').write_text('The approved guide without it', encoding='utf-8')
+            self.assertIn('`ase task check lead`', self.service.gate('lead')['next_action'])
+            controller.check('lead')
+            answers = [self.service.gate('lead')['next_action']]
+            for step in (self.prepare, lambda: controller.verify('lead')):
+                with patch.object(controller, '_call', side_effect=AssertionError('no session may start')), \
+                        self.assertRaises(ValueError) as refused:
+                    step()
+                answers.append(str(refused.exception))
+            for answer in answers:
+                with self.subTest(answer=answer):
+                    self.assertEqual(answer.count('ase lead-review classify'), 1)
+                    self.assertNotIn('`ase task run lead`', answer)
+                    self.assertNotIn('`ase task check lead`', answer)
+                    command = next(part for part in answer.split('`') if part.startswith('ase lead-review classify'))
+                    parsed = parser().parse_args(command.removeprefix('ase ').split())
+                    self.assertEqual((parsed.task_id, parsed.thread_id), ('lead', OWNER))
+            with self.assertRaisesRegex(ValueError, r'passing checks of this task \(ready\), source_refs are files that exist now'):
+                self.service.classify('lead', {**exempt, 'source_refs': ['gone.txt']}, thread_id=parsed.thread_id,
+                                      expected_revision=parsed.expected_revision)
+            GateService(self.store).gate('lead')
+            (self.root / 'guide.txt').write_text('The approved guide, once more', encoding='utf-8')
+            self.assertIn('`ase task check lead`', status_next_action(self.tasks.snapshot('lead'), True, self.store))
+            controller.check('lead')
+            self.service.classify('lead', exempt, thread_id=parsed.thread_id, expected_revision=parsed.expected_revision)
+            with patch.object(controller, '_call', side_effect=RuntimeError('a session starts')), \
+                    self.assertRaisesRegex(RuntimeError, 'a session starts'):
+                controller.verify('lead')
+
     def test_whole_verification_starts_no_session_while_the_critique_is_stale(self):
         controller = self.verifying_controller()
         with self.independent_boundary():

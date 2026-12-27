@@ -183,6 +183,118 @@ class NestedRepositoryTests(unittest.TestCase):
         baseline = base_baseline(self.root, "src/orders", "moved", current)
         self.assertEqual((baseline["commit"], [name for name in baseline["files"] if name.endswith("others.py")]), (fork, []))
 
+    def sparse(self, rules=".devframework"):
+        texts = {"large/one.py": "helper()\n", "large/two.py": "VALUE = 1\n", "kept/three.py": "def helper():\n    pass\n",
+                 ".devframework/protected-paths.txt": "kept/four.py\n"}
+        for name, text in texts.items():
+            path = self.orders / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(text, encoding="utf-8", newline="\n")
+        self.git(self.orders, "add", "-A")
+        self.git(self.orders, "commit", "-q", "-m", "More files")
+        self.git(self.orders, "branch", "target")
+        self.git(self.orders, "sparse-checkout", "set", "--cone", "kept", "tests", rules)
+        self.approved(repository={"path": "src/orders", "base": "target"})
+        self.assertFalse((self.orders / "large").exists())
+
+    def observed(self):
+        from ase.repositories import changed_paths
+        baseline = read_record(self.store.db, "baseline", "orders")["payload"]
+        source = source_snapshot(self.store, self.tasks.snapshot("orders")["contract"], task_id="orders")
+        changed = changed_paths(self.store.repo, baseline, source["files"])
+        return [name.removeprefix("src/orders/") for name in changed], source, baseline
+
+    def test_files_a_sparse_checkout_left_out_from_the_start_are_no_change(self):
+        from ase.finish import unfinishable
+        from ase.review.justification import corpora, current_hunks
+        self.sparse()
+        changed, source, baseline = self.observed()
+        self.assertEqual(changed, [])
+        task = self.tasks.snapshot("orders")
+        hunks, files, problems = current_hunks(self.store, task["contract"], "orders", baseline, source)
+        self.assertEqual((hunks, problems), ([], []))
+        for corpus in corpora(self.store, baseline, source, files):
+            self.assertEqual(corpus.hits(["helper()"]), ["src/orders/kept/three.py:1", "src/orders/large/one.py:1"])
+        self.assertEqual(corpora(self.store, baseline, source, {})[0].skipped,
+                         ["src/orders/large/one.py", "src/orders/large/two.py"])
+        self.assertEqual(unfinishable(self.store, {**task, "contract": {**task["contract"], "lane": "quick", "repository": {
+            "path": "src/orders", "base": "target", "target": "target"}}}, source), [])
+        self.git(self.orders, "sparse-checkout", "add", "large")
+        self.assertTrue((self.orders / "large/one.py").exists())
+        self.assertEqual(self.observed()[0], [])
+
+    def test_a_file_taken_from_the_folder_during_the_task_is_shown_as_on_a_deletion(self):
+        self.sparse()
+        self.git(self.orders, "sparse-checkout", "set", "--cone", "tests", ".devframework")
+        self.assertFalse((self.orders / "kept").exists())
+        self.assertEqual(self.observed()[0], ["kept/three.py"])
+        self.git(self.orders, "branch", "same", "target")
+        task = self.tasks.snapshot("orders")
+        task = self.tasks.revise("orders", {**task["contract"], "repository": {"path": "src/orders", "base": "same"}},
+                                 expected_revision=task["revision"])
+        task = self.tasks.propose("orders", {"summary": "Same base", "stage_ids": ["change"]}, expected_revision=task["revision"])
+        task = self.tasks.approve("orders", proposal_hash=task["proposal_hash"], user_message_ref="test:again",
+                                  approved_stage_ids=["change"])
+        record_baseline(self.store, "orders", task["contract"])
+        self.assertEqual(read_record(self.store.db, "baseline", "orders")["payload"]["base_ref"], "same")
+        self.assertEqual(self.observed()[0], ["kept/three.py"])
+
+    def test_the_left_out_files_are_read_like_the_rest_of_the_tree_and_shown_when_the_base_is_gone(self):
+        from ase.repositories import changed_paths, left_out
+        self.sparse()
+        _, source, baseline = self.observed()
+        with patch.dict(os.environ, {"GIT_DIR": str(self.root / ".git")}):
+            changed, again, _ = self.observed()
+        self.assertEqual((changed, again["fingerprint"]), ([], source["fingerprint"]))
+        lost = {**baseline, "commit": "0" * 40}
+        self.assertEqual(left_out(self.store.repo, lost, source["files"]), set())
+        self.assertEqual(changed_paths(self.store.repo, lost, source["files"]), ["src/orders/large/one.py", "src/orders/large/two.py"])
+
+    def test_a_change_git_holds_for_a_left_out_file_is_shown_and_makes_the_evidence_stale(self):
+        self.sparse()
+        seen = [self.observed()[1]["fingerprint"]]
+
+        def renewed():
+            changed, source, _ = self.observed()
+            self.assertNotIn(source["fingerprint"], seen)
+            seen.append(source["fingerprint"])
+            return changed
+
+        def commit(name, text):
+            self.git(self.orders, "sparse-checkout", "add", "large")
+            (self.orders / name).write_text(text, encoding="utf-8", newline="\n")
+            self.git(self.orders, "add", "-A")
+            self.git(self.orders, "commit", "-q", "-m", "Work in the large folder")
+            self.git(self.orders, "sparse-checkout", "set", "--cone", "kept", "tests", ".devframework")
+        self.git(self.orders, "rm", "-q", "--sparse", "large/one.py")
+        self.assertEqual(renewed(), ["large/one.py"])
+        for text in ("VALUE = 2\n", "VALUE = 3\n"):
+            commit("large/two.py", text)
+            self.assertEqual(renewed(), ["large/one.py", "large/two.py"])
+        commit("large/new.py", "NEW = 1\n")
+        renewed()
+
+    def test_a_missing_file_is_a_change_without_a_sparse_checkout_and_for_the_rules_of_the_framework(self):
+        self.sparse(".github")
+        self.assertEqual(self.observed()[0], [".devframework/protected-paths.txt"])
+        self.git(self.orders, "sparse-checkout", "disable")
+        self.assertEqual(self.observed()[0], [])
+        self.git(self.orders, "update-index", "--skip-worktree", "large/two.py")
+        (self.orders / "large/two.py").unlink()
+        self.assertEqual(self.observed()[0], ["large/two.py"])
+
+    def test_the_gate_and_the_packet_say_that_the_checks_ran_without_the_left_out_files(self):
+        from ase.gates import GateService
+        self.sparse()
+        gate = GateService(self.store).gate("orders")
+        self.assertIn("2 file(s): the sparse checkout leaves them out", str(gate["not_checked"]))
+        self.assertNotIn("protected", str(gate["reasons"]))
+        packet = WorkflowController(self.store)._packet("orders")
+        changes = json.loads({row["path"]: row["content"] for row in packet["files"]}["_ase_context/source_changes.json"])
+        self.assertEqual(changes["changes"], [])
+        self.assertEqual((changes["left_out"]["count"], changes["left_out"]["paths"]),
+                         (2, ["src/orders/large/one.py", "src/orders/large/two.py"]))
+
     @unittest.skipUnless(os.name == "nt", "junction fixture")
     def test_linked_git_directory_is_refused(self):
         from ase.repositories import repository_path

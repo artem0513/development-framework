@@ -61,6 +61,8 @@ def bind_local_action(task_id, revision):
             'use `ase events bind ... --file <destination.json>` instead when the host exposes the native chat id.')
 
 AREAS = ('business', 'failure', 'performance', 'security', 'tests')
+CLASSIFICATION_EXAMPLE = ('{"kind": "trivial", "reason": "Only a spelling correction", "evidence_ids": ["<check id>"], '
+                          '"source_refs": ["<file that exists now>"]}')
 FOCI = ('requirements-business', 'failure-performance-security', 'whole-solution-requirements')
 MAX_CAPTURE = 1048576
 MAX_LINEAGE = 1000
@@ -432,7 +434,7 @@ class LeadReview:
         if not self.configured(task_id):
             raise ValueError('Only configured root tasks have a lead classification')
         if not isinstance(payload, dict) or set(payload) != {'kind', 'reason', 'evidence_ids', 'source_refs'} or payload['kind'] not in {'trivial', 'nontrivial'}:
-            raise ValueError('Classification requires a supported kind, concrete reason and current evidence')
+            raise ValueError('Classification requires a supported kind, concrete reason and current evidence: ' + CLASSIFICATION_EXAMPLE)
         text(payload['reason'], 'classification reason', limit=8000)
         for field in ('evidence_ids', 'source_refs'):
             if (not isinstance(payload[field], list) or not 1 <= len(payload[field]) <= 100
@@ -444,7 +446,8 @@ class LeadReview:
                 self._eligible_trivial(task_id)
             if (not payload['evidence_ids'] or not set(payload['evidence_ids']).issubset(base['passing_check_ids'])
                     or not payload['source_refs'] or not set(payload['source_refs']).issubset(base['source_paths'])):
-                raise ValueError('Classification lacks current check/source evidence')
+                raise ValueError('Classification lacks current check/source evidence: evidence_ids are passing checks of this task ('
+                                 + ', '.join(base['passing_check_ids'][:10]) + '), source_refs are files that exist now')
             old = self.snapshot(task_id)
             if old['revision'] != expected_revision:
                 raise ValueError(stale_revision(task_id))
@@ -471,6 +474,16 @@ class LeadReview:
                          != source_snapshot(self.store, task['contract'], task_id=task_id)['fingerprint'])):
                 return stage['id']
 
+    def _stale_capture(self, task, base, effect):
+        step = run_command(self.store, task) + effect
+        if task['state'] == 'COMPLETED':
+            task_id = task['task_id']
+            step = ('when what changed after the completion (the source, the checks or only the framework) is mechanical, '
+                    '`ase lead-review classify ' + task_id
+                    + ' --thread-id ' + base['owner']['thread_id'] + ' --expected-revision ' + str(self.snapshot(task_id)['revision'])
+                    + ' --file <classification.json>`, then `ase task verify ' + task_id + '`; a substantive change needs a new task')
+        return ValueError('Initial implementation capture is stale; ' + step)
+
     def _require_initial_capture(self, task_id, base, receipt):
         from .evidence.check_inputs import captured_hashes
         from .evidence.compact import expand_packet
@@ -495,8 +508,7 @@ class LeadReview:
         identity = {'contract_sha256': base['contract_hash'], 'proposal_sha256': base['proposal_hash'],
                     'plan_sha256': base['plan_hash'], 'workspace_id': base['workspace_id']}
         if actual['result']['status'] != 'COMPLETE' or any(bindings.get(k) != v for k, v in identity.items()):
-            raise ValueError('Initial implementation capture is stale; ' + run_command(self.store, task)
-                             + ' captures and verifies the stage for the current plan')
+            raise self._stale_capture(task, base, ' captures and verifies the stage for the current plan')
         if actual['policy_current'] and bindings == {**identity, 'fingerprint': base['fingerprint'],
                                                      'check_sha256': base['check_hash']}:
             return
@@ -533,8 +545,7 @@ class LeadReview:
             historical = fingerprint_with_check_inputs(source, entry.get('check_inputs'))
             if checks['fingerprint'] == base['fingerprint'] or checks['fingerprint'] == historical:
                 return
-        raise ValueError('Initial implementation capture is stale; ' + run_command(self.store, task)
-                         + ' verifies the stage for the current source')
+        raise self._stale_capture(task, base, ' verifies the stage for the current source')
 
     def prepare(self, task_id, *, thread_id, expected_revision):
         if self.store.db.in_transaction:
@@ -1001,7 +1012,8 @@ class LeadReview:
                 except (ValueError, OSError, KeyError, TypeError) as capture_error:
                     result['blocked_reasons'].append(str(capture_error))
                     result['initial_capture_blocked'] = True
-                    result['next_action'] = (run_command(self.store, task) + ' first: it verifies the stage for the current '
+                    result['next_action'] = str(capture_error) if task['state'] == 'COMPLETED' else (
+                        run_command(self.store, task) + ' first: it verifies the stage for the current '
                         'source. Record a framework blocker if the lead review stays blocked after that run.')
             return result
 

@@ -12,6 +12,7 @@ import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import stat
+import subprocess
 
 MANIFEST = ".meta"
 MANIFEST_LIMIT = 262144
@@ -207,6 +208,37 @@ def _tree(path, commit):
     return entries
 
 
+SPARSE_NOTE = ('the sparse checkout leaves them out of the folder, so the checks and the caller index ran without them; Git holds '
+               'them as they were at the base commit')
+
+
+def left_out_entries(root, relative):
+    from .inspection import safe_git, safe_git_bytes
+    path = repository_path(root, relative)
+    if safe_git(path, "config", "--bool", "core.sparseCheckout", check=False) != "true":
+        return {}
+    rows = safe_git_bytes(path, "ls-files", "-t", "--stage", "-z").decode("utf-8", "strict").split("\0")
+    return {name: entry[2:] for entry, _, name in (row.partition("\t") for row in rows) if entry.startswith("S ")}
+
+
+def left_out(root, baseline, files):
+    absent = {key for key in (baseline or {}).get("left_out", ()) if key not in files}
+    if not absent:
+        return absent
+    prefix = baseline["repository"] + "/" if baseline["repository"] else ""
+    try:
+        tree = _tree(repository_path(root, baseline["repository"]), baseline["commit"])
+        entries = left_out_entries(root, baseline["repository"])
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return set()
+    return absent & {prefix + name for name, entry in entries.items() if tuple(entry.split()[:2]) == tree.get(name)}
+
+
+def changed_paths(root, baseline, files):
+    changed = {key for key in baseline["files"].keys() | files.keys() if baseline["files"].get(key) != files.get(key)}
+    return sorted(changed - left_out(root, baseline, files))
+
+
 def base_baseline(root, relative, ref, current):
     """Baseline at a base ref: base-commit hashes for paths that differ from it, current hashes otherwise.
 
@@ -215,7 +247,8 @@ def base_baseline(root, relative, ref, current):
     """
     import hashlib
     from datetime import datetime, timezone
-    from .inspection import safe_blob, safe_git, safe_git_bytes
+    from .inspection import safe_blob, safe_blobs, safe_git, safe_git_bytes
+    from .source_coverage import PACKET_FILE_LIMIT
     from .state import hash_value
     path = repository_path(root, relative)
     commit = safe_git(path, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
@@ -236,17 +269,18 @@ def base_baseline(root, relative, ref, current):
     for key, value in current.items():
         if key.startswith(prefix) and key[len(prefix):] not in tree and key[len(prefix):] not in indexed:
             files[key] = value
-    for name, (mode, oid) in tree.items():
-        key = prefix + name
-        if name not in changed and key in current:
-            files[key] = current[key]
-            continue
-        data = safe_blob(path, commit, name)
-        if mode == "120000":
-            files[key] = "link:" + data.decode("utf-8", "replace") + ":base"
-        else:
-            files[key] = hashlib.sha256(data).hexdigest() + (":x" if mode == "100755" and os.name != "nt" else "")
+    files.update({prefix + name: current[prefix + name] for name in tree if name not in changed and prefix + name in current})
+    read = [name for name in tree if prefix + name not in files]
+    for start in range(0, len(read), 500):
+        bodies, _ = safe_blobs(path, commit, read[start:start + 500], PACKET_FILE_LIMIT)
+        for name in read[start:start + 500]:
+            mode, data = tree[name][0], bodies[name] if name in bodies else safe_blob(path, commit, name)
+            if mode == "120000":
+                files[prefix + name] = "link:" + data.decode("utf-8", "replace") + ":base"
+            else:
+                files[prefix + name] = hashlib.sha256(data).hexdigest() + (":x" if mode == "100755" and os.name != "nt" else "")
+    absent = [prefix + name for name in read if name not in changed and not name.startswith(".devframework/")]
     return {"fingerprint": hash_value({"repository": relative, "base": commit, "files": files}), "files": files,
-            "commit": commit, "base_ref": ref, "repository": relative,
+            "commit": commit, "base_ref": ref, "repository": relative, **({"left_out": absent} if absent else {}),
             "branch": safe_git(path, "branch", "--show-current"),
             "timestamp": datetime.now(timezone.utc).isoformat()}

@@ -346,14 +346,18 @@ class PacketService:
         changes = None
         if baseline:
             paths = set(baseline["files"]) | set(snapshot["files"])
-            changed = sorted(p for p in paths if baseline["files"].get(p) != snapshot["files"].get(p))
+            from ..repositories import SPARSE_NOTE, changed_paths, left_out
+            changed = changed_paths(context.store.repo, baseline, snapshot["files"])
+            named = task["contract"]["scope"]["resources"]
+            absent = sorted(left_out(context.store.repo, baseline, snapshot["files"]), key=lambda path: (path not in named, path))
             if len(changed) > 1000:
                 raise ValueError("Source change inventory exceeds the bounded review packet")
             unchanged = sorted(p for p in paths if baseline["files"].get(p) == snapshot["files"].get(p))
             changes = {"baseline_fingerprint": baseline["fingerprint"], "current_fingerprint": snapshot["fingerprint"],
                        "baseline_dirty": baseline.get("dirty"), "coverage": "Actual content/mode hashes from baseline and current source observations; software covers tracked and nonignored untracked files (except untracked __pycache__ bytecode) plus declared dependencies",
                        "changes": [{"path": p, "before_sha256": baseline["files"].get(p), "after_sha256": snapshot["files"].get(p)} for p in changed],
-                       "unchanged_paths": unchanged[:1000], "unchanged_path_count": len(unchanged), "unchanged_paths_truncated": len(unchanged) > 1000}
+                       "unchanged_paths": unchanged[:1000], "unchanged_path_count": len(unchanged), "unchanged_paths_truncated": len(unchanged) > 1000,
+                       **({"left_out": {"count": len(absent), "paths": absent[:100], "note": SPARSE_NOTE}} if absent else {})}
             if declared:
                 # Owner-approved compact review: keep the list within a byte budget; current_fingerprint binds the inventory.
                 kept, used = [], 0

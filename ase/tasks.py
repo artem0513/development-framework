@@ -86,6 +86,9 @@ def record_baseline(store, task_id, contract, *, kind="baseline"):
             for guard in ADDITION_GUARDS:
                 if guard in enabled or (existing or {}).get(guard):
                     baseline[guard] = True
+    if baseline.get("left_out") and existing:
+        baseline = {**baseline, "left_out": [path for path in baseline["left_out"]
+                                             if path not in existing["files"] or path in existing.get("left_out", ())]}
     if "owner_rules" in (existing or {}):
         baseline = {**baseline, "owner_rules": existing["owner_rules"]}
     with transaction(store.db) as db:
@@ -302,7 +305,8 @@ def _baseline_changes(store, task):
     from .gates import source_snapshot
     try:
         current = source_snapshot(store, task['contract'], task_id=task_id)['files']
-        changed = sorted(p for p in set(baseline['files']) | set(current) if baseline['files'].get(p) != current.get(p))
+        from .repositories import changed_paths
+        changed = changed_paths(store.repo, baseline, current)
         outside = outside_scope(store.repo, task['contract'], changed)
         scoped = [p for p in changed if p not in outside]
     except Exception as error:
@@ -345,7 +349,8 @@ def _post_run_next_action(store, task):
     from .lead_review import LeadReview
     lead = LeadReview(store).gate(task_id)
     if lead['status'] == 'BLOCKED':
-        return lead['next_action'] if lead.get('base_current') or lead.get('needs_owner_binding') else run_command(store, task)
+        return (lead['next_action'] if lead.get('base_current') or lead.get('needs_owner_binding') or task['state'] == 'COMPLETED'
+                else run_command(store, task))
     if lead['status'] == 'READY' and lead.get('verification_bound') is False:
         return lead['next_action']
     if gate.get('status') == 'BLOCKED' and gate.get('contract_hash') == task['contract_hash']:

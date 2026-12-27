@@ -20,11 +20,11 @@ def _capture_baseline_failures(store, task_id, bundle, source, baseline, specs):
             or source.get("check_inputs") != baseline.get("check_inputs")):
         return []
     from ..ci_check import TEST_PATH
+    from ..repositories import changed_paths
     from .adequacy import executed_failure_cases, failed_case_sources
 
-    original, observed = baseline["files"], source["files"]
-    changed = {path: observed.get(path) for path in sorted(original.keys() | observed.keys())
-               if original.get(path) != observed.get(path)}
+    observed = source["files"]
+    changed = {path: observed.get(path) for path in changed_paths(store.repo, baseline, observed)}
     failures = []
     for row in bundle["results"]:
         if (row["kind"] != "test" or not row.get("exit_code") or not row.get("log_sha256") or
