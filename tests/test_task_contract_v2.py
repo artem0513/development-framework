@@ -50,6 +50,14 @@ class TaskContractTests(unittest.TestCase):
         return self.tasks.propose(task["task_id"], {"summary": "Draft and publish the guide in separate stages.",
             "stage_ids": ["draft", "publish"]}, expected_revision=task["revision"])
 
+    def test_a_stage_the_plan_leaves_out_needs_another_plan_and_not_the_same_approval(self):
+        task = self.two_stage_proposal()
+        task_id = task["task_id"]
+        task = self.tasks.propose(task_id, {"summary": "Draft first", "stage_ids": ["draft"]}, expected_revision=task["revision"])
+        self.tasks.approve(task_id, proposal_hash=task["proposal_hash"], user_message_ref="chat:draft", approved_stage_ids=["draft"])
+        with self.assertRaisesRegex(ValueError, f"leaves out stage publish; .*`ase task propose {task_id}`"):
+            self.tasks.require_approval(task_id, "publish")
+
     def test_separate_approvals_preserve_stage_authority_and_retry(self):
         from ase.action_evidence import _original_authority, _stage_context
         from ase.state import hash_value
@@ -63,7 +71,7 @@ class TaskContractTests(unittest.TestCase):
         first = read_record(self.store.db, "approval", task_id)
         controller = WorkflowController(self.store)
         cancelled, _ = controller._command_control(task_id, task["contract"]["evidence"][0], "draft")
-        with self.assertRaisesRegex(ValueError, "approval"):
+        with self.assertRaisesRegex(ValueError, "requires explicit approval: .*`ase task approve .*--stage publish"):
             self.tasks.require_approval(task_id, "publish")
 
         both = self.tasks.approve(task_id, proposal_hash=task["proposal_hash"],

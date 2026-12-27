@@ -48,6 +48,11 @@ def required_passes(contract):
     return max(configured, PASSES_BY_RISK.get(contract.get('risk') or 'MEDIUM', 3))
 
 
+def stale_revision(task_id):
+    return ('Stale lead review revision: `ase lead-review status ' + task_id + '` shows record.revision, the '
+            '--expected-revision to pass')
+
+
 def bind_local_action(task_id, revision):
     """The host step that binds the original lead chat before native critiques."""
     return ('Bind this original lead chat as the task coordinator (a host step, not an owner question): '
@@ -246,7 +251,8 @@ class LeadReview:
                 raise ValueError('Approved requirements provenance differs from its immutable approval')
             intents.append(snapshot)
         if not intents:
-            raise ValueError('Current approved requirements are unavailable')
+            from .tasks import approval_hint
+            raise ValueError('Current approved requirements are unavailable: ' + approval_hint(self.tasks.snapshot(task_id)))
         latest = intents[-1]
         value = _requirements_value(original, intents)
         validate_intent_text(value, 'approved requirements export')
@@ -363,8 +369,8 @@ class LeadReview:
         if (not checks or checks.get('contract_hash') != task['contract_hash']
                 or checks.get('plan_hash') != plan['plan_hash'] or checks.get('workspace_id') != self.store.workspace_id
                 or checks.get('fingerprint') != source['fingerprint'] or checks.get('source_changed_during_checks')):
-            raise _StaleLeadChecks('Current executed source/check evidence is missing or stale; '
-                                   + run_command(self.store, task) + ' refreshes it')
+            refresh = '`ase task check ' + task_id + '`' if task['state'] == 'COMPLETED' else run_command(self.store, task)
+            raise _StaleLeadChecks('Current executed source/check evidence is missing or stale; ' + refresh + ' refreshes it')
         profile = evaluate_contract_profiles(task['contract'], plan['checks'], checks['results'])
         if profile['status'] != 'PASS':
             raise ValueError('Required checks are not passing')
@@ -441,7 +447,7 @@ class LeadReview:
                 raise ValueError('Classification lacks current check/source evidence')
             old = self.snapshot(task_id)
             if old['revision'] != expected_revision:
-                raise ValueError('Stale lead review revision')
+                raise ValueError(stale_revision(task_id))
             value = self._fresh(task_id, old)
             if value['inflight'] or value['passes']:
                 raise ValueError('Classification cannot erase existing critique work/findings')
@@ -539,10 +545,14 @@ class LeadReview:
         with transaction(self.store.db):
             old = self.snapshot(task_id)
             if old['revision'] != expected_revision:
-                raise ValueError('Stale lead review revision')
+                raise ValueError(stale_revision(task_id))
             value = self._fresh(task_id, old)
             if value['inflight']:
-                raise ValueError('Existing unsettled lead critique; reconcile its original ticket, never resend')
+                attempt = value['inflight']['id']
+                raise ValueError('Existing unsettled lead critique ' + attempt + '; never resend its prompt. Record its result '
+                                 'with `ase lead-review record ' + task_id + ' --attempt ' + attempt + ' --file <capture.json> '
+                                 '--thread-id ' + thread_id + ' --expected-revision ' + str(old['revision']) + '`; after an '
+                                 'interrupted record run `ase lead-review recover ' + task_id + '`')
             base = self._base(task_id)
             if not value['passes']:
                 receipt = read_record(self.store.db, 'implementation', task_id)['payload']
@@ -630,7 +640,8 @@ class LeadReview:
 
     def _validate(self, payload, ticket):
         if not isinstance(payload, dict) or set(payload) != {'origin', 'assessment'}:
-            raise ValueError('Lead capture requires exact native origin and assessment')
+            raise ValueError('Lead capture requires exact native origin and assessment: fill in handoff.capture_template '
+                             'printed by `ase lead-review prepare`')
         origin = payload['origin']; owner = ticket['base']['owner']
         if not isinstance(origin, dict) or set(origin) != {'backend', 'thread_id', 'host_id', 'turn_ref'}:
             raise ValueError('Invalid original native lead origin')
@@ -771,8 +782,12 @@ class LeadReview:
                     self.inputs.load(task_id, capture, projected['inputs'])
                 return old
         else:
-            if old['revision'] != expected_revision or not value or not value['inflight'] or value['inflight']['id'] != attempt_id:
-                raise ValueError('Missing/stale original lead ticket; reconcile before record')
+            attempt = value['inflight']['id'] if value and value['inflight'] else None
+            if attempt != attempt_id:
+                raise ValueError('Missing/stale original lead ticket; ' + ('the open attempt is ' + attempt if attempt else
+                                 'no attempt is open: run `ase lead-review prepare` first'))
+            if old['revision'] != expected_revision:
+                raise ValueError(stale_revision(task_id))
             ticket = value['inflight']
             # New input only: captures sealed before this rule are still read back unchanged.
             placeholder = _template_placeholder(payload)

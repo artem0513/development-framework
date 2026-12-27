@@ -78,9 +78,10 @@ def task_elsewhere(store, task_id):
 
 
 def next_action(task_id):
-    return ("the code of this task is on another machine: `ase task brief " + task_id + " --role implement`, then ac and "
-            "review; record what comes back (`ase task evidence`), see what is missing with `ase task gate " + task_id
-            + "`, and when it answers " + RECORDED + ": " + finish_command(task_id))
+    return ("the code of this task is on another machine: `ase task gate " + task_id + "` lists what is missing. For the change "
+            "`ase task brief " + task_id + " --role implement`, for a missing verdict the same with ac or review; record what "
+            "comes back (`ase task evidence`) and a done plan step (`ase task step`). When the gate answers " + RECORDED + ": "
+            + finish_command(task_id))
 
 
 def _clone_here(root, path):

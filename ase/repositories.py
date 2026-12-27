@@ -164,14 +164,15 @@ def task_repository(root, contract):
 def validate_field(value):
     """Shape of the optional contract field {'path': '<nested path or .>', 'base': '<ref>'}."""
     from .inspection import is_ref_name
-    if not isinstance(value, dict) or not set(value) <= {"path", "base"} or "path" not in value:
-        raise ValueError("repository requires path and an optional base ref")
+    if not isinstance(value, dict) or not set(value) <= {"path", "base", "target"} or "path" not in value:
+        raise ValueError("repository requires path and an optional base ref and target branch")
     if value["path"] != ".":
         _relative(value["path"], "repository")
-    if "base" in value and not is_ref_name(value["base"]):
-        raise ValueError("repository base must be a plain ref such as origin/master")
+    for key in ("base", "target"):
+        if key in value and not is_ref_name(value[key]):
+            raise ValueError("repository " + key + " must be a plain ref such as origin/master")
     return {"path": value["path"] if value["path"] == "." else _relative(value["path"], "repository"),
-            **({"base": value["base"]} if "base" in value else {})}
+            **{key: value[key] for key in ("base", "target") if key in value}}
 
 
 def snapshot(root, relative, *, _excluded_files=()):

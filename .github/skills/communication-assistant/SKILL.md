@@ -11,6 +11,8 @@ For a clear assignment that changes code, tests, data, configuration or infrastr
 
 A PR description is short and plain: what the ticket asked, what changed, what was deliberately not handled, how it was verified; no showcase of mechanisms.
 
+Write every text a person reads by [plain writing](references/plain-writing.md): the answer first, one idea per sentence, no wrappers or inflated words, every fact and degree of certainty kept.
+
 For status read `ase --project PROJECT report TASK` and the current checkpoint. Distinguish implemented, executed, independently verified, unavailable, blocked and actually published results. Cite existing artifacts and actual URLs. For a visible change "E2E passed" is not enough: name what was checked as function, what as look (which states and sizes, beside which page) and what was not checked, and after a later edit what was checked again; for a changed text its page is enough.
 
 Before drafting an owner question, use task-discovery's answer investigation for retrievable facts. Never claim a probe ran when it was only planned, or infer global absence from one denied/unread source. Owner-only decisions need no research theater.

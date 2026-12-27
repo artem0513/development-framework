@@ -1393,7 +1393,7 @@ class WorkflowController:
         elif reason == "awaiting_approval":
             next_action = "Record the owner's decision on the pending stage before executing it"
         else:
-            next_action = "Inspect the reported blockers and reconcile actual effects before you resume"
+            next_action = "Settle the reported blockers and reconcile actual effects, then `ase task resume " + task_id + "`"
         own_edits = self._own_edits(task_id, reason)
         closure = journal.finish_session(task_id, session_id, {"finish_reason": reason, "summary": summary,
             "next_action": next_action,
@@ -1552,7 +1552,13 @@ class WorkflowController:
     def _run(self, task_id, *, resume=False):
         task = self.tasks.snapshot(task_id)
         if task["state"] in {"BLOCKED", "PAUSED"} and not resume:
-            return {"status": "BLOCKED", "blocked_reasons": ["Task is stopped or blocked; inspect current evidence and explicitly resume with `ase task resume " + task_id + "`"]}
+            from .continuity import Continuity
+            blockers = (Continuity(self.store).snapshot(task_id)["payload"] or {}).get("blockers")
+            stop = "Last stop: " + (task.get("last_reason") or "no reason recorded")[:1000]
+            note = stop + ". " if blockers and task.get("last_reason") != "; ".join(blockers) else ""
+            return {"status": "BLOCKED", "blocked_reasons": blockers or ["Task is stopped or blocked. " + stop],
+                    "next_action": note + "Nothing was checked again since the last stop. Inspect current evidence, settle what is still open, then "
+                    "`ase task resume " + task_id + "`"}
         if resume:
             if task["state"] == "COMPLETED":
                 return GateService(self.store).gate(task_id)
@@ -1561,7 +1567,8 @@ class WorkflowController:
                 if stopped["payload"]:
                     write_record(db, "stop", task_id, None, expected_revision=stopped["revision"])
         if not self.tasks.readiness(task_id)["discovery_present"]:
-            return {"status": "BLOCKED", "blocked_reasons": ["Scoped environment and capability discovery is required before implementation"]}
+            return {"status": "BLOCKED", "blocked_reasons": ["Scoped environment and capability discovery is required before implementation: "
+                    "`ase task discover " + task_id + " --expected-revision 0`"]}
         runner = self._runner(task_id)
         adapter = get_adapter(task["contract"]["execution_policy"]["backend"])
         caps = self._call(task_id, lambda timeout: adapter.probe(runner.config,

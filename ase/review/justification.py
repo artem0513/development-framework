@@ -35,6 +35,8 @@ from . import tracing
 
 POLICY = {'version': 1}
 LEDGER_KIND = 'justification_ledger'
+LEDGER_EXAMPLE = ('{"version": 1, "entries": [{"hunk": "<id from ase task hunks>", "reason": "implements:R1", '
+                  '"why": "One sentence for the ticket author"}]}')
 REQUIREMENT_ID = re.compile(r'R[1-9]\d{0,2}')
 IMPLEMENTS = re.compile(r'implements:(R[1-9]\d{0,2})')
 REQUIRED_BY = re.compile(r'required_by:(\S+#[0-9a-f]+(?:\.\d+)?)')
@@ -208,7 +210,7 @@ def validate_ledger(value):
     """Structure only; reasons and chains are judged against the current diff by `ledger_gate`."""
     if (not isinstance(value, dict) or not {'version', 'entries'} <= set(value) <= {'version', 'entries', 'held'}
             or value['version'] != 1):
-        raise ValueError('The change ledger is {"version": 1, "entries": [...]} with an optional "held" list')
+        raise ValueError('The change ledger is ' + LEDGER_EXAMPLE + ' with an optional "held" list')
     entries = value['entries']
     if not isinstance(entries, list) or len(entries) > MAX_ENTRIES:
         raise ValueError('Ledger entries must be a list of at most ' + str(MAX_ENTRIES))
@@ -783,6 +785,7 @@ def changed_texts(store, baseline, source):
     blobs, files, unreadable = _BaselineBlobs(store.repo, baseline), {}, []
     changed = sorted(path for path in set(baseline['files']) | set(source['files'])
                      if baseline['files'].get(path) != source['files'].get(path))
+    blobs.prefetch(path for path in changed if path in baseline['files'])
     for path in changed:
         before_hash, after_hash = baseline['files'].get(path), source['files'].get(path)
         before = after = None

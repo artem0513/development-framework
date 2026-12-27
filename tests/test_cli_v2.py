@@ -83,6 +83,62 @@ class UniversalCLITests(unittest.TestCase):
         self.assertEqual(status["readiness"]["clarity"], "UNASSESSED")
         self.cli("task", "verify", "guide", ok=3)
 
+    def test_a_blocked_answer_names_the_next_command(self):
+        task = self.create()
+        proposal = self.cli("task", "propose", "guide", "--expected-revision", str(task["revision"]), "--file",
+                            self.payload({"summary": "Draft the guide", "stage_ids": ["draft"]}))
+        self.assertIn("ase task approve guide", self.cli("task", "gate", "guide", ok=3)["error"])
+        self.cli("task", "approve", "guide", "--file", self.payload({"proposal_hash": proposal["proposal_hash"],
+                 "user_message_ref": "chat:approval", "approved_stage_ids": ["draft"]}))
+        self.assertIn("`ase task discover guide --expected-revision 0`", self.cli("task", "gate", "guide", ok=3)["next_action"])
+        for command in (("task", "run", "guide"), ("task", "run", "guide"), ("run", "guide")):
+            with self.subTest(command=command):
+                blocked = self.cli(*command, ok=3)
+                self.assertIn("`ase task discover guide --expected-revision 0`", blocked["blocked_reasons"][0])
+                self.assertIn("`ase task resume guide`", blocked["next_action"])
+        self.cli("task", "stop", "guide", "--reason", "Wait for the reviewed text")
+        self.assertRegex(self.cli("task", "run", "guide", ok=3)["error"], "Wait for the reviewed text.*`ase task resume guide`")
+
+    def test_an_exact_next_step_and_a_kept_approval_are_not_replaced(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from ase.__main__ import main
+        self.create()
+        payload = self.payload(contract("guide"))
+
+        def answer(target, value, *arguments):
+            out = io.StringIO()
+            with patch(target, return_value=value), redirect_stdout(out):
+                main(["--repo", str(self.root), "--home", str(self.home), "task", *arguments])
+            return json.loads(out.getvalue())
+        exact = {"status": "BLOCKED", "next_action": "the exact step"}
+        self.assertEqual(answer("ase.gates.GateService.gate", exact, "gate", "guide"), exact)
+        kept = {"state": "READY", "task_id": "guide"}
+        with patch("ase.tasks.TaskService.snapshot", return_value={"task_id": "guide", "legacy_v1": False,
+                                                                   "proposal": {"summary": "Draft"}}):
+            self.assertEqual(answer("ase.tasks.TaskService.revise", kept, "revise", "guide", "--expected-revision", "1",
+                                    "--file", payload), kept)
+
+    def test_a_revision_returns_the_earlier_plan_and_a_wrong_plan_names_what_fits(self):
+        task = self.create()
+        plan = {"summary": "Draft the guide", "stage_ids": ["draft"], "rollback": "Delete the guide"}
+        proposed = self.cli("task", "propose", "guide", "--expected-revision", str(task["revision"]), "--file", self.payload(plan))
+        revised = self.cli("task", "revise", "guide", "--expected-revision", str(proposed["revision"]), "--file",
+                           self.payload({**contract("guide"), "request": "Revise the guide"}))
+        self.assertEqual(revised["previous_proposal"], plan)
+        self.assertIn("`ase task discover guide --expected-revision 0`", revised["next_action"])
+        self.cli("task", "discover", "guide", "--expected-revision", "0")
+        again = self.cli("task", "propose", "guide", "--expected-revision", str(revised["revision"]), "--file",
+                         self.payload(revised["previous_proposal"]))
+        self.assertEqual(again["proposal"]["rollback"], "Delete the guide")
+        for wrong, named in (({**plan, "files": []}, "Invalid proposal fields: files. Allowed: summary, stage_ids"),
+                             ({**plan, "stage_ids": ["implement"]}, "stage_ids of this task: draft")):
+            with self.subTest(named=named):
+                refused = self.cli("task", "propose", "guide", "--expected-revision", str(again["revision"]), "--file",
+                                   self.payload(wrong), ok=3)
+                self.assertIn(named, refused["error"])
+
     def test_discovery_checks_gate_stop_and_unapproved_run(self):
         self.create()
         discovery = self.cli("task", "discover", "guide", "--expected-revision", "0")

@@ -934,7 +934,7 @@ class GateTests(RemoteWorkTestCase):
         self.approved()
         controller = WorkflowController(self.store)
         for start in (controller.run, controller.verify, lambda task_id: controller.run(task_id, resume=True)):
-            with self.assertRaisesRegex(ValueError, "on another machine: `ase task brief sort"):
+            with self.assertRaisesRegex(ValueError, "on another machine: `ase task gate sort"):
                 start("sort")
         self.assertIn("ase task brief sort", status_next_action(self.tasks.snapshot("sort"), False, self.store))
 

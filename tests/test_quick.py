@@ -704,5 +704,205 @@ class QuickLaneTests(unittest.TestCase):
                   user_message_ref='chat:1')
 
 
+
+class EarlyRefusalTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='ase-early-')
+        self.addCleanup(self.temp.cleanup)
+        self.repo = Path(self.temp.name) / 'repo'
+        self.write('src/app.py', 'X = 1\n')
+        self.write('src/table.py', ''.join(f'V{i} = {i}\n' for i in range(200)))
+        self.git('init', '-q', '-b', 'main')
+        self.commit('base')
+        self.store = Store(self.repo, Path(self.temp.name) / 'state')
+        self.addCleanup(self.store.close)
+        self.tasks = TaskService(self.store)
+        self.approve('fix-x')
+
+    def git(self, *args):
+        subprocess.run(['git', '-C', str(self.repo), '-c', 'user.email=q@example.invalid', '-c', 'user.name=q', *args], check=True)
+
+    def write(self, name, text, newline='\n'):
+        path = self.repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding='utf-8', newline=newline)
+
+    def commit(self, message):
+        self.git('add', '-A')
+        self.git('commit', '-qm', message)
+
+    def approve(self, task_id, **changes):
+        plan = {'request': 'X must be 2', 'resources': ['.'], 'test_command': 'pytest', 'summary': 'Set X to 2',
+                'user_message_ref': 'chat:1', 'base': 'main', **changes}
+        result = start(self.store, task_id=task_id, **plan)
+        self.tasks.approve(task_id, proposal_hash=result['proposal_hash'], user_message_ref='chat:2',
+                           approved_stage_ids=['implement'])
+        return result
+
+    def refusal(self, task_id='fix-x'):
+        from ase.workflow import WorkflowController
+        messages = set()
+        for stage in (None, 'implement'):
+            with patch('ase.review.service._build_backend_chains', side_effect=RuntimeError('sessions follow')), \
+                    patch('ase.review.service._refuse_early'), self.assertRaises((ValueError, RuntimeError)) as raised:
+                WorkflowController(self.store, runner=None).verify(task_id, stage)
+            messages.add(str(raised.exception))
+        self.assertEqual(len(messages), 1, messages)
+        return messages.pop()
+
+    def test_the_list_of_hunks_names_the_same_problems(self):
+        from argparse import Namespace
+        from ase.__main__ import _justification_command
+        self.write('src/app.py', 'X = 2  # the new value\n')
+
+        def problems():
+            return _justification_command(self.store, self.tasks, self.tasks.snapshot('fix-x'), 'hunks',
+                                          Namespace(task_id='fix-x'))['problems']
+        self.assertEqual(len(problems()), 2)
+        self.assertTrue(self.refusal().startswith('; '.join(problems()) + '. '))
+        self.write('src/app.py', 'X = 2\n')
+        self.write('tests/test_app.py', 'def test_x():\n    assert True\n')
+        self.assertEqual(problems(), [])
+
+    def test_a_small_tested_change_reaches_its_sessions(self):
+        self.write('src/app.py', 'X = 2\n')
+        self.write('tests/test_app.py', 'def test_x():\n    assert True\n')
+        self.assertEqual(self.refusal(), 'sessions follow')
+
+    def test_a_change_over_the_quick_budget_is_refused_before_any_session(self):
+        self.write('src/app.py', 'X = 2\n')
+        self.write('tests/fixtures/big.json', ''.join(f'{i}\n' for i in range(299)))
+        self.assertRegex(self.refusal(), r'Quick lane exceeded \(2 files / 301 lines > 15 / 300\).*No acceptance or review session was started')
+        self.write('tests/fixtures/big.json', ''.join(f'{i}\n' for i in range(298)))
+        self.assertEqual(self.refusal(), 'sessions follow')
+        for i in range(14):
+            self.write(f'tests/fixtures/{i}.txt', 'x\n')
+        self.assertIn('Quick lane exceeded (16 files / ', self.refusal())
+
+    def test_a_quick_change_without_a_test_is_refused_and_documents_alone_are_not(self):
+        self.write('README.md', 'X is 2\n')
+        self.assertEqual(self.refusal(), 'sessions follow')
+        self.write('src/app.py', 'X = 2\n')
+        self.assertIn('without adding or changing a test file: add a test', self.refusal())
+
+    def test_a_new_comment_and_a_framework_name_are_refused_before_any_session(self):
+        self.write('tests/test_app.py', 'def test_x():\n    assert True\n')
+        self.write('src/app.py', 'X = 2  # the new value\n')
+        self.assertIn('src/app.py:1', self.refusal())
+        self.write('src/app.py', 'X = 2\nLOG = ".devframework/local/log"\n')
+        self.assertIn('Added lines of src/app.py mention the framework (.devframework)', self.refusal())
+        self.git('remote', 'add', 'origin', 'https://github.com/artem0513/DevelopmentFramework.git')
+        self.assertEqual(self.refusal(), 'sessions follow')
+
+    def test_an_added_key_is_refused_without_printing_it(self):
+        key = 'ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2'
+        self.write('tests/test_app.py', 'def test_x():\n    assert True\n')
+        self.write('src/app.py', f"X = '{key}'\n")
+        refusal = self.refusal()
+        self.assertIn('Added lines of src/app.py hold a key', refusal)
+        self.assertNotIn(key, refusal)
+
+    def test_work_that_was_there_before_the_task_leaves_the_quick_limits_to_finish(self):
+        self.write('tests/test_first.py', 'def test_x():\n    assert False\n')
+        self.approve('test-first')
+        self.write('src/app.py', 'X = 2\n')
+        self.assertEqual(self.refusal('test-first'), 'sessions follow')
+        self.write('src/table.py', ''.join(f'T{i} = {i}\n' for i in range(200)))
+        self.assertIn('Quick lane exceeded (2 files / 402 lines', self.refusal('test-first'))
+        self.git('checkout', '-q', 'src/table.py')
+        self.git('checkout', '-qb', 'feature')
+        self.commit('first task with its test')
+        self.approve('second')
+        self.write('src/app.py', 'X = 3\n')
+        self.assertEqual(self.refusal('second'), 'sessions follow')
+        self.write('src/app.py', 'X = 3  # the new value\n')
+        self.assertIn('src/app.py:1', self.refusal('second'))
+
+    def test_the_quick_limits_follow_the_branch_the_owner_named(self):
+        self.git('checkout', '-qb', 'develop')
+        self.write('others.py', 'OTHER = 1\n')
+        self.commit('work of the team')
+        self.git('checkout', '-qb', 'feature')
+        for task_id, base in (('named', 'develop'), ('elsewhere', 'main'), ('unnamed', None)):
+            self.approve(task_id, base=base)
+        self.write('src/app.py', 'X = 2\n')
+        self.assertIn('without adding or changing a test file', self.refusal('named'))
+        self.assertEqual(self.refusal('elsewhere'), 'sessions follow')
+        self.assertEqual(self.refusal('unnamed'), 'sessions follow')
+        self.commit('left to finish')
+        self.assertEqual(self.refusal('named'), 'sessions follow')
+
+    def test_what_git_does_not_count_as_lines_or_does_not_commit_is_not_measured(self):
+        self.write('.gitattributes', '*.lock -diff\n*.snap binary\n*.csv filter=pointer\n')
+        self.write('.gitignore', '.env.local\n')
+        self.commit('attributes')
+        self.approve('generated', resources=['src', 'tests', '.env.local'])
+        self.write('tests/test_app.py', 'def test_x():\n    assert True\n')
+        many = ''.join(f'{i}\n' for i in range(400))
+        self.write('.env.local', many + 'LOG=.devframework/local/log\n')
+        for name in ('deps.lock', 'page.snap', 'rows.csv'):
+            self.write('src/' + name, many)
+        key = 'ghp_' + 'a1B2c3D4e5F6g7H8i9J0k1L2\n'
+        self.write('src/key.csv', key + 'development framework\n')
+        self.write('src/words.lock', 'development framework\n')
+        self.assertEqual(self.refusal('generated'), 'sessions follow')
+        self.write('src/rows.txt', many)
+        self.assertIn('Quick lane exceeded (7 files / 402 lines', self.refusal('generated'))
+        (self.repo / 'src/rows.txt').unlink()
+        self.write('src/words.lock', key)
+        self.assertIn('Added lines of src/words.lock hold a key', self.refusal('generated'))
+
+    def test_a_moved_file_and_a_reordered_test_are_no_new_text(self):
+        self.write('setup/ignore.txt', '.devframework/\n')
+        self.write('tests/test_order.py', 'ORDER = [\n    1,\n    2,\n]\n')
+        self.commit('tracked before')
+        self.approve('move')
+        self.write('config/ignore.txt', '.devframework/\n')
+        (self.repo / 'setup' / 'ignore.txt').unlink()
+        self.write('tests/test_order.py', 'ORDER = [\n    2,\n    1,\n]\n')
+        self.assertEqual(self.refusal('move'), 'sessions follow')
+
+    def test_a_repository_of_another_user_is_read_like_the_rest_of_the_verification(self):
+        from ase import inspection
+        self.write('src/app.py', 'X = 2\n')
+        self.write('tests/test_app.py', 'def test_x():\n    assert True\n')
+        plain = inspection._environment
+        with patch.object(inspection, '_environment', lambda *args: {**plain(*args), 'GIT_TEST_ASSUME_DIFFERENT_OWNER': '1'}), \
+                patch.dict(os.environ, {'GIT_TEST_ASSUME_DIFFERENT_OWNER': '1'}):
+            self.assertEqual(self.refusal(), 'sessions follow')
+
+    def test_line_endings_and_lines_that_were_there_before_do_not_count(self):
+        self.write('src/table.py', 'V7 = 70\n' + ''.join(f'V{i} = {i}\n' for i in range(200) if i != 7), newline='\r\n')
+        self.write('src/app.py', 'X = 1\n', newline='\r\n')
+        self.write('tests/test_app.py', ''.join(f'T{i} = {i}\n' for i in range(298)))
+        self.assertEqual(self.refusal(), 'sessions follow')
+
+    def test_after_a_commit_only_finish_measures_the_branch(self):
+        self.write('others.py', ''.join(f'O{i} = {i}\n' for i in range(400)))
+        self.commit('work of others')
+        self.write('src/app.py', 'X = 2\n')
+        self.assertEqual(self.refusal(), 'sessions follow')
+
+    def test_the_full_path_has_no_size_or_test_limit_here(self):
+        task = self.tasks.snapshot('fix-x')
+        full = {**copy.deepcopy(task['contract']), 'test_adequacy': {'version': 1, 'required': True}}
+        full.pop('lane')
+        task = self.tasks.revise('fix-x', full, expected_revision=task['revision'])
+        self.write('src/app.py', ''.join(f'X{i} = {i}\n' for i in range(400)))
+        from ase.finish import unfinishable
+        from ase.gates import source_snapshot
+        from ase.state import read_record
+        self.assertTrue(read_record(self.store.db, 'approval_baseline', 'fix-x')['payload'])
+        self.assertEqual(unfinishable(self.store, task, source_snapshot(self.store, task['contract'], task_id='fix-x')), [])
+
+    def test_a_plan_that_names_the_framework_is_reported_with_the_proposal(self):
+        result = self.approve('log', summary='Write each decision to .devframework/local/decisions')
+        self.assertEqual(len(result['warnings']), 1)
+        self.assertIn('The plan mentions the framework (.devframework)', result['warnings'][0])
+        self.assertNotIn('warnings', self.approve('plain', summary='Write each decision with the quick lane'))
+        self.git('remote', 'add', 'origin', 'https://github.com/artem0513/DevelopmentFramework.git')
+        self.assertNotIn('warnings', self.approve('own', summary='Move .devframework/local/decisions'))
+
+
 if __name__ == '__main__':
     unittest.main()

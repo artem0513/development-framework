@@ -16,7 +16,9 @@ from .knowledge import Knowledge
 from .projects import ProjectRegistry, local_config, resolve_state_home
 from .project_local import validate_local_state
 from .store import Store
-from .tasks import TERMINAL_STATES, TaskService
+from .tasks import PROPOSAL_EXAMPLE, TERMINAL_STATES, TaskService
+from .review.justification import LEDGER_EXAMPLE
+from .review.justification_sessions import ANSWERS_EXAMPLE
 from .workflow import WorkflowController
 from .gates import GateService, source_snapshot
 from .journal import Journal
@@ -132,7 +134,8 @@ def parser():
             command.add_argument('--thread-id', required=True, help=THREAD_ID_HELP)
             command.add_argument('--expected-revision', required=True, type=int)
         if name in {'classify', 'record'}:
-            command.add_argument('--file', required=True)
+            command.add_argument('--file', required=True, help='handoff.capture_template of `ase lead-review prepare`, filled in'
+                                 if name == 'record' else None)
         if name == 'record':
             command.add_argument('--attempt', required=True)
     events = commands.add_parser('events', help='Bind the original chat that leads a task')
@@ -324,7 +327,7 @@ def parser():
     for name in ("propose", "revise", "plan"):
         command = task.add_parser(name, help=TASK_HELP[name])
         command.add_argument("task_id")
-        command.add_argument("--file", required=True)
+        command.add_argument("--file", required=True, help="Proposal JSON, e.g. " + PROPOSAL_EXAMPLE if name == "propose" else None)
         command.add_argument("--expected-revision", required=True, type=int)
     approval = task.add_parser("approve", help=TASK_HELP["approve"])
     approval.add_argument("task_id")
@@ -403,7 +406,8 @@ def parser():
     ledger = task.add_parser("ledger", help="Record the change ledger: one reason per hunk (implements:Rk or required_by:<hunk>) "
                              "and the findings held for the owner")
     ledger.add_argument("task_id")
-    ledger.add_argument("--file", required=True, help="Ledger JSON outside the repository or in an ignored folder")
+    ledger.add_argument("--file", required=True, help="Ledger JSON outside the repository or in an ignored folder, e.g. "
+                        + LEDGER_EXAMPLE)
     ablate = task.add_parser("ablate", help="Revert each ledger chain in a disposable copy and rerun the acceptance checks")
     ablate.add_argument("task_id")
     find = task.add_parser("find", help="Run a search the way the gate runs it and print every place it finds, ready for "
@@ -415,7 +419,8 @@ def parser():
     answers = task.add_parser("author-answers", help="Answer the ticket-author questions, each grounded in the hunk's Rk or an "
                               "owner approval, with the path:line evidence that settles it")
     answers.add_argument("task_id")
-    answers.add_argument("--file", required=True, help="Answers JSON outside the repository or in an ignored folder")
+    answers.add_argument("--file", required=True, help="Answers JSON outside the repository or in an ignored folder, e.g. "
+                         + ANSWERS_EXAMPLE)
     quick = task.add_parser("quick", help="Small LOW-risk change: create, discover and propose in one step; the owner approves the plan")
     quick.add_argument("--id", required=True, dest="quick_id")
     quick.add_argument("--request", required=True, help="The owner's request (becomes the acceptance criterion)")
@@ -526,7 +531,12 @@ def _task_command(store, action, args):
                                reason=args.reason, user_message_ref=args.user_message_ref, owner_quote=args.owner_quote,
                                evidence=args.evidence)
     if action == "revise":
-        return tasks.revise(args.task_id, load(args.file), expected_revision=args.expected_revision)
+        result, earlier = tasks.revise(args.task_id, load(args.file), expected_revision=args.expected_revision), task.get("proposal")
+        if result["state"] != "DRAFT" or not earlier:
+            return result
+        return {**result, "previous_proposal": {key: value for key, value in earlier.items() if key != "task_id"},
+                "next_action": "previous_proposal is the earlier plan; correct it where the new contract differs. Then "
+                               + tasks.readiness(args.task_id)["next_action"]}
     if task["legacy_v1"]:
         raise ValueError("New execution and approvals require a reviewed v2 task contract; legacy history remains readable")
     if action == "propose":
@@ -706,6 +716,8 @@ def _justification_command(store, tasks, task, action, args):
     stale = sorted({row["hunk"] for row in justification.ledger(store, task_id)["entries"]} - set(entries))
     if versions is not None and "intent" in task["contract"]:
         problems = problems + justification.trace_problems(intent, versions[1], versions[0], {hunk["path"] for hunk in hunks})
+    from .finish import unfinishable
+    problems = problems + unfinishable(store, task, source)
     merged = justification.merged_work(store, task["contract"], baseline) if hunks else None
     return {"task_id": task_id, "hunks": rows, "problems": problems, **({"merged": merged} if merged else {}),
             **({"existing_code_cut": cut} if cut else {}),
@@ -1025,8 +1037,13 @@ def main(argv=None):
                 else: raise ValueError("Unsupported command: " + cmd)
             if not named:
                 _bind_chat(store, result.get("task_id"), action)
-        print(_dumps(result, indent=2, default=str))
         status = result.get("status") or result.get("quality_gate", {}).get("status")
+        if (status in {"BLOCKED", "REJECTED"} and not result.get("next_action")
+                and (args.action if cmd == "task" else cmd) in {"run", "resume", "verify", "gate"}):
+            with suppress(ValueError, OSError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError):
+                step = TaskService(store).readiness(args.task_id, include_progress=True)["next_action"]
+                result = {**result, "next_action": step} if step else result
+        print(_dumps(result, indent=2, default=str))
         # verify reports its substantive verdict in JSON; successful execution is
         # distinct from gate approval. `gate` supplies the required CI exit code.
         if cmd == "verify" and status != "BLOCKED":

@@ -26,6 +26,8 @@ PURPOSES = (BLIND, AUTHOR, COMPLEXITY)
 LABELS = {BLIND: 'justification_blind', AUTHOR: 'justification_author', COMPLEXITY: 'justification_complexity'}
 TITLES = {BLIND: 'Blind reader', AUTHOR: 'Ticket-author view', COMPLEXITY: 'Complexity check'}
 ANSWERS_KIND = 'justification_author_answers'
+ANSWERS_EXAMPLE = ('{"answers": [{"question": 1, "answer": "R1 asks for exactly this behaviour", "grounds": "R1", '
+                   '"evidence": ["src/orders.py:40 what the line shows"]}]}')
 QUESTION = TITLES[AUTHOR] + ': question '
 UNPROVEN_ANSWER = TITLES[AUTHOR] + ': the answer to question '
 CANNOT_JUSTIFY = 'cannot justify'
@@ -299,8 +301,7 @@ def record_answers(store, task_id, stage_id, value):
     if not receipt:
         raise ValueError('No ticket-author questions recorded; run verification first')
     if not isinstance(value, dict) or set(value) != {'answers'} or not isinstance(value['answers'], list):
-        raise ValueError('Author answers are {"answers": [{"question": n, "answer": ..., "grounds": "Rk" '
-                         'or owner approval, "evidence": ["path:line what it shows", ...]}]}')
+        raise ValueError('Author answers are ' + ANSWERS_EXAMPLE + '; grounds is a requirement id or an owner approval')
     for row in value['answers']:
         if (not isinstance(row, dict) or set(row) != {'question', 'answer', 'grounds', 'evidence'}
                 or type(row['question']) is not int):

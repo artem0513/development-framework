@@ -478,6 +478,16 @@ class IntentAndConfigTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'definitions needs a group for the name'):
                 load_patterns(folder)
 
+    def test_the_printed_examples_are_accepted_as_written(self):
+        from ase.review.justification_sessions import ANSWERS_EXAMPLE
+        from ase.review.tracing import cites
+        from ase.tasks import PROPOSAL_EXAMPLE, PROPOSAL_FIELDS
+        justification.validate_ledger(json.loads(justification.LEDGER_EXAMPLE))
+        answer, = json.loads(ANSWERS_EXAMPLE)['answers']
+        self.assertEqual(set(answer), {'question', 'answer', 'grounds', 'evidence'})
+        self.assertTrue(all(cites(item) for item in answer['evidence']))
+        self.assertLessEqual(set(json.loads(PROPOSAL_EXAMPLE)), set(PROPOSAL_FIELDS))
+
     def test_ledger_structure_is_validated(self):
         justification.validate_ledger({'version': 1, 'entries': [{'hunk': 'a#1', 'reason': 'implements:R1', 'why': 'w'}]})
         with self.assertRaises(ValueError):

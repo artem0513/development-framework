@@ -5,6 +5,7 @@ evidence for the working tree), a clean working tree (so the gated tree is HEAD)
 deterministic `ci-check` against the base, and the PR body. It is a local reliability step;
 it enforces nothing on the server.
 """
+from collections import Counter
 import subprocess
 
 from .gates import GateService
@@ -32,9 +33,9 @@ WORKFLOW_TERMS = (r'ase', r'quick lane', r'evidence gate', r'lead review', r'tes
 
 def private_repository(repo):
     """Every repository except the framework's own is private: the team must not see the framework."""
+    from .inspection import safe_git
     from .project_local import is_framework_source
-    from pathlib import Path
-    return not is_framework_source(Path(_git(repo, 'rev-parse', '--show-toplevel').strip()))
+    return not is_framework_source(safe_git(repo, 'rev-parse', '--show-toplevel'))
 
 
 def _mentions(text, terms=FRAMEWORK_TERMS + WORKFLOW_TERMS):
@@ -76,6 +77,98 @@ def private_leaks(repo, base, body):
         reasons.append('The PR description would mention the framework (' + ', '.join(said) + '); write your own '
                        'description to the --body-file path (outside the repository) and run finish again')
     return reasons
+
+
+def _over_budget(files, lines):
+    from .quick import QUICK_MAX_FILES, QUICK_MAX_LINES
+    if files <= QUICK_MAX_FILES and lines <= QUICK_MAX_LINES:
+        return []
+    return [f"Quick lane exceeded ({files} files / {lines} lines > {QUICK_MAX_FILES} / {QUICK_MAX_LINES}): revise the task "
+            "with test_adequacy {version: 1, required: true} (lane is then removed) to move it to the full path"]
+
+
+NO_TEST = ('add a test for the change, or move the task to the full path with test_adequacy '
+           '{version: 1, required: true}')
+
+
+def _line_counts(text):
+    return Counter(text.removesuffix('\n').split('\n')) if text else Counter()
+
+
+def _uncounted(repo, paths, names=('diff', 'filter')):
+    from .project_local import _plain_git
+    rows = (_plain_git(repo, 'check-attr', '-z', *names, '--', *paths) or '').split('\0')
+    return {path for path, name, value in zip(rows[::3], rows[1::3], rows[2::3])
+            if value == 'unset' or name == 'filter' and value != 'unspecified'}
+
+
+def _quick_limits(repo, lines, earlier):
+    from .ci_check import TEST_PATH
+    from .quick import QUICK_MAX_FILES
+    skipped = _uncounted(repo, list(lines)) if 0 < len(lines) <= QUICK_MAX_FILES else ()
+    reasons = _over_budget(len(lines), sum(count for path, count in lines.items() if path not in skipped))
+    if any(not path.endswith('.md') for path in lines) and not any(map(TEST_PATH.search, [*lines, *earlier])):
+        reasons.append('Quick lane changed source without adding or changing a test file: ' + NO_TEST)
+    return reasons
+
+
+def unfinishable(store, task, source):
+    from .ci_check import _holds_key
+    from .inspection import safe_git
+    from .profiles import has_software
+    from .repositories import repository_path
+    from .review.comments import task_blockers
+    from .review.justification import changed_texts
+    from .tasks import changed_before_approval, contract_repository
+    contract, baseline = task['contract'], GateService(store)._baseline(task)
+    if not has_software(contract) or not baseline or task['state'] == 'COMPLETED':
+        return []
+    reasons = task_blockers(store, task, baseline, source)[0]
+    folder = contract_repository(store, contract)['path']
+    repo = repository_path(store.repo, folder)
+    if not baseline.get('commit') or safe_git(repo, 'rev-parse', 'HEAD', check=False) != baseline['commit']:
+        return reasons
+    texts, unreadable = changed_texts(store, baseline, source)
+    changed = dict.fromkeys(unreadable, (Counter(), Counter()))
+    for path, versions in texts.items():
+        before, after = (text and text.replace('\r\n', '\n') for text in versions)
+        if before != after:
+            old, new = _line_counts(before), _line_counts(after)
+            changed[path] = (new - old, old - new)
+    outside = {*baseline.get('dependency_paths', ()), *source.get('dependency_paths', ())}
+    prefix = folder + '/' if folder else ''
+    changed = {path.removeprefix(prefix): row for path, row in changed.items() if path not in outside}
+    gone = sum((removed for _, removed in changed.values()), Counter())
+    private = private_repository(repo)
+    for path in sorted(changed):
+        added = changed[path][0] - gone
+        if any(map(_holds_key, added)) and not _uncounted(repo, [path], ('filter',)):
+            reasons.append('Added lines of ' + path + ' hold a key: take it out, and have it replaced where it was issued')
+        said = _mentions('\n'.join(added), FRAMEWORK_TERMS) if private else []
+        if said and not _uncounted(repo, [path]):
+            reasons.append('Added lines of ' + path + ' mention the framework (' + ', '.join(said) + '); remove those mentions')
+    target = (contract.get('repository') or {}).get('target')
+    fork = target and safe_git(repo, 'rev-parse', '--verify', '--end-of-options', target + '^{commit}', check=False)
+    if contract.get('lane') == 'quick' and fork and safe_git(repo, 'merge-base', fork, 'HEAD', check=False) == baseline['commit']:
+        earlier = {path.removeprefix(prefix) for path in changed_before_approval(store, task['task_id'])}
+        reasons += _quick_limits(repo, {path: sum(sum(side.values()) for side in row) for path, row in changed.items()
+                                        if path not in earlier}, earlier)
+    return reasons
+
+
+def plan_mentions(store, contract, proposal):
+    import json
+    from .repositories import repository_path
+    from .tasks import contract_repository
+    said = _mentions(json.dumps([contract.get('request'), contract.get('intent'), [proposal.get(key) for key in (
+        'summary', 'non_goals', 'unchanged_behavior', 'rollback')]], ensure_ascii=False), FRAMEWORK_TERMS)
+    try:
+        if not said or not private_repository(repository_path(store.repo, contract_repository(store, contract)['path'])):
+            return []
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return []
+    return ['The plan mentions the framework (' + ', '.join(said) + '). Code, tests and a PR text written from it would repeat '
+            'that, and `ase task finish` refuses it: reword the request, the intent or the proposal now']
 
 
 def plain_body(task, gate, notes=()):
@@ -230,16 +323,12 @@ def finish(store, task_id, base, *, allow_protected=False, allow_large=False, al
                    for row in f.get('violations') or [])
     reasons.extend(PREFIX + describe(row) + ' [' + row['stage'] + ', not committed]' for row in uncommitted)
     comment_limits += missing
-    if quick and (check['files'] > QUICK_MAX_FILES or check['lines'] > QUICK_MAX_LINES):
+    if quick:
         # The size is what justified skipping the test-adequacy session, so no override waives it.
-        reasons.append(f"Quick lane exceeded ({check['files']} files / {check['lines']} lines > {QUICK_MAX_FILES} / "
-                       f"{QUICK_MAX_LINES}): revise the task with test_adequacy {{version: 1, required: true}} "
-                       "(lane is then removed) to move it to the full path")
+        reasons += _over_budget(check['files'], check['lines'])
     if quick and any(f['check'] == 'no_test_changes' for f in check['findings']):
         # Without a test-adequacy session, a changed test is the only proof the tests exercise this change.
-        reasons.append(f'Quick lane changed source without adding or changing a test file against {base}: '
-                       'add a test for the change, or move the task to the full path with test_adequacy '
-                       '{version: 1, required: true}')
+        reasons.append(f'Quick lane changed source without adding or changing a test file against {base}: ' + NO_TEST)
         # Report the finding at the level that blocks here; ci_check itself keeps INFO for other lanes.
         check = {**check, 'status': 'FAIL', 'findings': [
             {**f, 'level': 'FAIL', 'message': f['message'] + ' Quick lane: blocks finish.'}

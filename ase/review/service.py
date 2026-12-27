@@ -92,7 +92,8 @@ class VerificationService:
         adequacy = required(task['contract'], stage_id)
         test_plan = TestAdequacy(context.store).snapshot(task_id)['payload'] if adequacy else None
         if adequacy and not test_plan:
-            raise ValueError('Save the original scenario/test adequacy plan before independent verification')
+            raise ValueError('Save the original scenario/test adequacy plan before independent verification: `ase adequacy plan '
+                             + task_id + ' --file <plan.json> --expected-revision 0`')
         if adequacy and (test_plan['contract_hash'] != task['contract_hash']
                 or test_plan['proposal_hash'] != task['proposal_hash']
                 or test_plan['execution_plan_hash'] != context.tasks.execution_plan(task_id)['plan_hash']):
@@ -102,11 +103,18 @@ class VerificationService:
             raise ValueError("Independent verification requires current proposal approval")
         approved_stage = stage_id or approved[0]
         context.tasks.require_approval(task_id, approved_stage, allow_terminal=task["state"] == "COMPLETED")
-        protected = GateService(context.store).unauthorized_protected(task, source_snapshot(context.store, task['contract'], task_id=task_id))
+        source = source_snapshot(context.store, task['contract'], task_id=task_id)
+        protected = GateService(context.store).unauthorized_protected(task, source)
         if protected:
             raise ValueError('Unauthorized protected file changes: ' + ', '.join(sorted(protected)) + '. No session was started. Undo them, '
                              'or record the owner\'s permission for them: `ase task authorize-protected ' + task_id
                              + ' --path PATH --reason TEXT --user-message-ref REF`')
+        from ..finish import unfinishable
+        refused = unfinishable(context.store, task, source)
+        if refused:
+            raise ValueError('; '.join(refused) + '. `ase task finish` would refuse this. No acceptance or review session was started: correct it first. '
+                             'Where only the size, a missing test, a key or a mention is judged wrongly, commit the change and repeat: '
+                             'finish then decides on the committed branch')
         if stage_id is None:
             _refuse_early(context.store, task)
         authority = context._authority_binding(task_id, stage_id)

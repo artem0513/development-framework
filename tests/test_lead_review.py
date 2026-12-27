@@ -131,6 +131,48 @@ class LeadReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'implementation'):
             self.service.prepare('lead', thread_id=OWNER, expected_revision=0)
 
+    def test_after_a_whole_verification_the_next_step_is_not_to_pay_for_it_again(self):
+        from ase.tasks import status_next_action
+        task = {**self.tasks.snapshot('lead'), 'state': 'REVIEWING'}
+        read = {'status': 'READY', 'base_current': True, 'verification_bound': True, 'next_action': None}
+
+        def step(status, **changes):
+            with transaction(self.store.db) as db:
+                write_record(db, 'gate', 'lead', {'status': status, 'contract_hash': task['contract_hash']},
+                             expected_revision=read_record(db, 'gate', 'lead')['revision'])
+            with patch('ase.lead_review.LeadReview.gate', return_value={**read, **changes}):
+                return status_next_action({**task, **changes}, True, self.store)
+        self.assertTrue(step('BLOCKED').startswith('Settle the reasons `ase task gate lead` lists'))
+        self.assertIn('only when a reason names missing, stale or failed', step('BLOCKED'))
+        self.assertEqual(step('BLOCKED', verification_bound=False, next_action='verify now'), 'verify now')
+        self.assertTrue(step('REJECTED').startswith('Settle the rejected reasons'))
+        self.assertIn('`ase task run lead`', step('REJECTED'))
+        self.assertIn('then `ase task gate lead`; when it names stale check evidence, `ase task check lead`',
+                      step('REJECTED', state='COMPLETED'))
+
+    def test_a_refused_critique_command_names_the_way_on(self):
+        with self.assertRaisesRegex(ValueError, 'Stale lead review revision: `ase lead-review status lead`'):
+            self.service.prepare('lead', thread_id=OWNER, expected_revision=99)
+        ticket = self.prepare()
+        attempt = ticket['handoff']['attempt_id']
+        with self.assertRaises(ValueError) as open_ticket:
+            self.service.prepare('lead', thread_id=OWNER, expected_revision=ticket['revision'])
+        self.assertIn('never resend', str(open_ticket.exception))
+        command = str(open_ticket.exception).split('`')[1]
+        from ase.__main__ import parser
+        parsed = parser().parse_args(command.removeprefix('ase ').split())
+        self.assertEqual((parsed.action, parsed.attempt, parsed.thread_id, parsed.expected_revision),
+                         ('record', attempt, OWNER, ticket['revision']))
+        for wrong, revision, named in ((attempt, 99, 'Stale lead review revision'), ('0' * 32, ticket['revision'], attempt)):
+            with self.subTest(named=named), self.assertRaisesRegex(ValueError, named):
+                self.service.record('lead', wrong, self.payload(ticket), thread_id=OWNER, expected_revision=revision)
+        with self.assertRaisesRegex(ValueError, 'fill in handoff.capture_template'):
+            self.service.record('lead', attempt, {}, thread_id=OWNER, expected_revision=ticket['revision'])
+        self.record(ticket)
+        with self.assertRaisesRegex(ValueError, 'no attempt is open: run `ase lead-review prepare`'):
+            self.service.record('lead', '0' * 32, self.payload(ticket), thread_id=OWNER,
+                                expected_revision=self.service.snapshot('lead')['revision'])
+
     def private_check(self):
         path = self.root / '.devframework/local/checks/guide.py'
         path.parent.mkdir(parents=True)

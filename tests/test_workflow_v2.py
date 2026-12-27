@@ -71,7 +71,41 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.tasks.snapshot("approval-task")["state"], "PAUSED")
         with self.assertRaisesRegex(ValueError, "stop|paused"):
             self.controller.reserve_cycle("approval-task", "draft")
-        self.assertIn("`ase task resume approval-task`", self.controller._run("approval-task")["blocked_reasons"][0])
+        with self.assertRaisesRegex(ValueError, "paused by a stop request: finish today.*`ase task resume approval-task`"):
+            self.tasks.require_approval("approval-task", "draft")
+
+    def test_a_second_run_repeats_the_reason_of_the_first_and_keeps_it(self):
+        reason = ("Scoped environment and capability discovery is required before implementation: "
+                  "`ase task discover approval-task --expected-revision 0`")
+        self.assertEqual(self.controller.run("approval-task")["blocked_reasons"], [reason])
+        for _ in range(2):
+            again = self.controller.run("approval-task")
+            self.assertEqual(again["blocked_reasons"], [reason])
+            self.assertTrue(again["next_action"].startswith("Nothing was checked again since the last stop."))
+            self.assertIn("`ase task resume approval-task`", again["next_action"])
+            self.assertEqual([row["reason"] for row in Journal(self.store).active_blockers()], [reason])
+        self.assertEqual(self.tasks.snapshot("approval-task")["state"], "BLOCKED")
+
+    def test_a_run_after_another_closure_names_its_blockers_and_not_its_outcome_or_an_older_reason(self):
+        self.controller.run("approval-task")
+        journal = Journal(self.store)
+        for session, finish, reasons in (
+                ("one", {"finish_reason": "interrupted", "summary": "Ended without a closure"},
+                 ["Task is stopped or blocked. Last stop: Ended without a closure"]),
+                ("two", {"finish_reason": "paused", "summary": "Wrote two sections" * 200},
+                 ["Task is stopped or blocked. Last stop: " + ("Wrote two sections" * 200)[:1000]]),
+                ("three", {"finish_reason": "blocked", "summary": "Wrote a section", "blockers": [
+                    {"id": "vpn", "reason": "The VPN is down", "next_probe": "Ask the office"}]}, ["The VPN is down"])):
+            journal.start_session("approval-task", session)
+            revision = self.store.db.execute("SELECT MAX(revision) FROM checkpoints").fetchone()[0]
+            journal.finish_session("approval-task", session, {"next_action": "Go on", "context": {"summary": "Guide"}, **finish},
+                                   closure_key=session, expected_revision=revision,
+                                   expected_context_revision=journal.context()["revision"])
+            with self.subTest(session=session):
+                again = [self.controller.run("approval-task") for _ in range(3)]
+                self.assertEqual([row["blocked_reasons"] for row in again], [reasons] * 3)
+                self.assertEqual([row["next_action"].startswith("Last stop: Wrote a section. ") for row in again],
+                                 [session == "three", False, False])
 
     def test_unready_causal_repair_names_the_dossier_and_resume_commands(self):
         blocked = {"ready": False, "reason": "Save the bugfix investigation before proposing a causal repair",

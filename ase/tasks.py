@@ -22,6 +22,9 @@ PROPOSAL_STEP_LIMIT = 50
 TRACKED_STEPS_FIELD = "plan_steps_tracked"
 # Optional design-review fields: scope fence, preserved behaviour, rejected options, way back.
 DESIGN_FIELDS = ("non_goals", "unchanged_behavior", "alternatives", "rollback")
+PROPOSAL_FIELDS = ("summary", "stage_ids", "business", "technical", "steps", "verification", "limitations", "assumptions",
+                   "effects", "task_id", *DESIGN_FIELDS)
+PROPOSAL_EXAMPLE = '{"summary": "The planned change in one or two sentences", "stage_ids": ["implement"]}'
 
 
 BASELINE_REPOSITORY_CHANGED = ("The task's repository/base changed after its source baseline was recorded and no base ref "
@@ -336,20 +339,26 @@ def _post_run_next_action(store, task):
     if task['state'] in {'EXECUTING', 'VALIDATING', 'DIAGNOSING'}:
         return 'A run is in progress; if its coordinator ended without a closure, `ase task resume ' + task_id + '`'
     if gate.get('status') == 'REJECTED':
-        return 'Independent verification rejected the work; repair it with ' + run_command(store, task)
+        return 'Settle the rejected reasons (a finding needs a change of the source first), then ' + (
+            '`ase task gate ' + task_id + '`; when it names stale check evidence, `ase task check ' + task_id + '`'
+            if task['state'] == 'COMPLETED' else run_command(store, task))
     from .lead_review import LeadReview
     lead = LeadReview(store).gate(task_id)
     if lead['status'] == 'BLOCKED':
         return lead['next_action'] if lead.get('base_current') or lead.get('needs_owner_binding') else run_command(store, task)
     if lead['status'] == 'READY' and lead.get('verification_bound') is False:
         return lead['next_action']
+    if gate.get('status') == 'BLOCKED' and gate.get('contract_hash') == task['contract_hash']:
+        return ('Settle the reasons `ase task gate ' + task_id + '` lists: an open plan step with `ase task step`, an author question '
+                'with `ase task author-answers`, anything else as the reason says. Run `ase task verify ' + task_id + '` only when '
+                'a reason names missing, stale or failed independent evidence, or the ledger changed')
     return '`ase task verify ' + task_id + '`'
 
 
 def status_next_action(task, discovery_present, store=None):
     """The next command for a task; after execution started only when a store is given, else None."""
     task_id = task['task_id']
-    if store is not None and task['state'] not in {'DRAFT', 'AWAITING_APPROVAL', 'CANCELLED', 'COMPLETED'}:
+    if store is not None and task['state'] not in {'DRAFT', 'AWAITING_APPROVAL', 'CANCELLED'}:
         from .remote_work import next_action, task_elsewhere
         if task_elsewhere(store, task_id):
             return stop_next_action(store, task) if read_record(store.db, 'stop', task_id)['payload'] else next_action(task_id)
@@ -1009,9 +1018,10 @@ class TaskService:
                    if stage_id is None else {})}
 
     def propose(self, task_id, proposal, *, expected_revision):
-        if not isinstance(proposal, dict) or set(proposal) - {"summary", "stage_ids", "business", "technical", "steps", "verification",
-                "limitations", "assumptions", "effects", "task_id", *DESIGN_FIELDS}:
-            raise ValueError("Invalid proposal fields")
+        unknown = set(proposal) - set(PROPOSAL_FIELDS) if isinstance(proposal, dict) else {"not an object"}
+        if unknown:
+            raise ValueError("Invalid proposal fields: " + ", ".join(sorted(unknown)[:10]) + ". Allowed: "
+                             + ", ".join(PROPOSAL_FIELDS) + ". The shortest proposal is " + PROPOSAL_EXAMPLE)
         if proposal.get("task_id", task_id) != task_id:
             raise ValueError("Proposal belongs to another task")
         text(proposal.get("summary"), "proposal summary")
@@ -1025,7 +1035,9 @@ class TaskService:
         trace_warning = self._traced(contract, task_id)
         from .knowledge import Knowledge
         tell, recorded = owner_notes(contract), Knowledge(self.store).about(contract["scope"].get("resources", []), task_id)
-        notes = {**({"trace_warning": trace_warning} if trace_warning else {}),
+        from .finish import plan_mentions
+        warnings = plan_mentions(self.store, contract, proposal) if has_software(contract) else []
+        notes = {**({"trace_warning": trace_warning} if trace_warning else {}), **({"warnings": warnings} if warnings else {}),
                  **({"already_recorded": recorded} if recorded else {}), **({"tell_owner_in_plan": tell} if tell else {})}
         with transaction(self.store.db) as db:
             task = self.snapshot(task_id)
@@ -1036,7 +1048,7 @@ class TaskService:
             stages = proposal.get("stage_ids", [])
             if (not isinstance(stages, list) or not stages or not all(isinstance(s, str) for s in stages)
                     or not set(stages).issubset(known)):
-                raise ValueError("Proposal requires known stage IDs")
+                raise ValueError("Proposal requires known stage IDs; stage_ids of this task: " + ", ".join(sorted(known)))
             self._validate_effects(task["contract"], proposal, scope_root=self.store.repo)
             # The task id inside the hashed proposal keeps one task's approval hash from matching another's.
             bound = {**copy.deepcopy(proposal), "task_id": task_id}
@@ -1363,8 +1375,10 @@ class TaskService:
     def approved_lineage(self, task_id, stage_id, *, allow_terminal=False, allow_stopped=False, check_sources=True):
         """Return validated grants and mapped stages, with source readiness for execution by default."""
         task = self.snapshot(task_id)
-        if not allow_stopped and read_record(self.store.db, "stop", task_id)["payload"]:
-            raise ValueError("Task is paused by a stop request")
+        stop = read_record(self.store.db, "stop", task_id)["payload"]
+        if stop and not allow_stopped:
+            raise ValueError("Task " + task_id + " is paused by a stop request: " + str(stop.get("reason"))
+                             + ". Only an explicit decision to continue runs `ase task resume " + task_id + "`")
         if task["state"] == "CANCELLED":
             raise ValueError("Task is cancelled")
         validate_mixed_mapping(task["contract"])
@@ -1388,7 +1402,10 @@ class TaskService:
         inherited = bool(task.get("inherited_approval") and task["proposal_hash"] and not task.get("proposal"))
         if not inherited and (not approval or approval["proposal_hash"] != task["proposal_hash"] or approval["contract_hash"] != task["contract_hash"]
               or stage_id not in decision_stages(approval)):
-            raise ValueError("Current stage requires explicit approval")
+            left_out = task.get("proposal") and stage_id not in task["proposal"]["stage_ids"]
+            raise ValueError("Current stage requires explicit approval: " + (
+                "the current plan leaves out stage " + stage_id + "; propose one that includes it with `ase task propose "
+                + task_id + "`, then record its approval" if left_out else approval_hint(task)))
         self._check_unknowns(task, stages[stage_id])
         self._check_effects(task, stages[stage_id])
         if check_sources:

@@ -91,7 +91,7 @@ def start(store, *, task_id, request, resources, test_command, summary, user_mes
     if base:
         from . import ci_check
         from .finish import committed_before
-        from .inspection import require_repository, safe_git
+        from .inspection import is_ref_name, require_repository, safe_git
         from .repositories import repository_path, task_repository
         path = task_repository(store.repo, {'scope': {'resources': list(resources or [])}})['path']
         repo = repository_path(store.repo, path)
@@ -104,7 +104,8 @@ def start(store, *, task_id, request, resources, test_command, summary, user_mes
             raise ValueError(f"The branch already differs from {base} by {size['files']} files / {size['lines']} lines; "
                              'the quick lane cannot finish here, use the full path')
         head = safe_git(repo, 'rev-parse', 'HEAD')
-        repository = {'path': path or '.', 'base': head} if (repo / '.git').exists() else None
+        repository = ({'path': path or '.', 'base': head, **({'target': base} if is_ref_name(base) else {})}
+                      if (repo / '.git').exists() else None)
         earlier = committed_before(store.repo, repo, size['checked']['merge_base'], head,
                                    {'scope': {'resources': list(resources or [])}})
     if not resources:
@@ -146,7 +147,7 @@ def start(store, *, task_id, request, resources, test_command, summary, user_mes
     if earlier:
         tell.append('Committed on this branch before the task, so its checks do not cover it: ' + ', '.join(earlier[:10])
                     + (f' and {len(earlier) - 10} more' if len(earlier) > 10 else ''))
-    return {**({'trace_warning': task['trace_warning']} if task.get('trace_warning') else {}),
+    return {**{key: task[key] for key in ('trace_warning', 'warnings') if task.get(key)},
             **({'tell_owner_in_plan': tell} if tell else {}),
             **({'already_recorded': task['already_recorded']} if task.get('already_recorded') else {}),
             'task_id': task_id, 'state': task['state'], 'lane': 'quick', 'proposal_hash': task['proposal_hash'],
