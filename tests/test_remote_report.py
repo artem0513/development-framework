@@ -5,13 +5,15 @@ import unittest
 from ase import obligations, remote_report, remote_work
 from ase.obligations import HEADS_KIND
 from ase.remote_report import AGAIN
+from ase.review.hunks import load_patterns
 from ase.state import read_record
-from test_remote_work import NEXT_SHA, SHA, RemoteWorkTestCase
+from test_remote_work import NEXT_SHA, SHA, RemoteWorkTestCase, steps
 
 LIST = "def rows():\n    return load()\n"
 SORTED = "def rows():\n    return sorted(load())\n"
 TEST = {"tests/test_list.py": (None, "def test_newest_first():\n    assert rows() == [2, 1]\n")}
 CHANGE = {"orders/list.py": (LIST, SORTED)}
+LOOKED = steps(4)
 KEY = "ghp_" + "aB3dE5fG7hJ9kL1mN2pQ4rS6tU8vW0xY"
 
 
@@ -121,7 +123,7 @@ class ReportTests(RemoteWorkTestCase):
                        {"orders/move.py": (moved, "a = 1\n" + "\n" * 12 + "# keep this\nb = 1\n")}):
             with self.subTest(str(change)[:20]):
                 self.assertEqual(self.report(self.diff(change, TEST))["problems"], [])
-        self.assertEqual(self.report(self.diff({"orders/client.ts": (None, generated)}, TEST), look=True)["status"], "ACCEPTED")
+        self.assertEqual(self.report(LOOKED, self.diff({"orders/client.ts": (None, generated)}, TEST), look=True)["status"], "ACCEPTED")
         self.assertIn("comments were not checked in orders/client.ts", remote_report.owner_notes(self.store, "sort")[0])
 
     def test_whatever_was_lost_on_the_way_is_asked_for_again(self):
@@ -135,11 +137,11 @@ class ReportTests(RemoteWorkTestCase):
             with self.subTest(expected):
                 answer = self.report(text)
                 self.assertEqual(answer["status"], "SEND_BACK")
-                self.assertTrue(answer["send"].startswith(AGAIN + " with the whole diff"))
+                self.assertTrue(answer["send"].startswith(AGAIN + "the whole diff, or the part of it that is missing or was cut off"))
                 self.assertIn(expected, answer["send"])
                 self.assertIn("was not checked", self.items()[0])
         self.assertIn("# why", self.report(printed.replace("\n \n \n", "\n \n", 1))["problems"][0])
-        self.assertIn(AGAIN + " with the full id of the commit", self.report(printed, head=False)["send"])
+        self.assertEqual(self.report(printed, head=False)["send"], AGAIN + "the full commit id " + SHA + ".")
         self.assertIn("--without-diff", self.report("", answers=["1=too long"], sha=NEXT_SHA)["next_action"])
 
     def test_names_that_git_quotes_or_leaves_without_prefix_are_read(self):
@@ -193,7 +195,8 @@ class ReportTests(RemoteWorkTestCase):
         self.assertEqual(self.report(printed, answers=["2=the project has no tests"])["status"], "ACCEPTED")
         told = remote_work.finish(self.store, "sort", ["orders-app"])["for_the_owner"]
         self.assertIn("The lead kept it: the project has no tests", "\n".join(told))
-        self.report("The diff has 9000 lines", without_diff="9000 lines, read in the pull request", sha=NEXT_SHA)
+        answer = self.report("The diff has 9000 lines", without_diff="9000 lines, read in the pull request", sha=NEXT_SHA)
+        self.assertEqual((answer["status"], answer["not_read"]), ("ACCEPTED", remote_report.NOT_READ))
         self.assertEqual(remote_report.owner_notes(self.store, "sort"),
                          ["orders-app: the change was not read here: 9000 lines, read in the pull request"])
         self.assertIn("the second look at", self.items()[0])
@@ -209,7 +212,7 @@ class ReportTests(RemoteWorkTestCase):
             self.report(printed, look=True)
         self.assertEqual(self.report("Nothing to change")["status"], "ACCEPTED")
         self.assertIn("the second look at", self.items()[0])
-        self.assertEqual(self.report("Nothing to change", look=True)["status"], "ACCEPTED")
+        self.assertEqual(self.report(LOOKED, look=True)["status"], "ACCEPTED")
         self.assertEqual(self.items(), [])
         self.assertIn(AGAIN, self.report("Done", sha=NEXT_SHA)["send"])
         self.report(self.diff(grown, TEST, {"orders/a.py": (None, "a = 1\n")}), sha=NEXT_SHA)
@@ -225,20 +228,102 @@ class ReportTests(RemoteWorkTestCase):
         self.report(self.diff(CHANGE))
         self.assertEqual(self.report("Nothing to change", look=True)["status"], "SEND_BACK")
         with self.assertRaisesRegex(ValueError, "NUMBER=REASON"):
-            self.report("Nothing to change", look=True, answers=["9=needed"])
-        self.assertEqual(self.report("Nothing to change", look=True, answers=["1=no tests here"])["status"], "ACCEPTED")
+            self.report(LOOKED, look=True, answers=["9=needed"])
+        self.assertEqual(self.report(LOOKED, look=True, answers=["1=no tests here"])["status"], "ACCEPTED")
         printed = self.diff(CHANGE)
         for options in ({"answers": ["1=no tests here"]}, {}):
-            self.assertEqual(self.report(printed, look=True, sha=NEXT_SHA, **options)["status"], "ACCEPTED")
+            self.assertEqual(self.report(LOOKED, printed, look=True, sha=NEXT_SHA, **options)["status"], "ACCEPTED")
         self.assertEqual(self.items(), [])
 
     def test_a_second_look_whose_diff_was_cut_is_still_the_second_look(self):
         grown = {"orders/list.py": (LIST, LIST + "\n".join(f"step_{number}()" for number in range(9)) + "\n")}
         self.report(self.diff(grown, TEST))
         cut = self.diff(grown, TEST).replace("+step_3()\n", "")
-        self.assertIn(AGAIN, self.report(cut, look=True, sha=NEXT_SHA)["send"])
-        self.assertEqual(self.report(cut, look=True, sha=NEXT_SHA, without_diff="the window cuts it")["status"], "ACCEPTED")
+        self.assertIn(AGAIN, self.report(LOOKED, cut, look=True, sha=NEXT_SHA)["send"])
+        whole = self.diff(grown, TEST, {"orders/a.md": (None, "Step 3: third\n")})
+        begun = "STEP 1: searched\nSTEP 2: needed\n"
+        answer = self.report(begun, whole, look=True, sha=NEXT_SHA, head=False)
+        self.assertEqual(answer["send"], AGAIN + "the full commit id " + NEXT_SHA
+                         + "; a line that starts with STEP 3; a line that starts with STEP 4.")
+        self.assertEqual(self.report(begun, whole, NEXT_SHA, "- Step 3: once\n - Step 4: committed", look=True, sha=NEXT_SHA, head=False)["status"], "ACCEPTED")
+        self.assertEqual(self.report(LOOKED, cut, look=True, sha=NEXT_SHA, without_diff="the window cuts it")["status"], "ACCEPTED")
         self.assertEqual(self.items(), [])
+
+    def test_an_interrupted_answer_is_no_second_look(self):
+        grown = {"orders/list.py": (LIST, LIST + "\n".join(f"step_{number}()" for number in range(9)) + "\n")}
+        self.report(self.diff(grown, TEST))
+        self.log.write_text("connection interrupted\n", encoding="utf-8")
+        answer = remote_report.accept(self.store, "sort", "orders-app", sha=SHA, log=str(self.log), look=True)
+        wanted = ["a line that starts with STEP " + str(number) for number in range(1, 5)]
+        self.assertEqual(answer["send"], AGAIN + "; ".join(["the full commit id " + SHA, *wanted]) + ".")
+        steps_in_code = "def job():\n" + "".join(f"    # Step {number}: old\n    do({number})\n" for number in range(1, 5))
+        printed = self.diff({"orders/job.py": (steps_in_code, steps_in_code.replace("do(2)", "done(2)"))}, TEST)
+        self.assertIn("STEP 4", self.report("I looked once more.", printed, look=True, sha=NEXT_SHA)["send"])
+        begun = "STEP 1: searched for steps, none\n**Step 2** - all needed\n"
+        self.assertEqual(self.report(begun, "diff --git a/list.md b/list.md\n+Step 3: third", look=True)["send"], AGAIN + "; ".join(wanted[2:]) + ".")
+        self.assertIn("the second look at", self.items()[0])
+        bare = "diff --git a/a/logo.png b/a/logo.png\nindex 1..2 100644\nBinary files a/a/logo.png and b/a/logo.png differ\n"
+        self.assertEqual(self.report(begun, bare, "- Step 3: nothing twice\n| Step 4 | nothing changed |", look=True)["status"], "ACCEPTED")
+        self.assertEqual(self.items(), [])
+
+    def test_a_cut_report_on_a_later_commit_keeps_the_checked_one_and_the_task_open(self):
+        printed, later = self.diff(CHANGE, TEST), self.diff(CHANGE, TEST, {"orders/a.py": (None, "a = 1\n")})
+        self.assertEqual(self.report(printed)["status"], "ACCEPTED")
+        self.assertEqual(self.report("The line works again")["status"], "ACCEPTED")
+        kept = read_record(self.store.db, remote_report.KIND, "sort")["payload"]
+        self.assertIn("diff --git", (self.base / kept["orders-app"]["log"]).read_text(encoding="utf-8"))
+        for _ in range(2):
+            answer = self.report(later[:later.index("diff --git a/tests")], sha=NEXT_SHA)
+            self.assertIn(f"waits for the report on {NEXT_SHA[:7]}, the one checked on {SHA[:7]} is kept", answer["next_action"])
+            self.assertEqual(read_record(self.store.db, remote_report.KIND, "sort")["payload"], kept)
+            self.assertIn(f"reported on {NEXT_SHA[:7]} was not checked or did not arrive whole", self.items()[0])
+        for _ in range(2):
+            self.assertEqual(self.report(later, sha=NEXT_SHA)["status"], "ACCEPTED")
+            self.assertEqual(self.items(), [])
+
+    def test_a_part_sent_again_takes_the_place_of_the_cut_one(self):
+        printed = self.diff({"orders/big.py": (None, "\n".join(f"step_{number}()" for number in range(40)) + "\n")}, TEST, CHANGE)
+        lines = printed.splitlines()
+        parts = [f"PART {number} of 3\n" + "\n".join([*lines[start:end], f"Part {number} of 3 complete."])
+                 for number, start, end in ((1, 0, 15), (2, 15, 30), (3, 30, None))]
+        for received in ((parts[0], parts[2]), (parts[0], parts[1][:90], parts[2]), (parts[0], parts[1][:90], parts[2], parts[1])):
+            answer = self.report(*received)
+            self.assertTrue(answer["send"].startswith(AGAIN + "the whole diff, or the part of it that is missing or was cut off"), answer)
+        self.assertIn("each part stands once, at the place of its number", self.report(*parts, *lines[-2:])["send"])
+        self.assertEqual(self.report(*parts)["status"], "ACCEPTED")
+
+    def test_a_part_at_the_wrong_place_is_not_read_as_another_file(self):
+        body = "".join(f"def test_{number}():\n    assert load({number})\n\n\n" for number in range(9))
+        lines = self.diff(CHANGE, {"tests/test_list.py": (body, body.replace("def test_0", "def test_00").replace(
+            "def test_8", "@unittest.skip('later')\ndef test_8"))}, {"web/list.css": (None, ".a {}\n")}).splitlines()
+        cuts = [0, [number for number, line in enumerate(lines) if line.startswith("@@")][2], next(
+            number for number, line in enumerate(lines) if line.startswith("diff --git a/web")), None]
+        parts = ["\n".join([f"PART {number} of 3", *lines[start:end]]) for number, (start, end) in enumerate(zip(cuts, cuts[1:]), 1)]
+        self.assertIn("each part stands once, at the place of its number", self.report(parts[0], parts[2], parts[1])["send"])
+        self.assertIn("Do not skip or switch off a test", self.report(*parts)["send"])
+
+    def test_a_diff_cut_at_any_line_is_put_together_again(self):
+        script = "".join(f"function step{number}() {{\n  if (a) {{\n    go({number});\n  }}\n}}\n\n" for number in range(9))
+        guide = "# Guide\n\n## Part 1 of 2\n\nText\n\n## Part 2 of 2\n"
+        lines = self.diff({"web/steps.js": (None, script), "docs/guide.md": (None, guide)}, TEST).splitlines()
+        self.assertEqual(self.report(*lines)["status"], "ACCEPTED")
+        for size in range(5, 60):
+            pieces = [lines[start:start + size] for start in range(0, len(lines), size)]
+            text = "\n".join("\n".join([f"PART {number} of {len(pieces)}", *piece, ""]) for number, piece in enumerate(pieces, 1))
+            self.assertIsNone(remote_report._missing(text, remote_report.read_diff(text)[0]), size)
+
+    def test_a_cut_part_sent_again_never_hides_the_end_of_the_diff(self):
+        body = "".join(f"def test_{number}():\n    assert load({number})\n" for number in range(9))
+        whole = self.diff(CHANGE, {"tests/test_list.py": (None, body + "@unittest.skip('later')\ndef test_last():\n    assert load()  # why\n")})
+        lines, wanted = whole.splitlines(), self.report(whole)["problems"]
+        self.assertEqual(len(wanted), 2)
+        for start in range(12, len(lines) - 6, 3):
+            for length in range(1, len(lines) - start, 2):
+                text = "\n".join([*lines[:start], *lines[start:start + length], "The rest again:", *lines[start:], "That was all."])
+                files = remote_report.read_diff(text)[0]
+                if not remote_report._missing(text, files):
+                    faults = remote_report._faults(files, load_patterns(self.store.repo), True)["problems"]
+                    self.assertEqual([f"{number}. {fault}" for number, fault in enumerate(faults, 1)], wanted, (start, length))
 
     def test_the_lead_learns_which_planned_file_the_change_leaves_out(self):
         task = self.tasks.snapshot("sort")
@@ -252,6 +337,8 @@ class ReportTests(RemoteWorkTestCase):
         self.report(self.diff(CHANGE, TEST))
         self.assertIn("failed or skipped tests", self.record("unit", "FAILED (failures=1)\nRan 7 tests in 0.1s\n")["problem"])
         self.assertIn("VERDICT", self.record("review", "Looks good\n")["problem"])
+        self.assertIn("leaves out the full commit id " + SHA + ", a line that starts with STEP 2, a line that starts with STEP 3, ",
+                      self.record("ac", f"VERDICT: PASS\nCommit {SHA[:8]}\nSTEP 1: the commit is there\n")["problem"])
         for word in ("FAIL", "BLOCKED"):
             self.assertIn("AC1 " + word, self.record("ac", f"VERDICT: PASS\nCommit {SHA}\nAC1 {word} list.py:3\n")["problem"])
         self.assertNotIn("problem", self.record("unit", "Ran 7 tests in 0.1s\n\nOK\n"))

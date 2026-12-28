@@ -373,6 +373,8 @@ def parser():
     recording.add_argument("--log", required=True, help="Log excerpt file that shows the observed result")
     recording.add_argument("--observed", required=True,
                            help="The observable result actually seen: HTTP status, outbound message, stored error or UI state")
+    recording.add_argument("--base", help="A new verdict on a completed task, for example its open pull request after new review rules: full "
+                           "id of the commit it was compared with. It is kept beside the acceptance")
     pushed = evidence_commands.add_parser("head", help="Record the pushed head of a repository that is not on this machine")
     pushed.add_argument("task_id")
     pushed.add_argument("--repository", required=True)
@@ -405,6 +407,8 @@ def parser():
     brief.add_argument("task_id")
     brief.add_argument("--role", required=True, choices=("investigate", "implement", "recheck", "ac", "review"))
     brief.add_argument("--repository", help="Needed when the task has several repositories on another machine")
+    brief.add_argument("--short", action="store_true", help="For a window where the text is typed and nothing can be copied out: the same "
+                       "steps in a few words, and no diff in the answer")
     items = task.add_parser("open-items", help="What keeps managed tasks from being done: recorded evidence and e2e clauses, "
                             "BLOCKED results, plan steps and, when the repositories are here, the gate")
     chosen = items.add_mutually_exclusive_group()
@@ -517,7 +521,7 @@ def _task_command(store, action, args):
                                     user_message_ref=args.user_message_ref)
         if args.evidence_action == "record":
             return obligations.record(store, args.task_id, args.evidence_id, clause_id=args.clause_id, result=args.result,
-                                      sha=args.sha, log=args.log, observed=args.observed)
+                                      sha=args.sha, log=args.log, observed=args.observed, base=args.base)
         if args.evidence_action == "report":
             from .remote_report import accept
             return accept(store, args.task_id, args.repository, sha=args.sha, log=args.log, look=args.look,
@@ -528,7 +532,7 @@ def _task_command(store, action, args):
                                    user_message_ref=args.user_message_ref, reason=args.reason)
     if action == "brief":
         from .remote_work import brief
-        return brief(store, args.task_id, args.role, args.repository)
+        return brief(store, args.task_id, args.role, args.repository, args.short)
     if action == "status":
         from .tasks import owner_notes
         from .usage import task_usage

@@ -897,6 +897,31 @@ class HookTests(unittest.TestCase):
         self.assertEqual(decision, 'deny')
         self.assertIn('default branch', reason)
 
+    def test_a_write_is_checked_in_a_project_folder_without_git_and_where_git_cannot_be_started(self):
+        folder = self.repo.root / 'coordinator'
+        folder.mkdir()
+        (folder / 'old.py').write_text('a = 1  # kept\n', encoding='utf-8')
+        (folder / 'old.js').write_text('/**\n * Adds two numbers.\n */\n', encoding='utf-8')
+        write = {'tool_name': 'Write', 'cwd': str(folder)}
+        cases = (('new.py', 'a = 1  # why\n', 'deny'), ('new.py', 'a = 1\n', None), ('old.py', 'a = 2  # kept\n', None),
+                 ('notes.md', '# Title\n', None), ('../scratch.py', 'a = 1  # why\n', None), ('moved.py', 'b = 1  # kept\n', 'warn'),
+                 ('new.py', 'b = 1  # kep\n', 'deny'), ('new.js', '/**\n * Loads the rows.\n */\n', 'deny'),
+                 ('new.js', '/**\n * Adds two numbers.\n */\n', 'warn'), ('new.py', 'a = (1,\n', 'warn'),
+                 ('old.py', 'a = 1  # kept\nb = 1  # kept\n', 'deny'), ('.git/hooks/check.py', 'a = 1  # why\n', None))
+        broken = self.repo.root / 'broken'
+        broken.mkdir()
+        (broken / 'git.exe').write_bytes(b'not a program')
+        (broken / 'git').write_bytes(b'not a program')
+        for hidden in ({}, {'PATH': os.path.dirname(sys.executable)}, {'PATH': str(broken)}):
+            for name, content, expected in cases:
+                with self.subTest(name=name, content=content, hidden=hidden.get('PATH')), patch.dict(os.environ, hidden):
+                    os.environ.pop('CLAUDE_PROJECT_DIR', None)
+                    self.assertEqual(guard({**write, 'tool_input': {'file_path': str(folder / name), 'content': content}})[0], expected)
+        with patch.dict(os.environ, {'PATH': os.path.dirname(sys.executable)}):
+            push = {'tool_name': 'Bash', 'cwd': str(folder)}
+            self.assertEqual(guard({**push, 'tool_input': {'command': 'ls'}})[0], None)
+            self.assertEqual(guard({**push, 'tool_input': {'command': 'git push'}})[0], 'deny')
+
     def test_files_the_rule_does_not_cover_are_left_alone_and_a_move_is_left_to_the_gate(self):
         write = {'tool_name': 'Write', 'cwd': str(self.repo.path)}
         outside = self.repo.root / 'scratch.py'

@@ -9,7 +9,7 @@ import uuid
 from . import workspace_state
 from .core import redact, test_counts
 from .findings import _excerpt
-from .framework import short
+from .framework import STAMP_FIELD, short, stamp
 from .inspection import OBJECT_ID, SOURCE_STATUS, safe_git, source_status
 from .native_paths import state_io
 from .profiles import evaluate_contract_profiles, is_recorded
@@ -28,6 +28,7 @@ GATE_REASON_LIMIT = 8
 WAITING_LIMIT = 3
 HELPER_LIMIT = 8
 RECORDS_KIND = "recorded_evidence"
+AGAIN_KIND = "judged_again"
 HEADS_KIND = "repository_heads"
 DISPOSITIONS_KIND = "evidence_dispositions"
 STEPS_KIND = "plan_steps"
@@ -60,9 +61,9 @@ def _binding(task, spec):
     return hash_value([spec, task["contract_hash"]] if spec["kind"] == "verdict" else spec)
 
 
-def _full_sha(sha):
+def _full_sha(sha, option="--sha"):
     if not isinstance(sha, str) or not OBJECT_ID.fullmatch(sha):
-        raise ValueError("--sha must be the full commit id, as `git rev-parse HEAD` prints it")
+        raise ValueError(option + " must be the full commit id, as `git rev-parse HEAD` prints it")
     return sha
 
 
@@ -125,12 +126,16 @@ def plan_steps(task):
     return [{"id": "S" + str(number), "text": str(step)} for number, step in enumerate(steps, 1)]
 
 
+def decoded(raw, errors="replace"):
+    return raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig", errors=errors)
+
+
 def read_log(log, limit=LOG_EXCERPT_LIMIT_BYTES):
     source = Path(log)
     raw = source.read_bytes() if source.stat().st_size <= limit else b""
     if not raw.strip():
         raise ValueError("--log must be a nonempty log excerpt of at most " + str(limit) + " bytes")
-    return raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig", errors="replace")
+    return decoded(raw)
 
 
 def keep_log(store, task_id, content):
@@ -143,12 +148,16 @@ def keep_log(store, task_id, content):
     return str(path)
 
 
-def record(store, task_id, evidence_id, *, result, sha, log, observed, clause_id=None):
+def record(store, task_id, evidence_id, *, result, sha, log, observed, clause_id=None, base=None):
     tasks = TaskService(store)
     task = tasks.snapshot(task_id)
-    if task["state"] in TERMINAL_STATES:
-        raise ValueError("A terminal task takes no new evidence")
     spec = _spec(tasks, task_id, evidence_id)
+    verdict = spec["kind"] == "verdict"
+    again = verdict and task["state"] == "COMPLETED"
+    if task["state"] in TERMINAL_STATES and not again:
+        raise ValueError("A terminal task takes no new evidence")
+    if again != (base is not None):
+        raise ValueError("--base is for a new verdict on a completed task, and only for it: the commit of the branch it was compared with")
     clauses = [clause["id"] for clause in spec.get("clauses", [])]
     if clauses and clause_id not in clauses:
         raise ValueError("E2E evidence " + evidence_id + " is recorded per clause: --clause " + " | ".join(clauses))
@@ -158,29 +167,49 @@ def record(store, task_id, evidence_id, *, result, sha, log, observed, clause_id
         raise ValueError("--result must be one of " + ", ".join(RESULTS))
     _full_sha(sha)
     text(observed, "observed result", limit=4000)
-    content = redact(read_log(log)).encode("utf-8")
-    if spec["kind"] == "verdict":
-        others = [key for key, other in (read_record(store.db, RECORDS_KIND, task_id)["payload"] or {}).items()
-                  if key != evidence_id and other.get("log_sha256") == hashlib.sha256(content).hexdigest()]
+    answer = redact(read_log(log))
+    content = answer.encode("utf-8")
+    if again:
+        _full_sha(base, "--base")
+        judged = (read_record(store.db, HEADS_KIND, task_id)["payload"] or {}).get(spec["repository"], {}).get("sha")
+        if sha != judged:
+            raise ValueError("A completed task is judged again only at its own commit " + str(judged)
+                             + "; a later commit needs a task of its own")
+    if verdict:
+        others = [key for key, other in [*(read_record(store.db, RECORDS_KIND, task_id)["payload"] or {}).items(),
+                                         *((row["evidence_id"], row) for row in judged_again(store, task_id))]
+                  if (again or key != evidence_id) and other.get("log_sha256") == hashlib.sha256(content).hexdigest()]
         if others:
             raise ValueError("This report is already recorded as " + ", ".join(others)
                              + "; each verdict comes from its own separate session")
     entry = {"evidence_id": evidence_id, "clause_id": clause_id, "result": result, "sha": sha,
              "repository": spec["repository"], "observed": observed, "log": keep_log(store, task_id, content),
              "log_sha256": hashlib.sha256(content).hexdigest(), "spec_sha256": _binding(task, spec), "recorded": now()}
+    if verdict and result == "PASS" and not is_local(store, spec["repository"]):
+        from .remote_work import left_out
+        here = {row["id"] for row in tasks.execution_plan(task_id)["checks"] if row.get("repository") == spec["repository"]}
+        criteria = [row["id"] for row in task["contract"]["acceptance"] if spec["role"] == "ac" and here & set(row["evidence_ids"])]
+        entry["left_out"] = left_out(spec["role"], answer, sha, criteria)
+    if again:
+        entry.update(base=base, **{STAMP_FIELD: stamp()})
     entry["record_sha256"] = hash_value(entry)
+    kind = AGAIN_KIND if again else RECORDS_KIND
     with transaction(store.db) as db:
-        old = read_record(db, RECORDS_KIND, task_id)
-        payload = {**(old["payload"] or {}), _key(evidence_id, clause_id): entry}
-        write_record(db, RECORDS_KIND, task_id, payload, expected_revision=old["revision"])
-        append_event(db, task_id + ":" + RECORDS_KIND + ":" + entry["record_sha256"], RECORDS_KIND, task_id, entry)
+        old = read_record(db, kind, task_id)
+        payload = {**(old["payload"] or {}), entry["record_sha256"] if again else _key(evidence_id, clause_id): entry}
+        write_record(db, kind, task_id, payload, expected_revision=old["revision"])
+        append_event(db, task_id + ":" + kind + ":" + entry["record_sha256"], kind, task_id, entry)
     problem = _log_problem(spec, entry, _criteria(task, payload, read_record(store.db, DISPOSITIONS_KIND, task_id)["payload"] or {}))
     return {**entry, "problem": problem[1]} if problem else entry
 
 
+def judged_again(store, task_id):
+    return sorted((read_record(store.db, AGAIN_KIND, task_id)["payload"] or {}).values(), key=lambda entry: entry["recorded"])
+
+
 def head(store, task_id, repository, sha):
     tasks = TaskService(store)
-    tasks.snapshot(task_id)
+    closed = tasks.snapshot(task_id)["state"] in TERMINAL_STATES
     named = sorted({spec["repository"] for spec in _recorded_specs(tasks.execution_plan(task_id)["checks"])})
     if repository not in named:
         raise ValueError("No recorded evidence of this task runs in repository " + str(repository)
@@ -193,6 +222,8 @@ def head(store, task_id, repository, sha):
         current = (old["payload"] or {}).get(repository)
         if current and current["sha"] == sha:
             return {"repository": repository, **current}
+        if closed:
+            raise ValueError("A closed task keeps the commit it was judged at; a later commit needs a task of its own")
         write_record(db, HEADS_KIND, task_id, {**(old["payload"] or {}), repository: entry},
                      expected_revision=old["revision"])
     return {"repository": repository, **entry}
@@ -267,6 +298,12 @@ def step(store, task_id, step_id, status, *, note=None, user_message_ref=None):
     return {"step": step_id, "text": steps[step_id]["text"], **entry}
 
 
+def results_of(name, answer, between=r".*?\b"):
+    return [(found[1], found[0].strip()) for found in re.finditer(
+        r"(?m)^[^\w\n]*(?:\d+[^\w\n]+)?(?:(?i:criterion)[^\w\n]+)?" + re.escape(name) + r"(?!\w)" + between
+        + r"(PASS|FAIL|BLOCKED)(?:E[DS]|S|URE)?\b.*$", answer)]
+
+
 def _log_problem(spec, entry, criteria):
     try:
         raw = state_io(Path(entry["log"])).read_bytes()
@@ -278,12 +315,15 @@ def _log_problem(spec, entry, criteria):
         return "BLOCKED", (entry["result"] + " recorded, but its log has no line `VERDICT: " + entry["result"]
                            + "` followed by the commit it judged, or states another verdict as well")
     if spec["kind"] == "verdict" and entry["result"] == "PASS":
-        against = next((line.strip() for line in raw.decode("utf-8", errors="replace").splitlines()
-                        for name, waived in criteria.items()
-                        if re.match(r"\W*" + re.escape(name) + r"\b\W*(?:is\W+)?"
-                                    + (r"FAIL" if waived else r"(?:FAIL|BLOCKED)"), line)), None)
+        log = raw.decode("utf-8", errors="replace")
+        against = next((line for name, waived in criteria.items() for result, line in results_of(name, log)
+                        if result == "FAIL" or result == "BLOCKED" and not waived), None)
         if against:
-            return "BLOCKED", "PASS recorded, but its log says: " + against[:200]
+            return "BLOCKED", ("PASS recorded, but its log says: " + against[:200]
+                               + " (what the base shows is told in words, without FAIL)")
+        if entry.get("left_out"):
+            return "BLOCKED", ("PASS recorded, but the answer leaves out " + ", ".join(entry["left_out"])
+                               + ": ask that chat for a complete new answer")
     if spec["kind"] != "test" or entry["result"] != "PASS":
         return None
     counts = test_counts(raw.decode("utf-8", errors="replace"), spec.get("parser"))

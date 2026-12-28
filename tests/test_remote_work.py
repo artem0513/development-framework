@@ -20,6 +20,7 @@ from ase.journal import Journal
 from ase.native_paths import native_path
 from ase.profiles import validate_evidence_spec
 from ase.review.hunks import CATEGORIES
+from ase.state import read_record
 from ase.store import Store
 from ase.tasks import TaskService, status_next_action
 from ase.workflow import WorkflowController
@@ -58,8 +59,12 @@ def intent(**requirement):
                       "consumers": {"query": ["order_rows"], "places": places}, "unverified": []}}
 
 
+def steps(count):
+    return "".join(f"STEP {number}: ran it, as expected\n" for number in range(1, count + 1))
+
+
 def verdict_log(result, sha=SHA):
-    return f"VERDICT: {result}\nCommit {sha}\nAC1 orders/list.py:12 sorts by the date\n"
+    return f"VERDICT: {result}\nCommit {sha}\n" + steps(8) + f"AC1 {result} orders/list.py:12 sorts by the date\n"
 
 
 class RemoteWorkTestCase(unittest.TestCase):
@@ -118,9 +123,9 @@ class RemoteWorkTestCase(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "Start")
 
-    def record(self, evidence_id, text, result="PASS", sha=SHA):
+    def record(self, evidence_id, text, result="PASS", sha=SHA, base=None):
         self.log.write_text(text, encoding="utf-8")
-        return obligations.record(self.store, "sort", evidence_id, result=result, sha=sha, log=self.log, observed="seen")
+        return obligations.record(self.store, "sort", evidence_id, result=result, sha=sha, log=self.log, observed="seen", base=base)
 
     def reported(self, sha=SHA, repository="orders-app"):
         self.log.write_text("Commit " + sha + "\n1 file changed, 1 insertion(+), 1 deletion(-)\ndiff --git a/tests/test_list.py b/tests/test_list.py\n@@ -1 +1 @@\n-old\n+new\n",
@@ -251,6 +256,34 @@ class GateTests(RemoteWorkTestCase):
             task = self.tasks.transition("sort", state, expected_revision=task["revision"], reason="Next")
         return task
 
+    def test_a_completed_task_is_judged_again_beside_its_acceptance(self):
+        self.approved()
+        self.done_there()
+        with self.assertRaisesRegex(ValueError, "only for it"):
+            self.record("review", verdict_log("PASS"), base=NEXT_SHA)
+        self.finish_task()
+        kept = read_record(self.store.db, obligations.RECORDS_KIND, "sort")["payload"]
+        found = verdict_log("FAIL") + "P2 orders/list.py:12 drops orders without a date\n"
+        for options, message in (({}, "--base"), ({"base": "main"}, "--base must be the full commit id"), ({"base": SHA, "sha": NEXT_SHA}, "task of its own")):
+            with self.subTest(options), self.assertRaisesRegex(ValueError, message):
+                self.record("review", found, "FAIL", **options)
+        for evidence_id, text in (("unit", UNIT_LOG), ("review", verdict_log("PASS") + REVIEWED)):
+            with self.subTest(evidence_id), self.assertRaisesRegex(ValueError, "no new evidence|--base|already recorded"):
+                self.record(evidence_id, text, base=NEXT_SHA)
+        with self.assertRaisesRegex(ValueError, "closed task keeps the commit"):
+            obligations.head(self.store, "sort", "orders-app", NEXT_SHA)
+        self.assertIn("ACCEPTANCE", remote_work.brief(self.store, "sort", "ac")["text"])
+        self.record("review", found, "FAIL", base=NEXT_SHA)
+        self.assertIn("leaves out", self.record("ac", f"VERDICT: PASS\nCommit {SHA}\nAC1 seen\n", base=NEXT_SHA)["problem"])
+        with self.assertRaisesRegex(ValueError, "already recorded"):
+            self.record("review", found, "FAIL", base=NEXT_SHA)
+        gate = self.gate()
+        self.assertEqual([(row["evidence_id"], row["result"], row["base"]) for row in gate["judged_again"]],
+                         [("review", "FAIL", NEXT_SHA), ("ac", "PASS", NEXT_SHA)])
+        self.assertIn("policy_file_sha256", gate["judged_again"][0]["framework"])
+        self.assertEqual((gate["status"], self.tasks.snapshot("sort")["state"]), (remote_work.RECORDED, "COMPLETED"))
+        self.assertEqual(read_record(self.store.db, obligations.RECORDS_KIND, "sort")["payload"], kept)
+
     def test_an_open_result_keeps_the_task_from_completing(self):
         self.approved()
         self.done_there()
@@ -277,8 +310,52 @@ class GateTests(RemoteWorkTestCase):
             self.record("ac", text)
             with self.subTest(text=text):
                 self.assertIn("no line `VERDICT: PASS` followed by the commit it judged", "\n".join(self.gate()["reasons"]))
-        self.record("ac", f"**Verdict: PASS**\nCommit {SHA[:10]}\n")
+        short = f"**Verdict: PASS**\nCommit {SHA[:10]}\n"
+        self.record("ac", short)
+        self.assertIn("evidence ac: PASS recorded, but the answer leaves out the full commit id", "\n".join(self.gate()["reasons"]))
+        with mock.patch.object(remote_work, "left_out", return_value=[]):
+            self.record("ac", short)
         self.assertEqual(self.gate()["status"], remote_work.RECORDED)
+
+    def test_a_criterion_that_failed_or_is_blocked_is_found_wherever_the_line_names_it(self):
+        self.approved()
+        self.done_there()
+        for row in ("| 1 | AC1 | BLOCKED, needs a login |", "6. AC1: BLOCKED - needs a login", "Criterion AC1: FAIL, no message", "- **AC1** FAILED",
+                    "AC1: FAILS without a date, PASS for all others", "AC1 is FAILURE"):
+            with self.subTest(row):
+                self.assertIn("its log says", self.record("ac", f"VERDICT: PASS\n{SHA}\n{steps(5)}{row}\n")["problem"])
+        for row in ("AC1: PASS, newest first on desktop\nAC1 on the phone: FAIL, not sorted", "AC1: PASS\n| AC1 | newest first | FAIL |"):
+            with self.subTest(row):
+                self.assertIn("its log says", self.record("ac", f"VERDICT: PASS\n{SHA}\n{steps(5)}{row}\n")["problem"])
+        for row in ("AC1 newest first, seen, PASS", "The test for AC1 PASSED", "AC1: PASSWORD page seen"):
+            with self.subTest(row):
+                self.assertIn("a line that starts with AC1 and then PASS", self.record("ac", f"VERDICT: PASS\n{SHA}\n{steps(5)}{row}\n")["problem"])
+        for role, row in (("ac", "AC1: PASS here, the base would FAIL"), ("ac", "| 1 | AC1 | PASS |"),
+                          ("review", "STEP 5: undid the sort: the test for AC1 FAILED, as it must")):
+            with self.subTest(row):
+                self.assertNotIn("problem", self.record(role, f"VERDICT: PASS\n{SHA}\n{steps(8)}{row}\n"))
+
+    def test_a_verdict_on_code_here_needs_no_steps_of_a_brief(self):
+        value = contract()
+        value["evidence"] += [{"id": "here", "kind": "test", "argv": ["python", "-V"]}, {**verdict("review", "."), "id": "own"}]
+        value["acceptance"][0]["evidence_ids"] += ["here", "own"]
+        self.approved(value)
+        self.assertNotIn("left_out", self.record("own", f"VERDICT: PASS\n{SHA}\nNo finding\n"))
+
+    def test_an_answer_counts_by_its_step_lines_and_not_by_other_numbers(self):
+        criteria, told = ["AC-1", "AC-10"], f"VERDICT: PASS\n{SHA}\n"
+        for line in ("STEP {}: ran it", "**Step {} (search):** none", "### Step {}", "- STEP {} done, 3 OK", "| Step {} | ran it |", "step {}\tran it"):
+            for named in ("AC-1 PASS\nAC-10 PASS", "5. AC-1: PASS - opened it\n| 1 | AC-10 | BLOCKED |", "- **AC-1**: PASSED\nCriterion AC-10 is PASS"):
+                with self.subTest(line=line, named=named):
+                    answer = told + "\n".join(line.format(number) for number in range(1, 6)) + "\n" + named
+                    self.assertEqual(remote_work.left_out("ac", answer, SHA, criteria), [])
+                    self.assertEqual(remote_work.left_out("ac", answer.replace("\n", "\r\n"), SHA, criteria), [])
+        others = "".join(f"{number}. P3 a remark\nGroup {number}: 5 OK\n" for number in range(1, 6))
+        self.assertEqual(remote_work.left_out("ac", told + others + "AC-10 PASS\nAC-1 a password, not looked at", SHA, criteria),
+                         [*(f"a line that starts with STEP {number}" for number in range(1, 6)), "a line that starts with AC-1 and then PASS, FAIL or BLOCKED"])
+        self.approved()
+        text = remote_work.brief(self.store, "sort", "recheck")["text"]
+        self.assertEqual(len(remote_work.left_out("recheck", text + "\nconnection interrupted", SHA)), 5)
 
     def test_a_verdict_belongs_to_the_requirements_it_judged(self):
         self.approved()
@@ -1040,6 +1117,54 @@ class BriefTests(RemoteWorkTestCase):
         self.assertIn("The number of orders on a page", kept)
         self.assertNotIn(CATEGORIES["shared_files"], kept)
 
+    def test_each_role_has_its_own_title_and_work_and_the_notes_on_that_machine(self):
+        self.approved()
+        notes = self.repo / remote_work.NOTES_FILE
+        notes.parent.mkdir(exist_ok=True)
+        notes.write_text("Checkout C:/work/orders, base main, `run-tests --offline`\n", encoding="utf-8")
+        texts = {role: remote_work.brief(self.store, "sort", role)["text"] for role in remote_work.ROLES}
+        self.assertEqual({text.partition(":")[0] for text in texts.values()}, set(remote_work.TITLES.values()))
+        for role, text in texts.items():
+            with self.subTest(role=role):
+                self.assertTrue(text.partition("\n")[0].endswith(": task sort, repository orders-app"))
+                self.assertIn("ON THIS MACHINE\nCheckout C:/work/orders", text)
+        for role in ("ac", "review"):
+            self.assertIn("already on the server is the lead's matter and no finding", texts[role])
+            self.assertIn("starts with STEP and its number", texts[role])
+        self.assertIn("a new test must fail", texts["review"])
+        self.assertNotIn("a new test must fail", texts["ac"])
+        self.assertIn("leave that out", texts["ac"])
+        notes.write_text("Checkout D:/orders", encoding="utf-16")
+        self.assertIn("Checkout D:/orders", remote_work.brief(self.store, "sort", "ac")["text"])
+        notes.write_text("a" * 5000, encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "at most 4096 bytes"):
+            remote_work.brief(self.store, "sort", "ac")
+
+    def test_the_short_brief_has_the_same_steps_in_a_fraction_of_the_text(self):
+        self.approved(contract(intent=intent(changes=["shared_files"], in_place=IN_PLACE), assumptions=["Equal dates: the higher number first"]))
+        plain = contract(assumptions=["Equal dates: the higher number first"])
+        self.assertIn("Agreed: Equal dates", "\n".join(remote_work._requirements({"contract": plain})))
+        for role in remote_work.ROLES:
+            whole, short = (remote_work.brief(self.store, "sort", role, short=choice) for choice in (False, True))
+            with self.subTest(role=role):
+                self.assertTrue(short["ascii"])
+                self.assertEqual(_mentions(short["text"]), [])
+                self.assertLess(short["characters"], 1500)
+                self.assertEqual(short["text"].partition("\n")[0], whole["text"].partition("\n")[0])
+                self.assertEqual(len(remote_work.SHORT_STEPS.get(role, ())), len(remote_work.STEPS.get(role, ())))
+                self.assertEqual("R1: The newest order is first" in short["text"], role != "recheck")
+                self.assertEqual("AC1: The newest order is the first row" in short["text"], role in ("implement", "ac", "review"))
+                self.assertNotIn(IN_PLACE, short["text"])
+                for text in (whole["text"], short["text"]):
+                    self.assertEqual("Agreed: Equal dates: the higher number first" in text, role != "recheck")
+                    self.assertEqual("test that the plan names stays" in text or "keep each test the plan names" in text, role == "recheck")
+        self.assertLess(remote_work.brief(self.store, "sort", "review", short=True)["characters"] * 2, whole["characters"])
+        text = remote_work.brief(self.store, "sort", "implement", short=True)["text"]
+        self.assertIn("R1: The newest order is first (agreed: may change shared files)", text)
+        self.assertIn("CHECKS: unit", text)
+        self.assertIn("S1: Sort the list where it is loaded", text)
+        self.assertIn("Not the diff.", text)
+
     def test_a_judge_is_sent_to_the_recorded_commit(self):
         self.approved()
         obligations.head(self.store, "sort", "orders-app", SHA)
@@ -1147,6 +1272,7 @@ class CliTests(RemoteWorkTestCase):
     def test_the_whole_way_from_the_brief_to_the_recorded_gate(self):
         self.approved()
         self.assertIn("RUN AFTER THE COMMIT", self.cli("task", "brief", "sort", "--role", "implement")["text"])
+        self.assertIn("Read only. Judge", self.cli("task", "brief", "sort", "--role", "review", "--short")["text"])
         self.assertEqual(self.cli("task", "gate", "sort", code=3)["status"], "BLOCKED")
         self.done_there()
         self.assertEqual(self.cli("task", "gate", "sort")["status"], remote_work.RECORDED)

@@ -9,6 +9,7 @@ can still bypass any local hook; server-side branch protection is the real enfor
 import argparse
 import fnmatch
 import functools
+import itertools
 import json
 import os
 import re
@@ -63,6 +64,8 @@ PLAIN_ADDS = re.compile(PLAIN_START + '(?:' + PLAIN_GIT + r'add(?:[ \t]+(?:-A|--
                         + r'))+[ \t]*(?:&&|;|\r?\n)\s*)+(?=' + PLAIN_GIT + r'commit\b)')
 RUN_INSIDE = 'run git {} as its own command from inside the repository (on Windows write its folder as C:/...).'
 MOVE_SOURCES = 20
+MOVE_FOLDERS = 300
+MOVE_BYTES = 1024 * 1024
 COMMIT_VALUES = {'-m', '--message', '-F', '--file', '-C', '--reuse-message', '-c', '--reedit-message', '--author',
                  '--date', '-t', '--template', '--fixup', '--squash', '--cleanup', '--trailer', '--pathspec-from-file'}
 
@@ -702,18 +705,37 @@ def _patch_writes(event):
             yield {'tool_name': 'Write', 'tool_input': {'file_path': path, 'content': text, **before}}
 
 
-def _moving(repo, comments, relative, text, violations):
+def _committed(repo, probe):
+    listed = subprocess.run(['git', '-C', repo, 'grep', '-l', '-F', '-e', probe, 'HEAD', '--'], capture_output=True)
+    for name in listed.stdout.decode('utf-8', 'replace').splitlines()[:MOVE_SOURCES]:
+        name = name.split(':', 1)[-1]
+        yield name, subprocess.run(['git', '-C', repo, 'show', 'HEAD:' + name], capture_output=True).stdout
+
+
+def _on_disk(project, comments, probe):
+    for folder, folders, files in itertools.islice(os.walk(project), MOVE_FOLDERS):
+        folders[:] = [name for name in folders if not name.startswith('.') and name != 'node_modules']
+        for path in (os.path.join(folder, name) for name in files if comments.language(name) or '.' not in name):
+            try:
+                with open(path, 'rb') as stream:
+                    content = stream.read(MOVE_BYTES)
+            except OSError:
+                continue
+            if probe.encode('utf-8') in content:
+                yield os.path.relpath(path, project).replace(os.sep, '/'), content
+
+
+def _moving(sources, comments, relative, text, violations):
+    if not violations:
+        return []
     whole = {(row[0], row[5].splitlines()[0][:200]): row[5] for row in comments.comments(relative, text)}
     moving = []
     for violation in violations:
         body = whole.get((violation['line'], violation['text']), violation['text'])
         probe = max((line.strip() for line in body.splitlines()), key=len)
-        listed = subprocess.run(['git', '-C', repo, 'grep', '-l', '-F', '-e', probe, 'HEAD', '--'], capture_output=True)
-        for name in listed.stdout.decode('utf-8', 'replace').splitlines()[:MOVE_SOURCES]:
-            name = name.split(':', 1)[-1]
-            shown = subprocess.run(['git', '-C', repo, 'show', 'HEAD:' + name], capture_output=True)
+        for name, content in sources(probe):
             try:
-                rows = comments.comments(name, shown.stdout.decode('utf-8-sig')) if name != relative else []
+                rows = comments.comments(name, content.decode('utf-8-sig')) if name != relative else []
             except (UnicodeError, comments.Unchecked):
                 continue
             if any(row[5].split() == body.split() for row in rows):
@@ -722,7 +744,7 @@ def _moving(repo, comments, relative, text, violations):
     return moving
 
 
-def _write(event, framework, ci_base=None):
+def _write(event, framework, ci_base=None, cwd='.'):
     tool, data = event.get('tool_name'), event.get('tool_input') or {}
     try:
         ci_check, comments = _rules(framework)
@@ -742,9 +764,21 @@ def _write(event, framework, ci_base=None):
         folder = os.path.dirname(os.path.abspath(path))
         while not os.path.isdir(folder) and os.path.dirname(folder) != folder:
             folder = os.path.dirname(folder)
-        repo = _top(folder)
+        try:
+            repo = _top(folder)
+        except OSError:
+            repo = None
         if repo is None:
-            return None
+            project, target = (os.path.realpath(place) for place in (os.environ.get('CLAUDE_PROJECT_DIR') or cwd, named))
+            if not os.path.normcase(target).startswith(os.path.normcase(os.path.join(project, ''))):
+                return None
+            from ase.review.hunks import load_patterns
+            relative = os.path.relpath(target, project).replace(os.sep, '/')
+            if '.git' in relative.split('/'):
+                return None
+            found, limits = comments.added([(relative, current, text)], load_patterns(project))
+            moving = _moving(functools.partial(_on_disk, project, comments), comments, relative, text, found)
+            return _verdict(comments, [row for row in found if row not in moving], limits, 'this ' + tool, moving)
         relative = os.path.relpath(os.path.abspath(named), repo).replace(os.sep, '/')
 
         def base():
@@ -754,7 +788,7 @@ def _write(event, framework, ci_base=None):
                 return [], {}
         files, patterns = [(relative, current, text)], ci_check.comment_patterns(repo, 'HEAD')
         step, limits = comments.added(files, patterns)
-        moving = _moving(repo, comments, relative, text, step)
+        moving = _moving(functools.partial(_committed, repo), comments, relative, text, step)
         violations = [row for row in comments.added(files, patterns, base)[0] if row not in moving] if step else []
     except Exception as error:
         return 'deny', ('The no-new-comments check could not run before this write (' + type(error).__name__ + ': '
@@ -779,7 +813,7 @@ def main(argv=None):
         return 0
     if event.get('tool_name') in {*WRITE_TOOLS, CODEX_PATCH_TOOL} and args.framework and args.comments:
         writes = _patch_writes(event) if event['tool_name'] == CODEX_PATCH_TOOL else [event]
-        decisions = [found for write in writes if (found := _write(write, args.framework, args.ci_base))]
+        decisions = [found for write in writes if (found := _write(write, args.framework, args.ci_base, event.get('cwd') or '.'))]
         decisions = [found for found in decisions if found[0] == 'deny'] or decisions
         return _emit((decisions[0][0], '\n'.join(message for _, message in decisions))) if decisions else 0
     if 'toolName' in event:

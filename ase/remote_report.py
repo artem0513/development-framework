@@ -17,8 +17,10 @@ REPORT_LIMIT_BYTES = 1024 * 1024
 SMALLEST_LOOK = 8
 WHOLE_DIFF = ("the total of the whole change once, as `git diff --shortstat <branch it will merge into>...HEAD` prints it, then the "
               "diff as `git -c core.quotepath=off diff --no-ext-diff --no-textconv --no-color <branch it will merge into>...HEAD` prints "
-              "it, a long one in several messages")
-AGAIN = "Change nothing and make no commit. Send the report again"
+              "it, a long one in several messages, each starting with a line like PART 2 of 5")
+NOT_READ = "nothing of the change was read here: added comments, lost or weakened tests and keys are found only by the review there"
+AGAIN = "Change nothing and make no commit. Send again: "
+PART_LINE = re.compile(r"(?im)^(?![+\- ])[^\w\n]*part (\d+) of \d+\b")
 FILE_LINE = re.compile(r'(\s*)diff --git (.+)')
 HUNK_LINE = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 TOTAL = re.compile(r"(\d+) files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?")
@@ -34,17 +36,18 @@ def _path(names):
 
 
 def _read(report, blanks):
-    files, row, indent, old, new = {}, None, "", 0, 0
+    files, said, row, indent, old, new = {}, [], None, "", 0, 0
     for line in report.split("\n"):
         line = line.rstrip("\r").removeprefix(indent)
         found = FILE_LINE.fullmatch(line)
         hunk = HUNK_LINE.match(line)
         if found and not (found[1] and (old > 0 or new > 0)):
             indent += found[1]
-            row = files[_path(found[2].strip())] = {"hunks": [], "added": [], "removed": [], "new": False, "deleted": False, "from": None}
+            row = files[_path(found[2].strip())] = {"hunks": [], "added": [], "removed": [], "new": False, "deleted": False,
+                                                       "from": None, "twice": False}
             old = new = 0
         elif not row:
-            continue
+            said.append(line)
         elif hunk:
             old, new = (int(count) if count else 1 for count in hunk.groups())
             row["hunks"].append(([], []))
@@ -52,6 +55,7 @@ def _read(report, blanks):
             row["new"] |= line.startswith("new file mode")
             row["deleted"] |= line.startswith("deleted file mode")
             row["from"] = line.removeprefix("rename from ") if line.startswith("rename from ") else row["from"]
+            said.append(line)
         elif line[:1] in ("+", "-", " ") and (old > 0 or new > 0) or blanks and not line and old > 0:
             sign, content = line[:1] or " ", line[1:]
             before, after = row["hunks"][-1]
@@ -63,17 +67,24 @@ def _read(report, blanks):
                 after.append(content)
             if sign != " ":
                 row["added" if sign == "+" else "removed"].append(content)
-    return files
+        elif line.startswith("+"):
+            row["twice"] = True
+        else:
+            said.append(line)
+    return files, "\n".join(said)
 
 
 def read_diff(report):
     readings = [_read(report, blanks) for blanks in (False, True)]
-    return next((files for files in readings if not _missing(report, files)), readings[0])
+    return next((reading for reading in readings if not _missing(report, reading[0])), readings[0])
 
 
 def _missing(report, files):
     totals = [tuple(int(count or 0) for count in found.groups()) for found in TOTAL.finditer(report)]
     read = (len(files), *(sum(len(row[side]) for row in files.values()) for side in ("added", "removed")))
+    parts = list(map(int, PART_LINE.findall(report)))
+    if parts != sorted(parts) or any(row["twice"] for row in files.values()):
+        return "each part stands once, at the place of its number: a part sent again replaces the cut one"
     if files and read in totals:
         return None
     if files and totals:
@@ -137,10 +148,13 @@ def _answered(problems, answers):
 
 def refuse_closed(task):
     if task["state"] in TERMINAL_STATES:
-        raise ValueError("Task " + task["task_id"] + " is " + task["state"] + "; a later commit needs a task of its own")
+        raise ValueError("Task " + task["task_id"] + " is " + task["state"] + "; a later commit needs a task of its own" + (
+            ". Its open pull request is judged again with `ase task brief " + task["task_id"] + " --role ac` or `review` and `ase task "
+            "evidence record --base`" if task["state"] == "COMPLETED" else ""))
 
 
 def accept(store, task_id, repository, *, sha, log, look=False, without_diff=None, answers=()):
+    from .remote_work import left_out
     tasks = TaskService(store)
     task = tasks.snapshot(task_id)
     refuse_closed(task)
@@ -156,28 +170,32 @@ def accept(store, task_id, repository, *, sha, log, look=False, without_diff=Non
         raise ValueError("--look takes the answer to the brief --role recheck; " + (
             "this is the report that was checked before it" if old else "check the report on the change first, without --look"))
     head(store, task_id, repository, sha)
-    files, same = read_diff(report), bool(old) and old["sha"] == sha
+    (files, said), same = read_diff(report), bool(old) and old["sha"] == sha
     lost = _missing(report, files)
-    again = [] if same and lost else [
-        *([] if sha in report else ["the full id of the commit, the lead was given " + sha]),
-        *(["the whole diff: " + WHOLE_DIFF + " (" + lost + ")"] if lost and not without_diff else [])]
+    again = left_out("recheck" if look else None, said, sha)
+    if lost and not same and not without_diff:
+        again.append("the whole diff, or the part of it that is missing or was cut off: " + WHOLE_DIFF + " (" + lost + ")")
     answer = {"repository": repository, "sha": sha}
     if again:
-        return {**answer, "status": "SEND_BACK", "send": AGAIN + " with " + " and ".join(again) + ".",
-                "next_action": "nothing was recorded; a diff the window cannot carry stays out with --without-diff REASON"}
+        return {**answer, "status": "SEND_BACK", "send": AGAIN + "; ".join(again) + ".",
+                "next_action": "put what comes into the same file, a part of the diff at the place of its number, and check it. "
+                               "Until then the task waits for the report on " + short(sha)
+                               + (", the one checked on " + short(old["sha"]) + " is kept" if old and not same else "") + "; a diff the window cannot carry stays out with --without-diff REASON"}
     faults = _faults(files, load_patterns(store.repo), not lost)
     if same and lost:
-        entry = {**old, **{kind: list(dict.fromkeys(old[kind] + rows)) for kind, rows in faults.items()}, "looked": look or old["looked"]}
+        entry = {**old, **{kind: list(dict.fromkeys(old[kind] + rows)) for kind, rows in faults.items()}}
     else:
         code = [hashlib.sha256(line.strip().encode("utf-8")).hexdigest()[:8] for name, row in files.items()
                 if not name.lower().endswith(NOT_CODE) for line in row["added"] if line.strip()]
         fresh = sum((Counter(code) - Counter(old["code"] if old and old["looked"] else [])).values())
-        entry = {**faults, "sha": sha, "code": code, "looked": look or not lost and fresh < SMALLEST_LOOK,
+        entry = {**faults, "sha": sha, "code": code, "looked": not lost and fresh < SMALLEST_LOOK,
                  "without_diff": without_diff if lost else None, "report_sha256": digest}
         if not lost and len(names) == 1:
             answer["named_in_the_plan_but_not_changed"] = _untouched(task, files)
-    entry.update(accepted={**(old["accepted"] if same else {}), **_answered(entry["problems"], answers)},
-                 log=keep_log(store, task_id, redact(report).encode("utf-8")), recorded=now())
+    entry.update(accepted={**(old["accepted"] if same else {}), **_answered(entry["problems"], answers)}, recorded=now())
+    if look or not (same and lost):
+        entry["look_log" if look else "log"] = keep_log(store, task_id, redact(report).encode("utf-8"))
+    entry["looked"] |= look
     with transaction(store.db) as db:
         saved = read_record(db, KIND, task_id)
         write_record(db, KIND, task_id, {**(saved["payload"] or {}), repository: entry}, expected_revision=saved["revision"])
@@ -188,6 +206,8 @@ def accept(store, task_id, repository, *, sha, log, look=False, without_diff=Non
                           + "\nThen commit, run the checks again at that commit and report as before.")
     elif not entry["looked"]:
         answer["next_action"] = _look_action(task_id, repository)
+    if entry["without_diff"]:
+        answer["not_read"] = NOT_READ
     return answer
 
 
@@ -198,7 +218,8 @@ def _open(entry):
 
 def _look_action(task_id, repository):
     return ("hand `ase task brief " + task_id + " --role recheck --repository " + repository + "` to the chat that wrote the code and "
-            "check its answer with `ase task evidence report " + task_id + " --repository " + repository + " --look`")
+            "check its answer with `ase task evidence report " + task_id + " --repository " + repository + " --sha <full commit> --log FILE "
+            "--look`")
 
 
 def report_items(store, task_id, names):
@@ -209,7 +230,7 @@ def report_items(store, task_id, names):
         item = {"kind": "report", "id": name, "status": "MISSING"}
         if not entry or entry["sha"] != sha:
             yield {**item, "problem": "what the assistant there reported on " + (short(sha) if sha else "its commit")
-                   + " was not checked: `ase task evidence report " + task_id + " --repository " + name + "`"}
+                   + " was not checked or did not arrive whole: `ase task evidence report " + task_id + " --repository " + name + "`"}
         elif left := _open(entry):
             yield from ({**item, "status": "FAIL", "problem": "send back to the assistant there: " + problem} for problem in left)
         elif not entry["looked"]:
