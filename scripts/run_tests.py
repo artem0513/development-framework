@@ -55,7 +55,7 @@ def physical_temporary_root():
 
 def pinned_environment(temporary_root):
     environment = os.environ.copy()
-    environment.update({key: str(temporary_root) for key in ("TMPDIR", "TEMP", "TMP")})
+    environment.update({key: str(temporary_root) for key in ("TMPDIR", "TEMP", "TMP")}, ASE_HOME=str(Path(temporary_root) / "ase-home"))
     return environment
 
 

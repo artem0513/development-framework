@@ -253,6 +253,18 @@ class ReviewJournalTests(unittest.TestCase):
                                 reopened, {'app.py'}, None)
         self.assertEqual(set(rows), {key})
 
+    def test_a_listed_finding_stays_beside_a_reworded_one_the_owner_disposed(self):
+        from ase.findings import reconcile_review
+
+        key, reworded = finding_id(P2), {**P2, 'message': 'The same line, in other words'}
+        rows = reconcile_review({}, {'findings': [P2]}, 'first', 'source', {}, {'app.py'}, None)
+        rows = reconcile_review(rows, {'findings': [{**reworded, 'same_finding_id': key}]}, 'second', 'source', rows, {'app.py'}, None)
+        self.assertEqual((set(rows), rows[key]['finding']), ({key}, reworded))
+        rare = {**P2, 'occurrence': 'rare', 'occurrence_reason': 'Fixture'}
+        rows = reconcile_review(rows, {'findings': [rare]}, 'third', 'source', {}, {'app.py'}, None,
+                                dispositions={finding_id(reworded): {'disposition': 'waive', 'verified': True}})
+        self.assertIn(rare, [row['finding'] for row in rows.values() if row['status'] == 'OPEN'])
+
     def test_whole_disposition_cannot_clear_an_identical_part_finding(self):
         from ase.findings import JOURNAL, reconcile_review
         from ase.state import write_record

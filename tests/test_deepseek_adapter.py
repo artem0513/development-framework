@@ -274,7 +274,7 @@ class DeepSeekAdapterTests(FakeApiFixture):
         self.assertEqual(worker_args(), ["-I", str(WORKER)])
         project = self.base / "workflow-project"
         project.mkdir()
-        store = Store(project)
+        store = Store(project, self.base / "state")
         self.addCleanup(store.close)
         controller = WorkflowController(store)
         contract = {"execution_policy": {"backend": "claude", "role_backends": {"ac": "deepseek"}}}
@@ -346,7 +346,7 @@ class OpenAICompatibleAdapterTests(FakeApiFixture):
         from ase.workflow import WorkflowController
         project = self.base / "workflow-project"
         project.mkdir()
-        store = Store(project)
+        store = Store(project, self.base / "state")
         self.addCleanup(store.close)
         with transaction(store.db):
             write_record(store.db, "backend_config", "codex", {"executable": sys.executable},

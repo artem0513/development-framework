@@ -661,12 +661,12 @@ class ReviewPacketTests(PacketFixture):
             {"id": "one", "resources": ["src/svc/alpha", "src/svc/beta/m001.py"]}, {"id": "two", "resources": ["src/svc/beta"]}]}))
         self.assertEqual(owners(declared, "src/svc/beta/m001.py"), ["one", "two"])
         self.assertEqual(owners(declared, "src/svc/gamma/m001.py"), [])
-        blocked, rejected = part_gate(self.store, declared, "x", None, {}, ["src/svc/beta/m001.py", "src/svc/gamma/m001.py"])
+        blocked, rejected = part_gate(self.store, declared, "x", None, {}, ["src/svc/beta/m001.py", "src/svc/gamma/m001.py"], [])
         self.assertTrue(any("src/svc/beta/m001.py" in reason for reason in blocked))
         self.assertTrue(any("src/svc/gamma/m001.py" in reason for reason in blocked))
         self.assertIn("Review part one: independent review session missing", blocked)
         self.assertIn("Review part two: independent review session missing", blocked)
-        self.assertEqual(part_gate(self.store, validate_contract_v2(contract("y")), "y", None, {}, ["a"]), ([], []))
+        self.assertEqual(part_gate(self.store, validate_contract_v2(contract("y")), "y", None, {}, ["a"], []), ([], []))
 
     # --- B: declared private check inputs ------------------------------------------------------
 

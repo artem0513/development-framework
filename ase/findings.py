@@ -24,6 +24,20 @@ DISPOSITIONS = {'waive', 'disprove'}
 WAIVABLE = {'P2', 'P3'}
 MATERIAL = {'P0', 'P1', 'P2'}
 JOURNAL = 'review_findings'
+ROUNDS = 'review_round'
+FREE_ROUNDS = 2
+LISTED = ('rare', 'proof', 'style')
+LATE_ROUND = (' This is the third or a later round of this review. The owner agreed that from now on a P2 which ordinary use '
+    'does not meet goes to the owner\'s list and does not stop the task. Judge severity as in every round; an open P0 or P1 '
+    'keeps its severity until it is fixed or disproved. For every finding set occurrence and give the concrete input, state '
+    'or gap behind it in occurrence_reason. Check "ordinary" first: what a normal user or the daily operation meets; anything '
+    'the request, an acceptance criterion or an owner decision asks for and the change does not deliver, however rare the '
+    'case; a broken rule of the owner or the project; a change nobody asked for, a missing owner decision or a fix in the '
+    'wrong place; a leak of private data or access; a wrong statement, figure or state in the deliverable itself. Only '
+    'otherwise use "rare" (the wrong result needs an unusual combination, such as a crash in the middle of a step, two '
+    'processes at one moment, a clock jump or an answer the provider does not give in practice), "proof" (nothing wrong is '
+    'shown, only evidence or an accompanying record is missing or inexact) or "style" (structure, naming, duplication or '
+    'wording that breaks no stated rule). When in doubt choose "ordinary".')
 SOURCE_CHANGES = '_ase_context/source_changes.json'
 
 
@@ -35,6 +49,24 @@ def finding_id(finding):
 def substantive_review(payload):
     return (isinstance(payload, dict) and isinstance(payload.get('findings'), list)
             and isinstance(payload.get('summary'), str) and bool(payload['summary'].strip()))
+
+
+def listed(finding):
+    return finding.get('severity') == 'P2' and finding.get('occurrence') in LISTED
+
+
+def owner_line(finding):
+    return (f"Review finding for your decision, not blocking ({finding['occurrence']}: {finding['occurrence_reason']}): "
+            f"{finding['path']}:{finding['line']} {finding['message']}")
+
+
+def late_round_schema(schema):
+    schema = copy.deepcopy(schema)
+    item = schema['properties']['findings']['items']
+    item['properties'].update(occurrence={'type': 'string', 'enum': ['ordinary', *LISTED]},
+                              occurrence_reason={'type': 'string', 'minLength': 1})
+    item['required'] = [*item['required'], 'occurrence', 'occurrence_reason']
+    return schema
 
 
 def _content_ids(history):
@@ -90,6 +122,10 @@ def reconcile_review(rows, payload, receipt_sha256, source_sha256, presented, so
         if key in presented:
             return presented[key]['status'] == 'OWNER_DISPOSED'
         return key in rows and _effective_row(rows[key], dispositions or {})['status'] == 'OWNER_DISPOSED'
+
+    def classed_down(key, finding):
+        held = rows.get(key, {})
+        return listed(finding) and held.get('status') == 'OPEN' and not listed(held['finding'])
 
     def open_baseline(row):
         source = source_sha256 if tracked(row['id']) else ordinary_source or source_sha256
@@ -192,6 +228,9 @@ def reconcile_review(rows, payload, receipt_sha256, source_sha256, presented, so
     for finding in payload['findings']:
         if finding['severity'] not in MATERIAL:
             continue
+        if (finding['severity'] == 'P2' and 'occurrence' in finding
+                and rows.get(finding.get('same_finding_id'), {'finding': finding})['finding']['severity'] != 'P2'):
+            finding = {**finding, 'same_finding_id': ''}
         related = finding.get('same_finding_id')
         if related and (related not in presented or related not in current):
             invalid_report = ValueError('A repeated finding must name a finding presented to this reviewer')
@@ -203,6 +242,8 @@ def reconcile_review(rows, payload, receipt_sha256, source_sha256, presented, so
             if (key in current and content_id != finding_id(current[key]['finding'])
                     and not owner_disposed(key)):
                 key = independent_claim(key, content_id, part_id)
+        if key not in presented and classed_down(key, finding) and not owner_disposed(key):
+            continue
         claims = reported.setdefault(key, [])
         claims.append(finding)
         if len(claims) > 1:
@@ -252,7 +293,11 @@ def reconcile_review(rows, payload, receipt_sha256, source_sha256, presented, so
     if not invalid_report:
         try:
             for resolution in followup:
-                apply_followup(resolution)
+                try:
+                    apply_followup(resolution)
+                except ValueError:
+                    if not listed(rows.get(resolution['id'], {}).get('finding', {})):
+                        raise
         except ValueError as error:
             current = copy.deepcopy(rows)
             invalid_report = error
@@ -318,7 +363,8 @@ def reconcile_review(rows, payload, receipt_sha256, source_sha256, presented, so
     if (objections is not None and snapshot_sha256 is not None
             and (not recombined or any(tracked(key) for key in material | disputed))):
         for key in retained:
-            objections[key] = copy.deepcopy(current[key])
+            if not (invalid_report and classed_down(key, current[key]['finding'])):
+                objections[key] = copy.deepcopy(current[key])
     if invalid_report:
         raise invalid_report
     return current
@@ -497,7 +543,7 @@ class Findings:
         for finding in latest:
             key = finding_id(finding)
             disposition = dispositions.get(key)
-            rows.append({'id': key, **finding, 'blocking': finding.get('severity') in {'P0', 'P1', 'P2'}
+            rows.append({'id': key, **finding, 'blocking': finding.get('severity') in MATERIAL and not listed(finding)
                          and not applies(finding, disposition), 'disposition': disposition})
         return {'task_id': task_id, 'findings': rows, 'journal': history, **latest_error}
 
@@ -526,6 +572,22 @@ class Findings:
             else:
                 opened.append(row)
         return opened, disposed
+
+    @staticmethod
+    def _round_prefix(task, stage_id):
+        contract = task['contract']
+        return ROUNDS + ':' + hash_value({'task': task['task_id'], 'stage': stage_id, 'request': contract['request'],
+            'acceptance': [[row['id'], row['expected']] for row in contract['acceptance']]}) + ':'
+
+    def earlier_rounds(self, task, stage_id, fingerprint):
+        prefix = self._round_prefix(task, stage_id)
+        return self.store.db.execute(
+            'SELECT COUNT(*) FROM runtime_events WHERE kind=? AND substr(event_key,1,?)=? AND event_key<>?',
+            (ROUNDS, len(prefix), prefix, prefix + fingerprint)).fetchone()[0]
+
+    def count_round(self, task, stage_id, fingerprint):
+        with transaction(self.store.db) as db:
+            append_event(db, self._round_prefix(task, stage_id) + fingerprint, ROUNDS, task['task_id'], {'stage_id': stage_id})
 
     def for_review(self, task, stage_id, part_id=None):
         from .evidence.representation import owners, parts
@@ -568,6 +630,7 @@ class Findings:
         from .evidence.compact import expand_packet
         from .evidence.representation import owners, part_hash, parts
         from .native_paths import logical_path
+        from .review.blind import PURPOSE
 
         task_id = task['task_id']
         event = self._event_key(task_id, receipt)
@@ -579,7 +642,7 @@ class Findings:
         actual = verify_receipt(receipt, expected_bindings=expected_request['bindings'] if expected_request else None,
                                 require_current_policy=expected_request is not None)
         identity = actual['request_identity']
-        if (identity['role'] != 'review' or identity['purpose'] is not None or identity['stage_id'] != stage_id
+        if (identity['role'] != 'review' or identity['purpose'] not in (None, PURPOSE) or identity['stage_id'] != stage_id
                 or identity['project_id'] != self.store.project_id
                 or receipt['bindings'].get('workspace_id') != self.store.workspace_id):
             raise ValueError('Review journal receipt belongs to another review scope')
@@ -599,6 +662,8 @@ class Findings:
         payload = actual['result']['payload']
         if not actual['result'].get('session_id') or not substantive_review(payload):
             raise ValueError('Review journal requires a substantive independent result')
+        if identity['purpose'] == PURPOSE:
+            payload = {**payload, 'findings': [finding for finding in payload['findings'] if listed(finding)]}
         if not payload['findings'] and not payload.get('finding_followup'):
             return
         files = expand_packet(request['source_packet'])['files']

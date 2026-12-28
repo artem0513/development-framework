@@ -244,7 +244,10 @@ class FinishTests(unittest.TestCase):
         write_record(self.store.db, 'task', 'kid', {'state': 'CANCELLED', 'contract': {'parent_task_id': 't'}}, expected_revision=0)
         gate = {'status': 'APPROVED', 'reasons': [], 'fingerprint': 'now', 'change_justification': {
             'coverage_gaps': [{'reverted': 'app.py#1', 'hunks': ['app.py#1'], 'coverage_gap': 'needs a browser'}],
-            'rejected_simplifications': ['app.py#1: drop the cache would reread the file'], 'owner_decided': ['app.py#2 kept']}}
+            'rejected_simplifications': ['app.py#1: drop the cache would reread the file'], 'owner_decided': ['app.py#2 kept']},
+            'review_doubts': ['Independent review could not verify material change: the night job'], 'owner_findings': [
+                {'severity': 'P2', 'path': 'app.py', 'line': 1, 'message': 'Loses a line', 'occurrence': 'rare',
+                 'occurrence_reason': 'two runs at one moment'}]}
         from ase.findings import KIND, finding_id
         minor = {'severity': 'P3', 'path': 'app.py', 'line': 1, 'message': 'Repeats the helper in util.py'}
         answered = {**minor, 'message': 'The owner waived this one'}
@@ -259,6 +262,8 @@ class FinishTests(unittest.TestCase):
         self.assertEqual(result['status'], 'READY', result['reasons'])
         told = '\n'.join(result['for_the_owner'])
         self.assertEqual(told.count('app.py:1 Repeats the helper in util.py'), 1)
+        self.assertIn('not blocking (rare: two runs at one moment): app.py:1 Loses a line', told)
+        self.assertIn('Independent review could not verify material change: the night job', result['not_verified'])
         self.assertIn('drop the cache', told)
         self.assertIn('app.py#2 kept', told)
         self.assertNotIn('waived', told)
@@ -267,7 +272,7 @@ class FinishTests(unittest.TestCase):
         self.assertNotIn('A blocking one', told)
         self.assertIn('Not shown by a test: app.py#1: needs a browser', result['not_verified'])
         self.assertEqual([row['words'] for row in result['owner_replies']], ['Fine, go with the plan'])
-        for private in ('Repeats the helper', 'Fine, go with the plan', 'drop the cache'):
+        for private in ('Repeats the helper', 'Loses a line', 'Fine, go with the plan', 'drop the cache'):
             self.assertNotIn(private, result['pr_body'])
 
     def test_base_must_leave_a_nonempty_change_against_its_merge_base(self):

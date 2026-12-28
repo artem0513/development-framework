@@ -4,6 +4,8 @@ Usage is informational: it helps the owner see review cost per lane. It never ga
 """
 import json
 
+from .evidence.representation import REQUESTED_ANSWER, requested_answer
+
 # Records that hold the latest receipt of each independent or implementation session.
 RECEIPT_KINDS = ('verification', 'verification_part', 'verification_blind', 'verification_justification',
                  'implementation', 'stage_implementation', 'baseline_implementation', 'blocked_implementation')
@@ -41,8 +43,9 @@ def task_usage(store, task_id):
         f"SELECT kind,key,payload FROM runtime_records WHERE kind IN ({placeholders}) "
         "AND (key=? OR substr(key,1,?)=?) ORDER BY kind,key",
         (*RECEIPT_KINDS, task_id, len(task_id) + 1, task_id + ':'))
-    for kind, key, payload in rows:
-        receipt = json.loads(payload)
+    receipts = [(kind, key, json.loads(payload)) for kind, key, payload in rows]
+    receipts += [(REQUESTED_ANSWER, key, answer) for _, key, receipt in receipts if (answer := requested_answer(store, receipt))]
+    for kind, key, receipt in receipts:
         if not isinstance(receipt, dict):
             continue
         usage = session_usage(receipt.get('terminal'))

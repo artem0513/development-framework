@@ -377,6 +377,16 @@ def parser():
     pushed.add_argument("task_id")
     pushed.add_argument("--repository", required=True)
     pushed.add_argument("--sha", required=True)
+    reporting = evidence_commands.add_parser("report", help="Check the report and diff of the assistant on another machine: what to "
+                                             "send back to it, or ACCEPTED")
+    reporting.add_argument("task_id")
+    reporting.add_argument("--repository", required=True)
+    reporting.add_argument("--sha", required=True, help="Full id of the commit it reports on")
+    reporting.add_argument("--log", required=True, help="Its whole answer with the diff, saved as it came")
+    reporting.add_argument("--look", action="store_true", help="This is its answer to the brief --role recheck")
+    reporting.add_argument("--without-diff", metavar="REASON", help="Why the answer has no diff, for example too long for the window; the owner is told")
+    reporting.add_argument("--accept", action="append", default=[], metavar="NUMBER=REASON", dest="answers",
+                           help="Keep a listed problem on purpose; the owner is told")
     accepting = evidence_commands.add_parser("dispose", help="Record the owner's acceptance of the current BLOCKED result")
     accepting.add_argument("task_id")
     accepting.add_argument("--id", required=True, dest="evidence_id",
@@ -391,9 +401,9 @@ def parser():
     plan_step.add_argument("--note", help="What was done and where, or what the owner must decide; required unless open")
     plan_step.add_argument("--user-message-ref", help="dropped-by-owner only: the owner's captured prompt:<id>")
     brief = task.add_parser("brief", help="Work on another machine: the text to hand the assistant there, by role "
-                            "(investigate, implement, or a separate ac or review verdict)")
+                            "(investigate, implement, recheck by the chat that wrote it, or a separate ac or review verdict)")
     brief.add_argument("task_id")
-    brief.add_argument("--role", required=True, choices=("investigate", "implement", "ac", "review"))
+    brief.add_argument("--role", required=True, choices=("investigate", "implement", "recheck", "ac", "review"))
     brief.add_argument("--repository", help="Needed when the task has several repositories on another machine")
     items = task.add_parser("open-items", help="What keeps managed tasks from being done: recorded evidence and e2e clauses, "
                             "BLOCKED results, plan steps and, when the repositories are here, the gate")
@@ -508,6 +518,10 @@ def _task_command(store, action, args):
         if args.evidence_action == "record":
             return obligations.record(store, args.task_id, args.evidence_id, clause_id=args.clause_id, result=args.result,
                                       sha=args.sha, log=args.log, observed=args.observed)
+        if args.evidence_action == "report":
+            from .remote_report import accept
+            return accept(store, args.task_id, args.repository, sha=args.sha, log=args.log, look=args.look,
+                          without_diff=args.without_diff, answers=args.answers)
         if args.evidence_action == "head":
             return obligations.head(store, args.task_id, args.repository, args.sha)
         return obligations.dispose(store, args.task_id, args.evidence_id, clause_id=args.clause_id,
@@ -991,7 +1005,7 @@ def main(argv=None):
             elif cmd == "session":
                 if args.session_id and args.session_option:
                     raise ValueError("Supply the session identifier once")
-                args.session_id = args.session_id or args.session_option
+                args.session_id = args.session_id or args.session_option or current_session()
                 if not args.session_id:
                     raise ValueError("Session identifier is required")
                 journal = Journal(store)

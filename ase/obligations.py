@@ -97,7 +97,7 @@ def _head(store, repository, heads):
     name = _declared_name(store, repository)
     if name is None:
         entry = heads.get(repository)
-        return {"sha": entry["sha"], "dirty": False} if entry else {"error": "its pushed head is not recorded; run "
+        return {"sha": entry["sha"], "dirty": False} if entry else {"error": "its commit is not recorded; run "
                                                                             "`ase task evidence head`"}
     try:
         from .repositories import repository_path
@@ -125,6 +125,24 @@ def plan_steps(task):
     return [{"id": "S" + str(number), "text": str(step)} for number, step in enumerate(steps, 1)]
 
 
+def read_log(log, limit=LOG_EXCERPT_LIMIT_BYTES):
+    source = Path(log)
+    raw = source.read_bytes() if source.stat().st_size <= limit else b""
+    if not raw.strip():
+        raise ValueError("--log must be a nonempty log excerpt of at most " + str(limit) + " bytes")
+    return raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig", errors="replace")
+
+
+def keep_log(store, task_id, content):
+    folder = store.root / "tasks" / task_id / "evidence"
+    _safe_state(folder)
+    state_io(folder).mkdir(parents=True, exist_ok=True)
+    path = folder / (uuid.uuid4().hex + ".log")
+    with state_io(path).open("xb") as handle:
+        handle.write(content)
+    return str(path)
+
+
 def record(store, task_id, evidence_id, *, result, sha, log, observed, clause_id=None):
     tasks = TaskService(store)
     task = tasks.snapshot(task_id)
@@ -140,25 +158,15 @@ def record(store, task_id, evidence_id, *, result, sha, log, observed, clause_id
         raise ValueError("--result must be one of " + ", ".join(RESULTS))
     _full_sha(sha)
     text(observed, "observed result", limit=4000)
-    source = Path(log)
-    raw = source.read_bytes() if source.stat().st_size <= LOG_EXCERPT_LIMIT_BYTES else b""
-    if not raw.strip():
-        raise ValueError("--log must be a nonempty log excerpt of at most " + str(LOG_EXCERPT_LIMIT_BYTES) + " bytes")
-    content = redact(raw.decode("utf-8", errors="replace")).encode("utf-8")
+    content = redact(read_log(log)).encode("utf-8")
     if spec["kind"] == "verdict":
         others = [key for key, other in (read_record(store.db, RECORDS_KIND, task_id)["payload"] or {}).items()
                   if key != evidence_id and other.get("log_sha256") == hashlib.sha256(content).hexdigest()]
         if others:
             raise ValueError("This report is already recorded as " + ", ".join(others)
                              + "; each verdict comes from its own separate session")
-    folder = store.root / "tasks" / task_id / "evidence"
-    _safe_state(folder)
-    state_io(folder).mkdir(parents=True, exist_ok=True)
-    path = folder / (uuid.uuid4().hex + ".log")
-    with state_io(path).open("xb") as handle:
-        handle.write(content)
     entry = {"evidence_id": evidence_id, "clause_id": clause_id, "result": result, "sha": sha,
-             "repository": spec["repository"], "observed": observed, "log": str(path),
+             "repository": spec["repository"], "observed": observed, "log": keep_log(store, task_id, content),
              "log_sha256": hashlib.sha256(content).hexdigest(), "spec_sha256": _binding(task, spec), "recorded": now()}
     entry["record_sha256"] = hash_value(entry)
     with transaction(store.db) as db:
@@ -166,7 +174,8 @@ def record(store, task_id, evidence_id, *, result, sha, log, observed, clause_id
         payload = {**(old["payload"] or {}), _key(evidence_id, clause_id): entry}
         write_record(db, RECORDS_KIND, task_id, payload, expected_revision=old["revision"])
         append_event(db, task_id + ":" + RECORDS_KIND + ":" + entry["record_sha256"], RECORDS_KIND, task_id, entry)
-    return entry
+    problem = _log_problem(spec, entry, _criteria(task, payload, read_record(store.db, DISPOSITIONS_KIND, task_id)["payload"] or {}))
+    return {**entry, "problem": problem[1]} if problem else entry
 
 
 def head(store, task_id, repository, sha):
@@ -293,14 +302,18 @@ def _states_verdict(log, entry):
     return stated == {entry["result"]} and bool(commit) and entry["sha"].startswith(commit[0])
 
 
+def _criteria(task, records, dispositions):
+    waived = {key.partition("/")[0] for key, row in dispositions.items()
+              if row["record_sha256"] == (records.get(key) or {}).get("record_sha256")}
+    return {row["id"]: bool(waived & set(row["evidence_ids"])) for row in task["contract"]["acceptance"]}
+
+
 def _evaluate_recorded(store, task, specs):
     task_id = task["task_id"]
     records = read_record(store.db, RECORDS_KIND, task_id)["payload"] or {}
     heads = read_record(store.db, HEADS_KIND, task_id)["payload"] or {}
     dispositions = read_record(store.db, DISPOSITIONS_KIND, task_id)["payload"] or {}
-    waived = {key.partition("/")[0] for key, row in dispositions.items()
-              if row["record_sha256"] == (records.get(key) or {}).get("record_sha256")}
-    criteria = {row["id"]: bool(waived & set(row["evidence_ids"])) for row in task["contract"]["acceptance"]}
+    criteria = _criteria(task, records, dispositions)
     repositories, items, accepted, results = {}, [], [], {}
     for spec in specs:
         repository = spec["repository"]
@@ -484,6 +497,22 @@ def dropped_subtasks(store, task_id):
             for line in (["Subtask dropped, not done: " + key] if child["state"] == "CANCELLED" else []) + dropped_subtasks(store, key)]
 
 
+def handed_over(store, task_id, contract):
+    findings, doubts = [], []
+    for stage in contract["stages"]:
+        saved = read_record(store.db, "gate", task_id + ":" + stage["id"])["payload"] or {}
+        doubts += ["Stage " + stage["id"] + ": " + row for row in saved.get("review_doubts", [])]
+    for key, child in _children(store, task_id):
+        if child["state"] not in TERMINAL_STATES:
+            continue
+        saved = read_record(store.db, "gate", key)["payload"] if child["state"] == "COMPLETED" else None
+        below, open_points = ((saved.get("owner_findings", []), saved.get("review_doubts", [])) if saved
+                              else handed_over(store, key, child["contract"]))
+        findings += [{**row, "message": "Subtask " + key + ": " + row["message"]} for row in below]
+        doubts += ["Subtask " + key + ": " + row for row in open_points]
+    return findings, doubts
+
+
 def _helper_items(store, task_id):
     from .delegations import DelegationRegistry
     objected, others = [], []
@@ -565,6 +594,9 @@ def open_items(store, task_id, *, run_gate=True):
     else:
         items.extend(_checked_items(store, task, plan, fresh=run_gate))
         items.extend(_step_items(store, task))
+        if all_remote and task["state"] not in TERMINAL_STATES:
+            from .remote_report import report_items
+            items.extend(report_items(store, task_id, remote))
         items.extend(child_items(store, task))
         if not (run_gate and all_remote):
             items.extend(_helper_items(store, task_id))

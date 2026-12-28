@@ -20,7 +20,7 @@ REVIEW_SCHEMA_V2 = _object({
         'evidence': STR, 'consequence': STR, 'fix': STR})},
     'summary': STR,
     # What was actually read, what could not be, and material changes whose necessity or
-    # correctness the packet did not let the reviewer establish (these block the gate).
+    # correctness the packet did not let the reviewer establish.
     'inspected': LIST, 'limits': {'type': 'array', 'items': TEXT, 'maxItems': 50},
     'unverified_material': LIST,
 })

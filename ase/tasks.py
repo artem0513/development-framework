@@ -366,7 +366,7 @@ def status_next_action(task, discovery_present, store=None):
     if store is not None and task['state'] not in {'DRAFT', 'AWAITING_APPROVAL', 'CANCELLED'}:
         from .remote_work import next_action, task_elsewhere
         if task_elsewhere(store, task_id):
-            return stop_next_action(store, task) if read_record(store.db, 'stop', task_id)['payload'] else next_action(task_id)
+            return None if task['state'] == 'COMPLETED' else stop_next_action(store, task) if read_record(store.db, 'stop', task_id)['payload'] else next_action(task_id)
     if store is not None and task['state'] in {'AWAITING_APPROVAL', 'BLOCKED'}:
         sequence = proposal_sequence(store.db, task_id)
         for stage_id in task.get('approved_stage_ids', []):

@@ -110,8 +110,8 @@ If the compact packet still exceeds the bound, the error proposes a split by fol
   contract, plan, checks and the part's own hash, so one part's session never stands in for
   another.
 - The gate refuses unless every changed file is covered by **exactly one** declared part and every
-  part has its own current, independent, substantive review without P0-P2 findings or unverified
-  material. A missing, failed, truncated or bypassed part review never becomes PASS. P0-P2 part
+  part has its own current, independent, substantive review without blocking findings
+  ([late rounds](workflow.md)). A missing, failed, truncated or bypassed part review never becomes PASS. Blocking part
   findings have no disposition path: they are fixed and reviewed again.
 - Only code review is split. Changed test files (the `ci-check` test-path pattern) stay in the
   whole-task packets, so acceptance and test adequacy read the tests themselves. Their manifest

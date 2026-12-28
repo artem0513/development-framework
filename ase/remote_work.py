@@ -3,12 +3,14 @@ import subprocess
 
 from . import workspace_state
 from .core import redact
+from .findings import owner_line
 from .framework import short
 from .inspection import safe_git
-from .obligations import (HEADS_KIND, _evaluate_recorded, describe, dropped_subtasks, elsewhere, is_local, only_elsewhere, open_items, open_results,
+from .obligations import (HEADS_KIND, _evaluate_recorded, describe, dropped_subtasks, elsewhere, handed_over, is_local, only_elsewhere, open_items, open_results,
                           _step_items, plan_steps)
 from .profiles import VERDICT_ROLES, is_recorded
 from .repositories import _resources, declared_repositories
+from .remote_report import WHOLE_DIFF, owner_notes, refuse_closed
 from .review.hunks import CATEGORIES
 from .state import append_event, hash_value, read_record, transaction, write_record
 from .store import now
@@ -17,7 +19,7 @@ from .workspace_state import WORKSPACE_REPOSITORY, git_top, in_git
 
 RECORDED = "RECORDED"
 COMPLETING = ("APPROVED", RECORDED)
-ROLES = ("investigate", "implement", *VERDICT_ROLES)
+ROLES = ("investigate", "implement", "recheck", *VERDICT_ROLES)
 BRIEF_EVENT = "remote_brief"
 RECORDED_NOTE = ("The code is on another machine, so nothing was verified here: this status rests on the results and "
                  "separate verdicts the lead recorded at the repository's current commit. The change ledger, the lead "
@@ -25,8 +27,8 @@ RECORDED_NOTE = ("The code is on another machine, so nothing was verified here: 
 BUGFIX_NOTE = (" The cause of the bug and a test that failed before the fix were not checked here either: they are only as "
                "good as the reports from there.")
 NO_GIT_NOTE = "This workspace is no Git repository, so files changed here were not looked for."
-MERGE_CHECK_NOTE = ("The repository is on another machine: branch, diff size, added comments and protected files were "
-                    "not checked here. The review there covers them; server-side enforcement is not assumed.")
+MERGE_CHECK_NOTE = ("The repository is on another machine: branch, diff size and protected files were not checked "
+                    "here. The review there covers them; server-side enforcement is not assumed.")
 
 IMPLEMENT_RULES = (
     "Make the smallest complete change, the way this project already does it: read two or three similar places first and "
@@ -38,26 +40,57 @@ IMPLEMENT_RULES = (
     "No refactoring, no fix of other defects, no new code comments, no new dependency: report what you notice, one line "
     "each.",
     "Do not hide a fault behind a retry, timer, fallback, swallowed error or skipped test.",
+    "Write the tests of this change in the project's own style and place: a unit test for its rule and edge cases, and an "
+    "integration test that goes through the real entry point (page, endpoint, command, handler) to what a person or caller "
+    "gets. Undo the change once and see each new test fail; a test of unchanged behaviour must fail when you break that "
+    "behaviour; report these trials in one line each, without the output of the runner. Where the project has no place for one of the two and neither the plan nor "
+    "the checks below ask for it, say so instead of building one.",
     "If the plan does not fit the code or a requirement is unclear, stop and ask.",
-    "Before the commit reread the whole diff. For each new function, field, branch or text search the project for what "
-    "already does that job, by what it does and not by its name; delete what exists elsewhere or what nothing would miss, "
-    "then run the checks again.",
     "Commit on a task branch. No push unless told, never to the default branch, no force push, merge or skipped hook.",
 )
 REVIEW_POINTS = (
-    "a wrong result, or a caller or user of the result the change breaks (search for them yourself)",
+    "a wrong result, or a caller or user of the result the change breaks",
     "changed access, messages, order or signatures nobody asked for",
     "anything neither the requirements nor the acceptance need; repeated code; an added code comment; a hidden fault",
     "shared code changed for one place when a change at that place would do; a workaround at one place for a fault in "
     "shared code",
-    "a new test that would still pass without the change",
+)
+LOOK_STEPS = (
+    "For every new function, type, field, parameter, branch, setting, timer, retry, cache or text search the project for what "
+    "already does that job, by what it does and not by its name.",
+    "Say what would fail without it. If nothing would, delete it.",
+    "Find what is there twice, sits in the wrong file, or is harder to read than the code around it, and simplify it.",
+    "Change only what this task added, commit, then run the checks again at that commit. If nothing had to change, commit "
+    "nothing.",
+)
+JUDGE_STEPS = (
+    "Start with `git rev-parse HEAD` and `git status`: the commit named above and no open change; otherwise answer BLOCKED "
+    "and say what you saw.",
+    "Read the whole diff against the branch it will merge into and every changed file in full. The lead's reason in a "
+    "requirement, the commit message and the names of tests are claims: check them in the code.",
+    "Try things in a temporary copy of your own outside the repository (`git archive` of the commit) and on free ports: "
+    "another judge may work on this machine. Then delete every file you made and stop only what you started, by its process id.",
+    "Run the project's tests at this commit and quote their result line.",
+)
+AC_STEP = ("For each criterion go the way a person or caller goes (page, endpoint, command), with the data that is there and "
+           "with data of your own, and quote what each showed. PASS only for what you saw; a claim you could not confirm is BLOCKED.")
+REVIEW_STEPS = (
+    "In the copy undo each part of the change: a new test must fail. Break what a test of unchanged behaviour guards: it "
+    "must fail too.",
+    "Search every caller and user of each changed function and follow the value to what a person or caller gets.",
+    "Run what nobody mentioned and quote what went in and came out: empty, missing, equal, many, repeated, at the same "
+    "moment, without access.",
+    "Confirm each finding in the code: the input, then the wrong result. P1 is a wrong result, lost data, broken access or an "
+    "unmet requirement, P2 a defect in ordinary use or a broken project rule, P3 a remark. Any P1 or P2 is FAIL, only P3 is "
+    "PASS.",
 )
 BUGFIX_RULE = ("This is a bug fix. Confirm the cause first (file:line) and write the test that shows it; report the result line "
                "of that test before the fix, where it fails, and after it.")
 BUGFIX_POINT = ("the cause named for this bug is not the real one, the fix leaves it in place, or no test fails without the fix "
                 "(read the test and the code, do not take it from the report)")
 VERDICT_LINE = ("first line only the word VERDICT, a colon and one of PASS, FAIL, BLOCKED; second line the full commit id you "
-                "judged; then ")
+                "judged; then one line per step of HOW with what you ran and what came out (a step you left out makes the "
+                "verdict BLOCKED); then ")
 INVESTIGATE_POINTS = (
     "the path from the entry point to the result, one step per line, and where it goes wrong or where the new behaviour "
     "belongs",
@@ -65,7 +98,8 @@ INVESTIGATE_POINTS = (
     "two or three places where the project already handles this kind of thing",
     "the smallest change at the place the task names and what it leaves unmet; whether shared code on the path itself "
     "gives a wrong result",
-    "the commands that build and test this code, and what you could not check",
+    "the branch and commit you looked at, the commands that build and test this code, the tests that cover it, the project's "
+    "written rules, and what you could not check",
 )
 
 
@@ -263,12 +297,13 @@ def finish(store, task_id, names, body_file=None):
     if said:
         reasons.append("The PR description would mention the framework (" + ", ".join(said) + "); reword it")
     heads = read_record(store.db, HEADS_KIND, task_id)["payload"] or {}
+    findings, doubts = handed_over(store, task_id, task["contract"])
     return {"status": "READY" if not reasons else "BLOCKED" if gate["status"] == "BLOCKED" else "NOT_READY",
             "gate_status": gate["status"], "repositories_elsewhere": names,
             "heads": {name: heads[name]["sha"] for name in names if name in heads},
             "accepted_blocked": gate["accepted_blocked"],
             "reasons": reasons, "pr_body": body, "write_body_file": supplied is None,
-            "for_the_owner": dropped_subtasks(store, task_id),
+            "for_the_owner": [*dropped_subtasks(store, task_id), *map(owner_line, findings), *doubts, *owner_notes(store, task_id)],
             "owner_replies": approval_words(store, task), "note": gate["note"], "enforcement": MERGE_CHECK_NOTE}
 
 
@@ -277,14 +312,17 @@ def _numbered(rows):
 
 
 def _checks(checks, repository):
-    rows = []
+    commands, screens = [], []
     for spec in checks:
         if spec.get("repository") != repository or spec["kind"] == "verdict":
             continue
-        for clause in spec.get("clauses") or [None]:
-            rows.append("- " + spec["id"] + (": this project's own " + spec["kind"] + " command for the change" if clause is None
-                                             else "/" + clause["id"] + ": " + clause["scenario"] + " -> " + clause["expected"]))
-    return rows
+        if not spec.get("clauses"):
+            commands.append("- " + spec["id"] + ": this project's own " + spec["kind"] + " command for the change")
+        screens += ["- " + spec["id"] + "/" + clause["id"] + ": " + clause["scenario"] + " -> " + clause["expected"]
+                    for clause in spec.get("clauses") or []]
+    return [*(["RUN AFTER THE COMMIT", *commands] if commands else []),
+            *(["THE LEAD GOES THROUGH THIS ITSELF. Leave the task branch checked out and the program started anew from it, and say how "
+               "to open it (address and port) and where to click (no passwords)", *screens] if screens else [])]
 
 
 def _requirements(task):
@@ -299,11 +337,14 @@ def _requirements(task):
         lines.append(row["id"] + ": " + row["text"])
         if row.get("changes"):
             lines.append("   may change " + ", ".join(CATEGORIES[name] for name in row["changes"])
-                         + (". Weighed: " + row["in_place"] if "in_place" in row else ""))
+                         + (". The lead's reason, with line numbers from before the change: " + row["in_place"]
+                            if "in_place" in row else ""))
     changed = {name for row in intent["requirements"] for name in row.get("changes", [])}
     kept = [CATEGORIES.get(name, name) for name in intent["unchanged"] if name not in changed or name not in CATEGORIES]
     kept += [name for name in unchanged if name not in kept]
-    return lines + (["Stays unchanged: " + "; ".join(kept)] if kept else []) + outside
+    agreed = ["Agreed: " + "; ".join(
+        row if isinstance(row, str) else str(row.get("statement") or row.get("text") or row) for row in contract["assumptions"])] if contract.get("assumptions") else []
+    return lines + (["Stays unchanged: " + "; ".join(kept)] if kept else []) + agreed + outside
 
 
 def _waiting(contract, approved):
@@ -347,10 +388,13 @@ def _text(store, task, plan, role, repository, others):
             *(["The task also covers " + ", ".join(others) + ", with a brief of its own: what the text below says about it is not "
                "yours to change or judge."] if others else [])]
     bugfix = bool(contract.get("bugfix_evidence"))
-    report = "REPORT here in the chat, plain text, at most 25 lines: "
+    report = ("The lead sees only your reply, never the output of your tools: quote results as they are, no \"see above\".\n"
+              "REPORT here in the chat, plain text, at most 25 lines: ")
     if role == "investigate":
         return [f"Read only, change nothing. Task {task_id}, repository {repository}.", *goal, *_requirements(task),
-                "FIND, each with file:line", *_numbered(INVESTIGATE_POINTS), report + "one block per point."]
+                "FIND, each with file:line", *_numbered(INVESTIGATE_POINTS),
+                report + "one block per point. Below it the files on the path, whole and with line numbers, and the raw output of "
+                         "your searches."]
     if role == "implement":
         waiting = _waiting(contract, task["approved_stage_ids"])
         linked = lambda held: {name for row in contract["acceptance"] if (row["id"] in waiting) is held
@@ -359,29 +403,38 @@ def _text(store, task, plan, role, repository, others):
         steps = [step["id"] + ": " + step["text"] for step in plan_steps(task)]
         technical = (task.get("proposal") or {}).get("technical")
         pattern = (contract.get("intent") or {}).get("pattern")
-        return [f"Task {task_id}, repository {repository}. You change and run the code; the plan below is approved.", *goal,
+        return [f"Task {task_id}, repository {repository}. You change and run the code; the plan below is approved. The lead on "
+                "another machine directs the task and answers your questions.", *goal,
                 *_requirements(task), *_acceptance(contract, checks, repository, waiting), "PLAN",
                 *([str(technical).strip()] if technical else []),
                 *(["How the project does it: " + pattern] if pattern else []), *steps,
                 *_to_fix(store, task, plan, repository),
-                "RULES", *_numbered([*([BUGFIX_RULE] if bugfix else []), *IMPLEMENT_RULES]), "RUN AFTER THE COMMIT",
+                "RULES", *_numbered([*([BUGFIX_RULE] if bugfix else []), *IMPLEMENT_RULES]),
                 *_checks([spec for spec in checks if spec["id"] not in later], repository),
-                report + "branch and full commit id; each changed file with its reason; what you searched for repeats and "
-                         "what you removed; for each check the command, its own result line and what you saw; what you did "
-                         "not check; questions. A check that could not reach its expected result is BLOCKED, not passed."]
+                report + "branch and full commit id; each changed file with its reason; what you saw in each check; what you did "
+                         "not check; what you started or created outside the repository; questions. A check that could not "
+                         "reach its expected result is BLOCKED, not passed.\nBelow it, as printed: for each check the command and "
+                         "the output of one clean run at this commit (of a long one the end with the counts), then "
+                         + WHOLE_DIFF + "."]
     opening = f"Read only, change nothing. Judge {_commit(store, task_id, repository)} of {repository} for task {task_id}. "
+    if role == "recheck":
+        return [f"Read {_commit(store, task_id, repository)} of {repository} once more as someone who did not write it.",
+                *_numbered(LOOK_STEPS),
+                report + "the full commit id, the new one if you changed something; what you searched for and found; what you "
+                         "removed.\nBelow it, when there is a new commit, the output of each check and the whole diff, as before."]
     if role == "ac":
         return [opening + "You did not write it: trust nothing in its description.", *goal, *_requirements(task),
                 *_acceptance(contract, checks, repository), *_accepted(store, task, plan),
-                "For each criterion look at the code and run or read the check yourself. A claim you could not confirm is "
-                "BLOCKED.",
+                "HOW", *_numbered([*JUDGE_STEPS, AC_STEP]),
                 report + VERDICT_LINE + "one line per criterion: its id, PASS, FAIL or BLOCKED, then file:line or the result "
                                         "you saw."]
     return [opening + "You did not write it: compare it with the branch it will merge into, the whole diff.", *goal,
             *_requirements(task), *_acceptance(contract, checks, repository), *_accepted(store, task, plan),
+            "The plan asks for these checks, so their tests are needed: " + ", ".join(
+                spec["id"] for spec in checks if spec.get("repository") == repository and spec["kind"] != "verdict"),
+            "HOW", *_numbered([*JUDGE_STEPS, *REVIEW_STEPS]),
             "LOOK FOR", *_numbered([*([BUGFIX_POINT] if bugfix else []), *REVIEW_POINTS]),
-            report + VERDICT_LINE + "each finding with severity, file:line, what goes wrong and the fix. PASS means that "
-                                    "nothing must be fixed."]
+            report + VERDICT_LINE + "each finding with severity, file:line, what goes wrong and the fix."]
 
 
 def brief(store, task_id, role, repository=None):
@@ -401,6 +454,8 @@ def brief(store, task_id, role, repository=None):
     repository = repository or names[0]
     if repository not in names:
         raise ValueError("Unknown repository " + repository + "; on another machine: " + ", ".join(names))
+    if role in ("implement", "recheck"):
+        refuse_closed(task)
     waiting = [stage for stage in (task.get("proposal") or {}).get("stage_ids", []) if stage not in task["approved_stage_ids"]]
     if role == "implement" and (waiting or not task["approved_stage_ids"]):
         raise ValueError("The implementation brief follows the owner's approval of the plan (`ase task approve`)"
@@ -411,4 +466,5 @@ def brief(store, task_id, role, repository=None):
         append_event(db, task_id + ":" + BRIEF_EVENT + ":" + hash_value(entry), BRIEF_EVENT, task_id, entry)
     return {**entry, "task_id": task_id, "characters": len(content), "ascii": content.isascii(),
             "chat": "the chat that will write the code" if role == "implement" else
-                    "any chat" if role == "investigate" else "a new chat that did not write the code"}
+                    "the chat that wrote the code" if role == "recheck" else
+                    "any chat, it may write the code later" if role == "investigate" else "a new chat that did not write the code"}

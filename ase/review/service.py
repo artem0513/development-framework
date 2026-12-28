@@ -3,12 +3,14 @@ import copy
 import functools
 import time
 from ..adapters import get_adapter
-from ..evidence.representation import owners, part_key, parts as review_parts
-from ..findings import Findings, review_followup_schema
+from ..evidence.representation import (REQUESTED_ANSWER, REQUESTED_PREFIX, owners, part_key, parts as review_parts,
+                                       requested_answer)
+from ..findings import FREE_ROUNDS, LATE_ROUND, Findings, late_round_schema, listed, review_followup_schema
 from ..gates import GateService, open_stages, source_snapshot, verification_context_hash
 from ..state import hash_value, read_record, transaction
 
 from ..execution.ports import VerificationContext
+from .justification_sessions import _payload
 
 
 def _scoped_ac_schema(base, acceptance_ids, *, enabled):
@@ -22,6 +24,76 @@ def _scoped_ac_schema(base, acceptance_ids, *, enabled):
         criteria['items']['properties']['id'] = {
             **criteria['items']['properties']['id'], 'enum': acceptance_ids}
     return schema
+
+
+DOUBTS = ('or in limits when the schema has it; list in unverified_material each material change{part} whose correctness '
+          'the packet does not let you establish, with the exact repository path of the file that would settle it. That is only '
+          'a note for the owner and does not block: report as a finding wrong behaviour you can show and a material change '
+          'without a requirement or owner decision in the packet.')
+REQUESTED = ('Another session of this review could not establish the points in handoff.requested.unsettled. Files it named are '
+             'now under ' + REQUESTED_PREFIX + '; cite them by their repository path. Report as a P0, P1 or P2 finding each '
+             'point that turns out wrong and any other defect these files show. Leave a point out only when the files confirm '
+             'it; otherwise repeat it in unverified_material. Do not repeat the findings in handoff.requested.reported.')
+
+
+def _late_round(rounds, schema, handoff):
+    if rounds < FREE_ROUNDS:
+        return schema
+    handoff['instruction'] += LATE_ROUND
+    return late_round_schema(schema)
+
+
+def _requested_files(context, task, source, request, doubts):
+    import re
+    from ..core import KEY_FILE
+    from ..evidence.compact import expand_packet
+    from ..model_limits import packet_budget
+    from ..protocol import canonical
+    from ..source_coverage import readable_source
+    packet = expand_packet(request['source_packet'])
+    absent = source['files'].keys() - {row['path'] for row in packet['files']} - set(packet['coverage'].get('omitted', ()))
+    named = set()
+    for name in re.findall(r'[\w.-]+(?:/[\w.-]+)*', ' '.join(doubts).replace('\\', '/')):
+        name = name.rstrip('.')
+        found = [path for path in source['files'] if path == name or path.endswith('/' + name)]
+        if ('.' in name or '/' in name) and len(found) == 1:
+            named.update(found)
+    rows = []
+    for path in named & absent:
+        try:
+            row = None if KEY_FILE.search(path) else readable_source(context.store.repo, path)
+        except (OSError, ValueError):
+            continue
+        if row and row['sha256'] == source['files'][path].removesuffix(':x'):
+            rows.append({**row, 'path': REQUESTED_PREFIX + path})
+    room, kept = packet_budget(task['contract'], context.store.db, 'review') - len(canonical(request)), []
+    for row in sorted(rows, key=lambda row: len(row['content'])):
+        room -= len(canonical(row)) + len(row['path'])
+        if room > 0:
+            kept.append(row)
+    return kept
+
+
+def _ask_with_requested_files(context, task, source, rounds, schema, reviews):
+    task_id, planned, firsts = task['task_id'], [], {}
+    try:
+        for label, chain, request, receipt in reviews:
+            payload = _payload(receipt)
+            doubts = payload.get('unverified_material')
+            files = (_requested_files(context, task, source, request, doubts)
+                     if doubts and not requested_answer(context.store, receipt) else [])
+            if files:
+                handoff = {name: request['handoff'][name] for name in ('stage_id', 'purpose', 'review_part')
+                           if name in request['handoff']}
+                handoff.update(instruction=REQUESTED, requested={'unsettled': doubts, 'reported': payload['findings']})
+                planned.append((label, chain, context._request(
+                    task_id, 'review', _late_round(rounds, schema, handoff), handoff, requested=files)))
+                firsts[label] = receipt
+        answers = context._call(task_id, lambda timeout: _run_sessions(context, task_id, planned, timeout))[0] if planned else {}
+    except (ValueError, OSError):
+        return []
+    return [(label, request, firsts[label], answers[label]['receipt']) for label, _, request in planned
+            if label in answers and answers[label]['receipt'].get('status') == 'COMPLETE']
 
 
 def _with_finding_history(journal, task, stage_id, part_id, schema, handoff):
@@ -153,36 +225,57 @@ class VerificationService:
         from . import blind
         change = _change(context, task, task_id, stage_id)
         repeated = _repeated_code(change)
-        blind_findings, blind_sha256 = [], None
+        journal = Findings(context.store)
+
+        def record(request, receipt, part_id, history, others):
+            if receipt.get('status') == 'COMPLETE' and receipt.get('evidence_kind') == 'independent_cli':
+                session = receipt.get('session_id')
+                try:
+                    if (not session or any(session == other.get('session_id') or
+                            receipt['execution_id'] == other.get('execution_id') for other in others)):
+                        raise ValueError('The review reused another role or lacked an independent provider session')
+                    journal.record_review(task, stage_id, part_id, receipt, presented=history, expected_request=request,
+                        sibling_evidence_sha256=sibling_evidence if part_id is not None else None,
+                        check_current=lambda: _review_inputs_current(context, task_id, stage_id, approved_stage,
+                                                                      authority, request['bindings']))
+                except (ValueError, OSError, KeyError, TypeError) as journal_error:
+                    from ..core import redact
+                    journal.withhold(task_id, stage_id, part_id, receipt, redact(str(journal_error))[:1000])
+
+        blind_findings, blind_sha256, judged = [], None, []
+        rounds = journal.earlier_rounds(task, stage_id, source['fingerprint'])
+        base_schema = review_schema_for(task['contract'], self.review_schema)
         if blind.enabled(task['contract']):
             # The blind pass sees the change and its base, not the request, proposal or earlier verdicts. It runs
             # first, so the scope review can show which of its blocking findings the requirement explicitly asks for.
-            blind_planned = [(blind.LABEL, chains['review'], context._request(task_id, 'review',
-                review_schema_for(task['contract'], self.review_schema),
-                {'instruction': blind.INSTRUCTION + (REPEATED_INSTRUCTION if repeated else ''), 'stage_id': stage_id,
-                 'purpose': blind.PURPOSE, **repeated}))]
+            handoff = {'instruction': blind.INSTRUCTION + (REPEATED_INSTRUCTION if repeated else ''), 'stage_id': stage_id,
+                       'purpose': blind.PURPOSE, **repeated}
+            schema = _late_round(rounds, base_schema, handoff)
+            blind_planned = [(blind.LABEL, chains['review'], context._request(task_id, 'review', schema, handoff))]
             blind_results, blind_error = _run_unfinished(context, task_id, blind_planned, 'verification_blind',
                                                          {blind.LABEL: blind.key(task_id, stage_id)})
             blind_receipt = (blind_results.get(blind.LABEL) or {}).get('receipt')
             if blind_error is not None:
                 raise blind_error
-            from ..runner import verify_receipt
-            try:
-                blind_findings = blind.blocking_findings(verify_receipt(blind_receipt)['result'].get('payload'))
-                blind_sha256 = hash_value(blind_receipt)
-            except (ValueError, OSError, KeyError, TypeError):
-                blind_findings = []  # The gate reports the unusable blind receipt.
-        unsettled = _justification_passes(context, task, task_id, change, chains['review'],
-                                          review_schema_for(task['contract'], self.review_schema))
+            with transaction(context.store.db):
+                record(blind_planned[0][2], blind_receipt, None, {}, implementations)
+            for _, request, first, receipt in _ask_with_requested_files(context, task, source, rounds, base_schema, [
+                    (*blind_planned[0], blind_receipt)]):
+                with transaction(context.store.db):
+                    record(request, receipt, None, {}, implementations)
+                    context._save(REQUESTED_ANSWER, hash_value(first), receipt)
+            judged = [row for row in (blind_receipt, requested_answer(context.store, blind_receipt)) if row]
+            blind_findings = [row for receipt in judged for row in blind.blocking_findings(_payload(receipt)) if not listed(row)]
+            blind_sha256 = hash_value(blind_receipt)
+        unsettled = _justification_passes(context, task, task_id, change, chains['review'], base_schema)
         if unsettled:
             return unsettled
         planned = []
-        journal = Findings(context.store)
         journal_scopes = {}
         sibling_evidence = None
         for label, role, schema in sessions:
             instruction = ("Independently assess the configured criteria against the original request, actual packet source, source_changes baseline manifest, captured before-files and command logs. Return exactly the configured criterion IDs and preserve expected wording. Evaluate original-request constraints under the relevant criteria; a missing material constraint is UNVERIFIED/BLOCKED, never an extra ignored criterion. PASS needs meaningful evidence. Broader limitations do not invalidate concrete evidenced behavior."
-                           if role == "ac" else "Independently review actual source for actionable defects P0-P3. P0/P1/P2 block. Do not downgrade to obtain approval. State coverage limits in summary, or in limits when the schema has it; list in unverified_material each material change whose necessity or correctness the packet does not let you establish.")
+                           if role == "ac" else "Independently review actual source for actionable defects P0-P3. P0/P1/P2 block. Do not downgrade to obtain approval. State coverage limits in summary, " + DOUBTS.format(part=''))
             handoff = {'instruction': instruction, 'stage_id': stage_id,'verification_scope':verification_scope}
             if label != 'adequacy':
                 handoff['instruction'] += peer_instruction
@@ -226,6 +319,7 @@ class VerificationService:
                     'Inspect context_only files for interactions that matter to this judgment.')
             # Requests (packets, DB reads) are built here on the owning thread; sessions run below.
             if label == 'review':
+                schema = _late_round(rounds, schema, handoff)
                 schema, history = _with_finding_history(journal, task, stage_id, None, schema, handoff)
                 journal_scopes[label] = (None, history)
                 if repeated:
@@ -255,9 +349,8 @@ class VerificationService:
                 'Do not downgrade to obtain approval. This packet is review part ' + part['id'] + ' of an owner-approved split: '
                 'review the changed files of this part (see _ase_context/changed_files.json); files of other parts (counted in in_other_parts) are '
                 'reviewed by other independent sessions and are not your coverage gap. Inspect context_only files for interactions '
-                'with this part. Their changes belong to the named part. State coverage limits in summary, or in '
-                'limits when the schema has it; list in unverified_material each material change of this part whose necessity '
-                'or correctness the packet does not let you establish.' + peer_instruction),
+                'with this part. Their changes belong to the named part. State coverage limits in summary, '
+                + DOUBTS.format(part=' of this part') + peer_instruction),
                 'stage_id': stage_id, 'verification_scope': verification_scope, 'review_part': part}
             if repeated:
                 paths = {hunk['id']: hunk['path'] for hunk in change[0]}
@@ -266,10 +359,13 @@ class VerificationService:
                 handoff['instruction'] += REPEATED_INSTRUCTION
             label = 'review_part:' + part['id']
             schema, history = _with_finding_history(journal, task, stage_id, part['id'],
-                                                   review_schema_for(task['contract'], self.review_schema), handoff)
+                                                   _late_round(rounds, base_schema, handoff), handoff)
             journal_scopes[label] = (part['id'], history)
             planned.append((label, chains['review'], context._request(task_id, 'review', schema, handoff)))
         results, error = context._call(task_id, lambda timeout: _run_sessions(context, task_id, planned, timeout))
+
+        def others(label):
+            return [*implementations, *(result['receipt'] for other, result in results.items() if other != label)]
         # Completed sessions keep their receipts even when a sibling failed, so a retry is visible
         # and the gate judges each receipt on its own bindings.
         for label, _, request in planned:
@@ -283,24 +379,20 @@ class VerificationService:
                     context._save(kind, key, receipt)
                     continue
                 with transaction(context.store.db):
-                    if receipt.get('status') == 'COMPLETE' and receipt.get('evidence_kind') == 'independent_cli':
-                        part_id, history = journal_scopes[label]
-                        session = receipt.get('session_id')
-                        others = [*implementations, *(result['receipt'] for other, result in results.items() if other != label)]
-                        try:
-                            if (not session or any(session == other.get('session_id') or
-                                    receipt['execution_id'] == other.get('execution_id') for other in others)):
-                                raise ValueError('The review reused another role or lacked an independent provider session')
-                            journal.record_review(task, stage_id, part_id, receipt, presented=history, expected_request=request,
-                                sibling_evidence_sha256=sibling_evidence if part_id is not None else None,
-                                check_current=lambda: _review_inputs_current(context, task_id, stage_id, approved_stage,
-                                                                              authority, request['bindings']))
-                        except (ValueError, OSError, KeyError, TypeError) as journal_error:
-                            from ..core import redact
-                            journal.withhold(task_id, stage_id, part_id, receipt, redact(str(journal_error))[:1000])
+                    record(request, receipt, *journal_scopes[label], others(label))
                     context._save(kind, key, receipt)
         if error is not None:
             raise error
+        judged += [results[label]['receipt'] for label in journal_scopes if label in results]
+        for label, request, first, receipt in _ask_with_requested_files(context, task, source, rounds, base_schema, [
+                (*row, results[row[0]]['receipt']) for row in planned if row[0] in journal_scopes and row[0] in results]):
+            judged.append(receipt)
+            with transaction(context.store.db):
+                record(request, receipt, journal_scopes[label][0], {}, others(label))
+                context._save(REQUESTED_ANSWER, hash_value(first), receipt)
+        if (all(receipt.get('status') == 'COMPLETE' for receipt in judged)
+                and any(blind.blocking_findings(_payload(receipt)) for receipt in judged)):
+            journal.count_round(task, stage_id, source['fingerprint'])
         return GateService(context.store).gate(task_id, stage_id=stage_id)
 
 
@@ -427,6 +519,9 @@ def _finished(context, task_id, kind, key, request, reasons):
         adequacy = TestAdequacy(context.store).current_receipt(task_id, stage_id) or {}
         ended.append(adequacy.get('status') == 'COMPLETE'
                      and adequacy.get('bindings') == {k: v for k, v in bindings.items() if k != 'lead_review_sha256'})
+    journal = Findings(context.store)
+    if any(journal.projection_error(task_id, stage_id, row) for row in (saved, requested_answer(context.store, saved))):
+        return None
     if (saved.get('request_sha256') != sha256(canonical(request))
             or all(ended) and _still_blocks(request['handoff']['purpose'], reasons())):
         return None

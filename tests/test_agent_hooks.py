@@ -826,7 +826,7 @@ class InstallerTests(unittest.TestCase):
         local = self.repo / '.claude' / 'settings.local.json'
         local.parent.mkdir()
         local.write_bytes(b'{}')
-        subprocess.run(['git', '-C', str(self.repo), 'add', '.claude/settings.local.json'], check=True)
+        subprocess.run(['git', '-C', str(self.repo), 'add', '-f', '.claude/settings.local.json'], check=True)
         with self.assertRaisesRegex(ValueError, 'already tracked'):
             installer.install(self.repo)
         self.assertEqual(local.read_bytes(), b'{}')
@@ -1015,7 +1015,8 @@ class InstallerTests(unittest.TestCase):
     def test_prompt_capture_script_is_silent_even_on_failure(self):
         capture = _load('prompt_capture', ROOT / 'templates/hooks/prompt_capture.py')
         out = io.StringIO()
-        with patch('sys.stdin', io.TextIOWrapper(io.BytesIO(b'not json'))), redirect_stdout(out):
+        with patch('sys.stdin', io.TextIOWrapper(io.BytesIO(b'not json'))), redirect_stdout(out), \
+                patch.dict(os.environ, {'ASE_HOME': str(self.repo / 'state')}):
             self.assertEqual(capture.main(['--repo', str(self.repo)]), 0)
         self.assertEqual(out.getvalue(), '')
 

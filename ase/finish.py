@@ -375,12 +375,13 @@ def finish(store, task_id, base, *, allow_protected=False, allow_large=False, al
     # hold READY: an honest list must cost nothing.
     justified = gate.get('change_justification') or {}
     not_verified = list(justified.get('unverified') or [])
-    not_verified += list(dict.fromkeys(gate.get('not_checked', []) + comment_limits))
+    not_verified += list(dict.fromkeys(gate.get('not_checked', []) + gate.get('review_doubts', []) + comment_limits))
     not_verified += ['Not shown by a test: ' + ', '.join(gap['hunks']) + ': ' + str(gap['coverage_gap'])
                      for gap in justified.get('coverage_gaps') or []]
-    from .findings import Findings
+    from .findings import Findings, owner_line
     from .obligations import dropped_subtasks
-    for_owner = (['Minor review finding, not blocking: ' + row for row in Findings(store).minor(task, gate.get('fingerprint'))]
+    for_owner = ([owner_line(row) for row in gate.get('owner_findings', [])]
+                 + ['Minor review finding, not blocking: ' + row for row in Findings(store).minor(task, gate.get('fingerprint'))]
                  + dropped_subtasks(store, task_id)
                  + ['Simpler variant considered and rejected: ' + row for row in justified.get('rejected_simplifications') or []]
                  + ['Finding closed by an owner approval: ' + str(row) for row in justified.get('owner_decided') or []])

@@ -38,6 +38,8 @@ MANIFEST_PATH = "_ase_context/changed_files.json"
 # Same bounds the gate applies to listed reasons and quoted reviewer text.
 MAX_LISTED_REASONS = 20
 MAX_QUOTED_CHARACTERS = 300
+REQUESTED_ANSWER = "verification_requested_files"
+REQUESTED_PREFIX = "_ase_context/requested/"
 WHOLE_DIFF_PATH = "_ase_context/source_diff.patch"
 PART_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 
@@ -318,16 +320,31 @@ def known_sessions(store, task_id, stage_id, current, extra=()):
     return executions, sessions
 
 
+def requested_answer(store, receipt):
+    from ..state import hash_value, read_record
+    return read_record(store.db, REQUESTED_ANSWER, hash_value(receipt))['payload']
+
+
+def settled_doubts(store, contract, current, receipt, label, executions, sessions, extra_bindings, doubts, *,
+                   dismissed=frozenset()):
+    answer = requested_answer(store, receipt) if doubts else None
+    if not answer:
+        return doubts, []
+    remaining = []
+    blocked, rejected = review_session_verdict(store, contract, current, answer, label, executions, sessions, extra_bindings,
+                                               unverified_notes=remaining, dismissed=dismissed)
+    return doubts if blocked else remaining, rejected
+
+
 def review_session_verdict(store, contract, current, receipt, label, executions, sessions, extra_bindings, *,
-                           dismissed=frozenset(), unverified_notes=None):
+                           unverified_notes, dismissed=frozenset()):
     """(blocked, rejected) for one additional independent review session bound to the current gate identities.
 
     Adds the session to `executions`/`sessions`, so sibling sessions cannot share it. A blocking finding whose
-    content ID is in `dismissed` was reconciled against the requirement by the caller and does not reject. With
-    `unverified_notes`, the session's unverified material goes there instead of blocking.
+    content ID is in `dismissed` was reconciled against the requirement by the caller and does not reject.
     """
     from pathlib import Path
-    from ..findings import finding_id, substantive_review
+    from ..findings import finding_id, listed, substantive_review
     from ..runner import verify_receipt
     blocked, rejected = [], []
     if not receipt:
@@ -367,19 +384,21 @@ def review_session_verdict(store, contract, current, receipt, label, executions,
     if contract.get("review_format") == {"version": 2} and not isinstance(payload.get("unverified_material"), list):
         blocked.append(label + ": result lacks the review format v2 fields")
     unverified = payload.get("unverified_material")
-    for item in (unverified[:MAX_LISTED_REASONS] if isinstance(unverified, list) else []):
-        (blocked if unverified_notes is None else unverified_notes).append(
-            label + ": could not verify material change: " + str(item)[:MAX_QUOTED_CHARACTERS])
+    doubts, rejected = settled_doubts(store, contract, current, receipt, label, executions, sessions, extra_bindings, [
+        label + ": could not verify material change: " + str(item)[:MAX_QUOTED_CHARACTERS]
+        for item in (unverified if isinstance(unverified, list) else [])], dismissed=dismissed)
+    unverified_notes.extend(doubts)
     for finding in payload["findings"]:
         if not isinstance(finding, dict) or finding.get("severity") not in {"P0", "P1", "P2", "P3"}:
             blocked.append(label + ": malformed review finding")
-        elif finding["severity"] in {"P0", "P1", "P2"} and finding_id(finding) not in dismissed:
+        elif (finding["severity"] in {"P0", "P1", "P2"} and not listed(finding)
+                and finding_id(finding) not in dismissed):
             rejected.append(label + ": " + finding["severity"] + ": "
                             + str(finding.get("message", "Blocking review finding"))[:MAX_QUOTED_CHARACTERS])
     return blocked, rejected
 
 
-def part_gate(store, contract, task_id, stage_id, current, changed):
+def part_gate(store, contract, task_id, stage_id, current, changed, unverified_notes):
     """(blocked, rejected) for an owner-approved split: coverage, current binding and each part's own verdict.
 
     `current` holds the gate's current identities; `changed` the changed paths against the baseline.
@@ -401,7 +420,7 @@ def part_gate(store, contract, task_id, stage_id, current, changed):
     for part in declared:
         receipt = read_record(store.db, "verification_part", part_key(task_id, stage_id, part["id"]))["payload"]
         part_blocked, part_rejected = review_session_verdict(store, contract, current, receipt, "Review part " + part["id"],
-            executions, sessions, {"review_part_sha256": part_hash(part)})
+            executions, sessions, {"review_part_sha256": part_hash(part)}, unverified_notes=unverified_notes)
         blocked.extend(part_blocked)
         rejected.extend(part_rejected)
     return blocked, rejected

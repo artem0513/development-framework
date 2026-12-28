@@ -1,4 +1,4 @@
-"""Review format v2: checkable evidence/limits; unverifiable material changes block the gate."""
+"""Review format v2: checkable evidence/limits."""
 import copy
 import unittest
 from unittest.mock import patch
@@ -62,11 +62,12 @@ class ReviewGateTests(unittest.TestCase):
         with patch("ase.gates.verify_receipt", side_effect=judgment):
             return evaluate_gate(self.contract, self.current, self.receipts, [])
 
-    def test_unverified_material_change_blocks_and_limits_alone_do_not(self):
-        self.assertEqual(self.gate(v2())['status'], 'APPROVED')
-        blocked = self.gate(v2(unverified_material=['New retry loop in sync.py: caller contract not supplied']))
-        self.assertEqual(blocked['status'], 'BLOCKED')
-        self.assertTrue(any('could not verify material change' in r for r in blocked['blocked_reasons']))
+    def test_an_unverified_material_change_is_noted_and_limits_alone_are_not(self):
+        self.assertEqual(self.gate(v2())['review_doubts'], [])
+        noted = self.gate(v2(unverified_material=['New retry loop in sync.py: caller contract not supplied']))
+        self.assertEqual(noted['status'], 'APPROVED')
+        self.assertEqual(noted['review_doubts'], ['Independent review could not verify material change: '
+                                                  'New retry loop in sync.py: caller contract not supplied'])
 
     def test_v2_contract_requires_v2_fields_in_the_review_result(self):
         self.contract['review_format'] = {'version': 2}
@@ -80,7 +81,7 @@ class ReviewGateTests(unittest.TestCase):
 
 
 class SessionNotesTests(unittest.TestCase):
-    def test_a_session_can_report_its_unverified_material_instead_of_blocking(self):
+    def test_a_session_reports_its_unverified_material_instead_of_blocking(self):
         import tempfile
         from pathlib import Path
         from types import SimpleNamespace
@@ -91,13 +92,11 @@ class SessionNotesTests(unittest.TestCase):
             note = 'Ticket-author view: could not verify material change: callers outside the repository'
             verified = {'evidence_kind': 'independent_cli', 'request_identity': {}, 'result': {'session_id': 's', 'payload': v2(
                 unverified_material=['callers outside the repository'])}}
-            with patch('ase.runner.verify_receipt', return_value=verified):
-                blocking = review_session_verdict(store, {}, {}, {**receipt, 'execution_id': 'a'}, 'Ticket-author view',
-                                                  set(), set(), {})
+            with patch('ase.runner.verify_receipt', return_value=verified), \
+                    patch('ase.evidence.representation.requested_answer', return_value=None):
                 notes = []
                 reported = review_session_verdict(store, {}, {}, {**receipt, 'execution_id': 'b'}, 'Ticket-author view',
                                                   set(), set(), {}, unverified_notes=notes)
-        self.assertEqual(blocking, ([note], []))
         self.assertEqual(reported, ([], []))
         self.assertEqual(notes, [note])
 

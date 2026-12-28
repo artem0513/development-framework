@@ -12,7 +12,7 @@ import time
 import unittest
 from unittest import mock
 
-from ase import obligations, prompts, remote_work, workspace_state
+from ase import obligations, prompts, remote_report, remote_work, workspace_state
 from ase.__main__ import main
 from ase.finish import _mentions, finish
 from ase.gates import GateService
@@ -122,7 +122,14 @@ class RemoteWorkTestCase(unittest.TestCase):
         self.log.write_text(text, encoding="utf-8")
         return obligations.record(self.store, "sort", evidence_id, result=result, sha=sha, log=self.log, observed="seen")
 
+    def reported(self, sha=SHA, repository="orders-app"):
+        self.log.write_text("Commit " + sha + "\n1 file changed, 1 insertion(+), 1 deletion(-)\ndiff --git a/tests/test_list.py b/tests/test_list.py\n@@ -1 +1 @@\n-old\n+new\n",
+                            encoding="utf-8")
+        remote_report.accept(self.store, "sort", repository, sha=sha, log=str(self.log))
+
     def done_there(self, sha=SHA, repository="orders-app"):
+        if remote_work.task_elsewhere(self.store, "sort"):
+            self.reported(sha, repository)
         obligations.head(self.store, "sort", repository, sha)
         self.record("unit", UNIT_LOG, sha=sha)
         self.record("ac", verdict_log("PASS", sha), sha=sha)
@@ -863,6 +870,7 @@ class GateTests(RemoteWorkTestCase):
         self.assertEqual(self.gate()["blocked_reasons"], ["Task is cancelled"])
 
     def test_the_final_answer_names_a_dropped_subtask(self):
+        from ase.state import write_record
         from ase.workflow import WorkflowController
         self.approved()
         self.tasks.create({**contract(), "id": "rows", "parent_task_id": "sort", "parent_stage_id": "code"})
@@ -870,6 +878,12 @@ class GateTests(RemoteWorkTestCase):
         self.done_there()
         answer = remote_work.finish(self.store, "sort", ["orders-app"])
         self.assertEqual((answer["gate_status"], answer["for_the_owner"]), ("RECORDED", ["Subtask dropped, not done: rows"]))
+        rare = {"path": "app.py", "line": 1, "message": "Loses a line", "occurrence": "rare", "occurrence_reason": "two runs at once"}
+        write_record(self.store.db, "task", "page", {"state": "COMPLETED", "contract": {"parent_task_id": "sort"}}, expected_revision=0)
+        write_record(self.store.db, "gate", "page", {"owner_findings": [rare], "review_doubts": ["The queue"]}, expected_revision=0)
+        told = remote_work.finish(self.store, "sort", ["orders-app"])["for_the_owner"]
+        self.assertEqual(told[1:], ["Review finding for your decision, not blocking (rare: two runs at once): app.py:1 "
+                                    "Subtask page: Loses a line", "Subtask page: The queue"])
 
     def test_an_open_unknown_blocks(self):
         self.approved(contract(unknowns=[{"id": "zone", "statement": "Which time zone?", "status": "UNRESOLVED",
@@ -999,9 +1013,10 @@ class BriefTests(RemoteWorkTestCase):
         texts = {role: remote_work.brief(self.store, "sort", role) for role in remote_work.ROLES}
         for role, brief in texts.items():
             with self.subTest(role=role):
-                self.assertIn("Sort the order list by date, newest first", brief["text"])
-                self.assertIn("R1: The newest order is first", brief["text"])
-                self.assertIn(IN_PLACE, brief["text"])
+                if role != "recheck":
+                    self.assertIn("Sort the order list by date, newest first", brief["text"])
+                    self.assertIn("R1: The newest order is first", brief["text"])
+                    self.assertIn(IN_PLACE, brief["text"])
                 self.assertIn("at most 25 lines", brief["text"])
                 self.assertTrue(brief["ascii"])
                 self.assertEqual(_mentions(brief["text"]), [])
@@ -1010,11 +1025,13 @@ class BriefTests(RemoteWorkTestCase):
             self.assertIn("AC1: The newest order is the first row", texts[role]["text"])
         self.assertIn("S1: Sort the list where it is loaded", texts["implement"]["text"])
         self.assertIn("How the project does it: list order -> the query sorts", texts["implement"]["text"])
-        self.assertLess(texts["implement"]["text"].index("reread the whole diff"), texts["implement"]["text"].index("Commit on a task branch"))
-        self.assertIn("what you searched for repeats and what you removed", texts["implement"]["text"])
+        self.assertIn("Write the tests of this change", texts["implement"]["text"])
+        self.assertIn("already does that job", texts["recheck"]["text"])
         self.assertIn("- unit: this project's own test command", texts["implement"]["text"])
         self.assertIn("Shared code that does what it promises stays", texts["implement"]["text"])
         for role in ("ac", "review"):
+            self.assertIn("a step you left out makes the verdict BLOCKED", texts[role]["text"])
+            self.assertIn("another judge may work on this machine", texts[role]["text"])
             self.assertIn("first line only the word VERDICT", texts[role]["text"])
             self.assertIn("did not write", texts[role]["chat"])
             self.assertIn("Read only", texts[role]["text"])
@@ -1063,7 +1080,7 @@ class BriefTests(RemoteWorkTestCase):
         self.tasks.propose("sort", {"summary": "Sort", "stage_ids": ["code"], "technical": "Order the query. " * 90 + "The last step."},
                            expected_revision=task["revision"])
         self.approve()
-        for role in remote_work.ROLES:
+        for role in ("investigate", "implement", "ac", "review"):
             self.assertIn(request, remote_work.brief(self.store, "sort", role)["text"])
         self.assertIn("The last step.", remote_work.brief(self.store, "sort", "implement")["text"])
 

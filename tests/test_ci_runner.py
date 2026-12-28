@@ -28,6 +28,10 @@ class CanonicalTestRunnerTests(unittest.TestCase):
         return subprocess.run([str(executable or sys.executable), "-B", str(RUNNER), *args],
             cwd=self.base, env=env, capture_output=True, text=True, timeout=15)
 
+    def test_a_run_keeps_the_state_of_its_tests_out_of_the_users_folder(self):
+        environment = RUN_TESTS.pinned_environment(Path("root"))
+        self.assertEqual((environment["TMP"], environment["ASE_HOME"]), ("root", str(Path("root") / "ase-home")))
+
     def test_aliased_temp_is_physical_only_in_the_test_child(self):
         physical = self.base / "physical-temp"
         physical.mkdir()

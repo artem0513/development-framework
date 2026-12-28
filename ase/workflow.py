@@ -561,9 +561,14 @@ class WorkflowController:
                             and item.get("method") and not item.get("missing_coverage")
                             and set(ac["evidence_ids"]).issubset(checked)):
                         accepted.add(ac["id"])
+        from .evidence.representation import requested_answer
+        from .findings import listed
+        from .review.justification_sessions import _payload
         review = roles.get("review", {})
+        answer = requested_answer(self.store, read_record(self.store.db, "verification", task_id + ":review")["payload"])
         clean_review = bool(review.get("summary")) and isinstance(review.get("findings"), list) and all(
-            isinstance(finding, dict) and finding.get("severity") == "P3" for finding in review["findings"])
+            isinstance(finding, dict) and (finding.get("severity") == "P3" or listed(finding))
+            for finding in [*review["findings"], *(_payload(answer).get("findings", []) if answer else [])])
         return sorted(set(progress_tokens(history, groups, contract, stage_id, checked, accepted, clean_review)) | case_tokens)
 
     def reserve_diagnostic(self, task_id, stage_id):
@@ -1141,7 +1146,7 @@ class WorkflowController:
         from .evidence.packets import PacketService
         return PacketService(self, target=_target).packet(task_id, stage_id, part_id, role=role)
 
-    def _request(self, task_id, role, schema, handoff=None):
+    def _request(self, task_id, role, schema, handoff=None, *, requested=()):
         task = self.tasks.snapshot(task_id)
         plan = self.tasks.execution_plan(task_id)
         check = read_record(self.store.db, "checks", task_id)["payload"]
@@ -1198,7 +1203,7 @@ class WorkflowController:
                         else evidence_file(self.store, task['contract'], task_id))
 
             def review_view(logical):
-                for extra in (examples, evidence):
+                for extra in (examples, evidence, *requested):
                     if extra is not None:
                         logical = {**logical, "files": [*logical["files"], extra], "coverage": {
                             **logical["coverage"], "included": [*logical["coverage"]["included"], extra["path"]]}}
@@ -1206,7 +1211,7 @@ class WorkflowController:
                     return justification_sessions.packet(logical, task["contract"])
                 return blind.blind_packet(logical) if blind_pass else logical
 
-            if examples is not None or evidence is not None or blind_pass or justification_pass:
+            if examples is not None or evidence is not None or requested or blind_pass or justification_pass:
                 from .protocol import PacketTooLarge
                 try:
                     packet = amend_packet(packet, review_view,

@@ -10,6 +10,8 @@ import copy
 import json
 from pathlib import Path
 
+from ..evidence.check_inputs import MANIFEST_PATH
+from ..evidence.representation import REQUESTED_PREFIX
 from ..profiles import has_software
 
 POLICY = {'version': 1}
@@ -21,8 +23,8 @@ TITLE = 'Blind review'
 # adequacy prose) carries the author's intent or earlier verdicts.
 KEPT_CONTEXT = ('_ase_context/source_changes.json', '_ase_context/changed_files.json',
                 '_ase_context/change_impact.json', '_ase_context/omitted_sources.json',
-                '_ase_context/actual_checks.json', '_ase_context/review_examples.md')
-KEPT_PREFIXES = ('_ase_context/logs/', '_ase_context/baseline_logs/')
+                '_ase_context/actual_checks.json', '_ase_context/review_examples.md', MANIFEST_PATH)
+KEPT_PREFIXES = ('_ase_context/logs/', '_ase_context/baseline_logs/', REQUESTED_PREFIX)
 WITHHELD = ('Blind pass: the request, approved proposal, implementation notes and earlier verdicts are withheld. '
             'Judge the change against the base versions and the surrounding project code only.')
 INSTRUCTION = ('Blind review pass. You get the changed source, its base versions (_ase_before/ or _ase_diff/), the change '
@@ -30,7 +32,8 @@ INSTRUCTION = ('Blind review pass. You get the changed source, its base versions
                'inventory and the reader pass on every changed method and new mechanism, comparing each with the base '
                'version and the local precedent around it. Report actionable defects P0-P3; P0/P1/P2 block. Necessity and '
                'scope are judged by the separate scope pass: do not report them, and leave unverified_material empty '
-               'unless correctness itself cannot be established from the supplied code.')
+               'unless correctness itself cannot be established from the supplied code; then name the exact repository '
+               'path of the file that would settle it.')
 CONFLICT_FIELD = 'blind_requirement_conflicts'
 QUOTE_LIMIT = 1000  # A quoted requirement sentence, not a document.
 CONFLICT_INSTRUCTION = (' handoff.blind_findings lists blocking findings of the independent blind pass, which did not see '
@@ -115,7 +118,7 @@ def dismissed(store, contract, task_id, blind_receipt):
             and _normal(row['requirement_quote']) and _normal(row['requirement_quote']) in text}
 
 
-def blind_gate(store, contract, task_id, stage_id, current):
+def blind_gate(store, contract, task_id, stage_id, current, unverified_notes):
     """(blocked, rejected, dismissed notes) for the blind pass of this gate."""
     if not enabled(contract):
         return [], [], []
@@ -126,6 +129,6 @@ def blind_gate(store, contract, task_id, stage_id, current):
     receipt = read_record(store.db, 'verification_blind', key(task_id, stage_id))['payload']
     quotes = dismissed(store, contract, task_id, receipt)
     blocked, rejected = review_session_verdict(store, contract, current, receipt, TITLE, executions, sessions,
-                                               {}, dismissed=frozenset(quotes))
+                                               {}, unverified_notes=unverified_notes, dismissed=frozenset(quotes))
     notes = [f'Blind review finding {finding} contradicts the requirement "{quote[:300]}"' for finding, quote in quotes.items()]
     return blocked, rejected, notes

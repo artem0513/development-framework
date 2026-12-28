@@ -129,10 +129,10 @@ def evaluate_gate(contract, current, receipts, judgments):
     if contract.get("review_format") == {"version": 2} and "review" in roles and not isinstance(roles["review"].get("unverified_material"), list):
         blocked.append("Independent review result lacks the review format v2 fields")
     unverified = roles.get("review", {}).get("unverified_material")
-    if isinstance(unverified, list) and unverified:
-        # Review format v2: the reviewer could not establish these with the supplied evidence.
-        blocked.extend("Independent review could not verify material change: " + str(item)[:300] for item in unverified[:20])
-    from .findings import disposition_result, finding_id, applies
+    doubts = None if "review" not in roles else [
+        "Independent review could not verify material change: " + str(item)[:300]
+        for item in (unverified if isinstance(unverified, list) else [])]
+    from .findings import disposition_result, finding_id, applies, listed
     dispositions, disposed = current.get("finding_dispositions") or {}, []
     for finding in roles.get("review", {}).get("findings", []):
         if not isinstance(finding, dict) or finding.get("severity") not in {"P0", "P1", "P2", "P3"}:
@@ -140,7 +140,7 @@ def evaluate_gate(contract, current, receipts, judgments):
         elif finding["severity"] in {"P0", "P1", "P2"} and applies(finding, dispositions.get(finding_id(finding))):
             disposition = dispositions[finding_id(finding)]
             disposed.append(disposition_result(finding, disposition))
-        elif finding["severity"] in {"P0", "P1", "P2"}:
+        elif finding["severity"] in {"P0", "P1", "P2"} and not listed(finding):
             rejected.append(finding["severity"] + ": " + str(finding.get("message", "Blocking review finding")))
     if current.get("protected_changed"):
         rejected.append("Unauthorized protected file changes: " + ", ".join(current["protected_changed"]))
@@ -155,7 +155,7 @@ def evaluate_gate(contract, current, receipts, judgments):
         if unknown.get("status", "UNRESOLVED") == "UNRESOLVED":
             blocked.append("Unresolved parent obligation: " + unknown["id"])
     extra = {"disposed_findings": disposed} if disposed else {}
-    return {**extra, "status": "REJECTED" if rejected else "BLOCKED" if blocked else "APPROVED",
+    return {**extra, "review_doubts": doubts, "status": "REJECTED" if rejected else "BLOCKED" if blocked else "APPROVED",
             "rejected_reasons": list(dict.fromkeys(rejected)), "blocked_reasons": list(dict.fromkeys(blocked)),
             "reasons": list(dict.fromkeys(rejected + blocked)), "contract_hash": current.get("contract_hash"),
             "proposal_hash": current.get("proposal_hash"), "plan_hash": current.get("plan_hash"),
@@ -827,10 +827,10 @@ class GateService:
         current["protected_changed"] = self.unauthorized_protected(task, source)
         high = read_record(self.store.db, "high_risk_approval", task_id)["payload"]
         current["high_risk_approved"] = self._approved_source(task, source, high)
-        from .findings import Findings
+        from .findings import Findings, applies, listed
         findings = Findings(self.store)
         current["finding_dispositions"] = findings.current(task_id)
-        from .obligations import gate_view
+        from .obligations import gate_view, handed_over
         current["recorded_evidence"], open_steps = gate_view(self.store, task, current["checks"], stage_id)
         result = evaluate_gate(task["contract"], current, receipts, [])
         result['test_adequacy_sha256']=current['test_adequacy_sha256']
@@ -892,10 +892,30 @@ class GateService:
                 reason = "run the task again to recompute it from the base ref"
             if foreign:
                 extra.append("Source baseline was recorded for another repository/base: " + reason)
-        part_blocked, part_rejected = part_gate(self.store, task["contract"], task_id, stage_id, current, changed_paths)
-        from .review.blind import blind_gate
-        blind_blocked, blind_rejected, blind_dismissed = blind_gate(self.store, task["contract"], task_id, stage_id, current)
+        from .evidence.representation import known_sessions, part_key, parts, requested_answer, settled_doubts
+        from .review import blind
+        noted, doubts, blind_record = [], [], ("verification_blind", blind.key(task_id, stage_id))
+        part_blocked, part_rejected = part_gate(self.store, task["contract"], task_id, stage_id, current, changed_paths, doubts)
+        blind_blocked, blind_rejected, blind_dismissed = blind.blind_gate(
+            self.store, task["contract"], task_id, stage_id, current, doubts)
         part_blocked, part_rejected = part_blocked + blind_blocked, part_rejected + blind_rejected
+        gate_key = task_id if stage_id is None else task_id + ":" + stage_id
+        review = next((receipt for receipt in receipts if receipt.get("role") == "review"), {})
+        own = (review.get("bindings") or {}).get("verification_context_sha256") == current["verification_context_sha256"]
+        if result.get("review_doubts") is None or not own:
+            result["review_doubts"] = (read_record(self.store.db, "gate", gate_key)["payload"] or {}).get("review_doubts", [])
+        elif result["review_doubts"]:
+            disposed = {key for key, row in current["finding_dispositions"].items() if applies(row, row)}
+            executions, sessions = known_sessions(self.store, task_id, stage_id, current, extra=[blind_record, *(
+                ("verification_part", part_key(task_id, stage_id, part["id"])) for part in parts(task["contract"]))])
+            result["review_doubts"], found = settled_doubts(
+                self.store, task["contract"], current, review, "Independent review", executions, sessions, {},
+                result["review_doubts"], dismissed=disposed)
+            part_rejected = part_rejected + found
+        if stage_id is None:
+            noted, below = handed_over(self.store, task_id, task["contract"])
+            doubts += below
+        result["review_doubts"] = list(dict.fromkeys(result["review_doubts"] + doubts))
         if blind_dismissed:
             result['blind_dismissed'] = blind_dismissed
         if stage_id is None:
@@ -956,14 +976,18 @@ class GateService:
         if stage_id is not None:
             result["stage_id"] = stage_id
         with transaction(self.store.db) as db:
-            from .evidence.representation import MAX_QUOTED_CHARACTERS, part_key, parts
+            from .evidence.representation import MAX_QUOTED_CHARACTERS
 
-            current_reviews = [read_record(db, 'verification', task_id + ':review')['payload']]
+            current_reviews = [read_record(db, 'verification', task_id + ':review')['payload'], read_record(db, *blind_record)['payload']]
             current_reviews.extend(read_record(db, 'verification_part', part_key(task_id, stage_id, part['id']))['payload']
                                    for part in parts(task['contract']))
+            current_reviews += [requested_answer(self.store, receipt) for receipt in current_reviews if receipt]
             pending = ["Review finding journal: " + reason for receipt in current_reviews
                        if (reason := findings.projection_error(task_id, stage_id, receipt))]
             open_findings, journal_disposed = findings.review_obligations(task, stage_id, current["finding_dispositions"])
+            result["owner_findings"] = [
+                {"id": row["id"], **row["finding"]} for row in open_findings if listed(row["finding"])] + noted
+            open_findings = [row for row in open_findings if not listed(row["finding"])]
             if journal_disposed:
                 decisions = {row["id"]: row for row in [*result.get("disposed_findings", []), *journal_disposed]}
                 result["disposed_findings"] = list(decisions.values())
@@ -1004,7 +1028,6 @@ class GateService:
                     result['reasons'] = list(dict.fromkeys(result['reasons'] + [reason]))
                     if result['status'] == 'APPROVED':
                         result['status'] = 'BLOCKED'
-            key = task_id if stage_id is None else task_id + ":" + stage_id
-            old = read_record(db, "gate", key)
-            write_record(db, "gate", key, result, expected_revision=old["revision"])
+            old = read_record(db, "gate", gate_key)
+            write_record(db, "gate", gate_key, result, expected_revision=old["revision"])
         return result

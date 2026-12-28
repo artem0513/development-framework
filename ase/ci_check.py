@@ -108,6 +108,11 @@ def _holds_key(line):
     return any(len(set(run)) > 9 for run in runs)
 
 
+def weaker(added, removed):
+    lost = sum(bool(ASSERTION.search(line)) for line in removed) - sum(bool(ASSERTION.search(line)) for line in added)
+    return any(SKIP_MARKER.search(line) for line in added), lost > 0
+
+
 def _keys(repo, base, head):
     keys, blocks, commit, path, added = set(), set(), '', '', ''
     with tempfile.TemporaryFile() as log:
@@ -362,11 +367,9 @@ def _checks(repo, base, head, findings, *, max_lines, max_files, allow_protected
         if row['status'] == 'D' or row['binary']:
             continue
         added, removed = _added_removed(repo, base, head, row['path'], sources.get(row['path']))
-        if any(SKIP_MARKER.search(line) for line in added):
-            skipped.append(row['path'])
-        lost = sum(bool(ASSERTION.search(line)) for line in removed) - sum(bool(ASSERTION.search(line)) for line in added)
-        if lost > 0:
-            weakened.append(row['path'])
+        for paths, found in zip((skipped, weakened), weaker(added, removed)):
+            if found:
+                paths.append(row['path'])
     if skipped:
         add('INFO' if allow_test_skip else 'REVIEW', 'test_skip_added',
             'Skip/xfail/ignore markers were added to tests; owner review required (a conditional skip may be legitimate).', skipped)

@@ -259,7 +259,8 @@ class Journal:
                 raise ValueError("Stale project context revision; reload and reconcile")
             session = self.session(task_id, session_id)
             if session["payload"] and session["payload"]["status"] != "RUNNING":
-                raise ValueError("CONFLICT: session already closed under another closure key")
+                raise ValueError("CONFLICT: session already closed under another closure key; another closure of this task takes a "
+                                 "--session-id of its own")
             self._verify_artifacts(value.get("artifacts", []))
             reason = value["finish_reason"]
             plan = self.tasks.execution_plan(task_id)
