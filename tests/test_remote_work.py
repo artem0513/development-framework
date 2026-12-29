@@ -1131,6 +1131,9 @@ class BriefTests(RemoteWorkTestCase):
         for role in ("ac", "review"):
             self.assertIn("already on the server is the lead's matter and no finding", texts[role])
             self.assertIn("starts with STEP and its number", texts[role])
+        for role in ("implement", "ac", "review"):
+            for text in (texts[role], remote_work.brief(self.store, "sort", role, short=True)["text"]):
+                self.assertRegex(text, r"by (its )?process id, never by")
         self.assertIn("a new test must fail", texts["review"])
         self.assertNotIn("a new test must fail", texts["ac"])
         self.assertIn("leave that out", texts["ac"])

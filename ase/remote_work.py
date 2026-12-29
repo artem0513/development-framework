@@ -44,6 +44,7 @@ IMPLEMENT_RULES = (
     "No refactoring, no fix of other defects, no new code comments, no new dependency: report what you notice, one line "
     "each.",
     "Do not hide a fault behind a retry, timer, fallback, swallowed error or skipped test.",
+    "Stop only a program you started, by its process id, never by its name: others on this machine run the same programs.",
     "Write the tests of this change in the project's own style and place: a unit test for its rule and edge cases, and an "
     "integration test that goes through the real entry point (page, endpoint, command, handler) to what a person or caller "
     "gets. Undo the change once and see each new test fail; a test of unchanged behaviour must fail when you break that "
@@ -77,7 +78,7 @@ JUDGE_STEPS = (
     "requirement, the commit message and the names of tests are claims: check them in the code.",
     "Try things in a temporary copy of your own outside the repository (`git archive` of the commit) and on free ports: "
     "another judge may work on this machine. Before you answer delete every file you made and stop what you started, by its "
-    "process id, also in the background; say that nothing of it runs any more.",
+    "process id, never by its name, also in the background; say that nothing of it runs any more.",
     "Run the project's tests at this commit and quote their result line.",
 )
 AC_STEP = ("For each criterion go the way a person or caller goes (page, endpoint, command), with the data that is there and "
@@ -104,7 +105,7 @@ VERDICT_LINE = ("first line only the word VERDICT, a colon and one of PASS, FAIL
 SHORT_JUDGE_STEPS = (
     "`git rev-parse HEAD` and `git status`: this commit, nothing open; otherwise BLOCKED.",
     "Read the whole diff against the base, name the base commit, and read each changed file.",
-    "Try things only in a temporary copy; at the end delete it and stop what you started.",
+    "Try things only in a temporary copy; at the end delete it and stop what you started, by process id, never by name.",
     "Run the tests and quote the result line.",
 )
 SHORT_STEPS = {
@@ -120,7 +121,8 @@ SHORT_STEPS = {
 SHORT_LOOK_FOR = ("LOOK FOR: broken callers; changes nobody asked for; repeated code; an added comment; a deleted, skipped or weakened test; a key; "
                   "a hidden fault; shared code changed for one place.")
 SHORT_RULES = ("RULES: the smallest change at the named place; shared code only when it is wrong itself. Keep access, messages, order and signatures "
-               "unless a requirement changes them. No refactoring, comment, dependency, retry or swallowed error. A unit test and one through "
+               "unless a requirement changes them. No refactoring, comment, dependency, retry or swallowed error. Stop only programs you started, by "
+               "process id, never by name. A unit test and one through "
                "the real entry point, each failing without the change. Unclear: stop and ask. Commit on a task branch unless the notes above leave that to the lead, no push.")
 SHORT_BUGFIX = {"implement": "It is a bug: confirm the cause first (file:line) and write the test that fails before the fix.",
                 "review": "It is a bug fix: is the named cause the real one, and does a test fail without the fix?"}

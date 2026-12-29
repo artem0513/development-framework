@@ -32,7 +32,7 @@ HOOK_TIMEOUT_SECONDS = 400
 TARGETS_HELP = ('The hooks of each bot go into a personal file: .claude/settings.local.json, .codex/hooks.json or '
                 '.github/copilot/settings.local.json. Its other keys and hooks stay, an entry that is already there is not added twice, '
                 'and outside the repository of the framework itself Git does not see the file. The shared .claude/settings.json and the '
-                'settings of the user are never touched. Before a shell command the guard denies --no-verify, force pushes and PR merges '
+                'settings of the user are never touched. Before a shell command the guard denies --no-verify, force pushes, PR merges and stopping programs by name '
                 'and stops a push to the default branch; each message of the owner is recorded, so that an approval can cite prompt:<id>. '
                 'Claude and Codex also get a Stop hook that sends back a reply claiming completion while a managed task has open items, '
                 'and the live status of these tasks. ')

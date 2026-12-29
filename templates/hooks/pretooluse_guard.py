@@ -24,7 +24,8 @@ COPILOT_POWERSHELL_TOOL = 'powershell'
 COPILOT_SHELL_TOOLS = {'bash', COPILOT_POWERSHELL_TOOL}
 CLAUDE_SHELL_TOOLS = {'Bash', 'PowerShell'}
 SHELLS = {'bash', 'sh', 'zsh', 'cmd', *POWERSHELL_EXECUTABLES}
-SHELL_CARRIERS = {'ssh', 'docker', 'podman', 'kubectl', 'wsl', 'winpty', 'sudo', 'env', 'timeout'}
+ELSEWHERE = {'ssh', 'docker', 'podman', 'kubectl'}
+SHELL_CARRIERS = {*ELSEWHERE, 'wsl', 'winpty', 'sudo', 'env', 'timeout'}
 SHELL_COMMAND_FLAGS = {'-c', '-lc', '-command', '/c', '//c'}
 ENTER_AND_KEEP = {'pushd', 'push-location'}
 FOLDER_COMMANDS = {'cd', 'chdir', 'sl', 'set-location', *ENTER_AND_KEEP}
@@ -63,6 +64,9 @@ PLAIN_PUSH = re.compile(PLAIN_START + PLAIN_GIT + r'push(?:[ \t]+(?:-u|--set-ups
 PLAIN_ADDS = re.compile(PLAIN_START + '(?:' + PLAIN_GIT + r'add(?:[ \t]+(?:-A|--all|-u|--update|-v|--verbose|--|' + PLAIN_PATH
                         + r'))+[ \t]*(?:&&|;|\r?\n)\s*)+(?=' + PLAIN_GIT + r'commit\b)')
 RUN_INSIDE = 'run git {} as its own command from inside the repository (on Windows write its folder as C:/...).'
+STOP_BY_NAME = ('Stopping programs by name also ends those of the owner and of other sessions. Find the process id of the one you started '
+                '(netstat -ano, Get-NetTCPConnection or pgrep -af) and stop that id: taskkill /PID N, Stop-Process -Id N or kill N.')
+NOT_BY_NAME = re.compile(r'-(?:[PFg0]|-parent|-pidfile|-pgroup|-help)')
 MOVE_SOURCES = 20
 MOVE_FOLDERS = 300
 MOVE_BYTES = 1024 * 1024
@@ -360,8 +364,29 @@ def _readiness(cwd, framework):
                     + '\n'.join(result.get('summary', [])[:READINESS_SUMMARY_LINES]))
 
 
+def _stops_by_name(command, powershell):
+    listed = False
+    for words in _segments(command, powershell):
+        words = _unwrapped(_remember(words, {}, powershell))
+        if not words or words[0] in (OPEN, CLOSE, LOOSE):
+            continue
+        tool, rest = _name(words[0].lower()), [word for word in words[1:] if not REDIRECT.match(word)]
+        given, by_id = [word for word in rest if not word.startswith(('-', '/'))], '-id' in map(str.lower, rest)
+        if tool in ELSEWHERE and any(_name(word) in SHELLS for word in rest):
+            return False
+        if (tool == 'taskkill' and any(re.match(r'[-/]{1,2}im\b|imagename\b', word, re.I) for word in rest)
+                or tool in ('pkill', 'killall') and given and not any(map(NOT_BY_NAME.match, rest))
+                or (tool in ('stop-process', 'spps') or powershell and tool == 'kill')
+                and not by_id and (listed and not given or any(re.match(r'-(?:n|pr)', word, re.I) for word in rest))):
+            return True
+        listed = tool in ('get-process', 'gps') and bool(given) and not by_id
+    return False
+
+
 def check(command, cwd, ci_base=None, framework=None, depth=0, powershell=False, comments=False, before=False,
           folder=None, base=None):
+    if _stops_by_name(command, powershell):
+        return 'deny', STOP_BY_NAME
     added = depth == 0 and bool(PLAIN_ADDS.match(command))
     place, warning, base = folder or cwd, None, ci_base if base is None else base
     previous, kept, outer, branches, known = place, [], [], {}, {}

@@ -27,12 +27,12 @@ HOOK_QUESTION = (
     'Add the framework hooks for {agents}? They record your messages, so that an approval can point to your own words. {effects} '
     'They are kept in a local file that Git does not see, and can be removed at any time. Recommended, unless your workplace forbids hooks.')
 HOOK_EFFECTS = {
-    'claude': 'In Claude Code they stop a force push, --no-verify, a merge and an added code comment, and wait for your click before a push '
+    'claude': 'In Claude Code they stop a force push, --no-verify, a merge, closing programs by name and an added code comment, and wait for your click before a push '
               'to the main branch. They also send the bot back to look into the project when it asks, recommends or refuses after opening '
               'almost nothing, and over its own new code; that makes coding tasks longer and asks the haiku model.',
-    'codex': 'In Codex they stop a push to the main branch, a force push, --no-verify, a merge and an added code comment, once you have '
+    'codex': 'In Codex they stop a push to the main branch, a force push, --no-verify, a merge, closing programs by name and an added code comment, once you have '
              'reviewed them in its hook settings.',
-    'copilot': 'In Copilot they stop a push to the main branch, a force push, --no-verify and a merge.'}
+    'copilot': 'In Copilot they stop a push to the main branch, a force push, --no-verify, a merge and closing programs by name.'}
 AGAIN = 'Run the same command again with '
 LOCAL_MARKER = '.devframework/config.toml selects project-local configuration'
 SKILL_FOLDERS = {'codex': '.agents/skills', 'claude': '.claude/skills', 'copilot': '.github/skills'}

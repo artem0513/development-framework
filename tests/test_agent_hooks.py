@@ -74,6 +74,34 @@ class GuardTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual((guard.check(command, '.', powershell=True) or ('none',))[0], 'deny')
 
+    def test_programs_are_stopped_by_process_id_and_not_by_name(self):
+        bash = ('taskkill /F /IM python.exe', 'cd app && taskkill //F //IM python.exe >/dev/null 2>&1; sleep 1', 'TASKKILL.EXE -im node.exe',
+                'MSYS_NO_PATHCONV=1 taskkill /F /T /IM node.exe', 'taskkill /F /FI "IMAGENAME eq python.exe"', 'pkill -f "app.py 8765"',
+                'NODE_ENV=test pkill -9 node', 'sudo killall node', 'cmd //c "taskkill /IM python.exe"', 'npm test; pkill node 2>/dev/null || true',
+                'powershell -Command "Stop-Process -Name python"', 'powershell -Command "Get-Process python | Stop-Process"', 'bash -c "pkill node"')
+        powershell = ('Stop-Process -Name python -Force', 'spps -ProcessName node', 'kill -Name node', 'taskkill /IM python.exe /F',
+                      'Get-Process python | Stop-Process -Force', 'Get-Process -Name node -ErrorAction SilentlyContinue | Stop-Process')
+        for shell, commands in ((False, bash), (True, powershell)):
+            for command in commands:
+                with self.subTest(command=command):
+                    self.assertEqual(guard.check(command, '.', powershell=shell), ('deny', guard.STOP_BY_NAME))
+        bash = ('taskkill /F /PID 4120', 'MSYS_NO_PATHCONV=1 taskkill //PID 4120 //T //F', 'kill -9 4120', 'kill $pid', 'pkill -P 4120', 'pkill -F server.pid',
+                'command -v pkill >/dev/null 2>&1 && echo yes', 'pkill --help 2>&1 | head', 'pgrep -af vite; lsof -ti:5173 | xargs kill',
+                'docker ps -q --filter name=web | xargs docker kill', 'echo "never taskkill /IM python.exe"', 'git commit -m "no pkill node"',
+                'tasklist /FI "IMAGENAME eq python.exe"', 'ssh host "pkill -f server"', 'kill $(cat server.pid)',
+                "ssh host bash -s <<'EOF'\npkill -f old-server\nsystemctl restart app\nEOF", "docker exec -i web bash <<'EOF'\npkill node\nEOF")
+        powershell = ('Stop-Process -Id 4120 -Force', 'Stop-Process 4120', 'Stop-Process -Id $p.Id -Force', 'Get-Process python', '$p | Stop-Process',
+                      'Get-Process python; Stop-Process -Id 4120', 'Get-Process -Id 4120 -ErrorAction SilentlyContinue | Stop-Process',
+                      'Get-Process node | Select-Object Id; $p | Stop-Process -Force', 'Stop-Service -Name spooler', 'kill 4120',
+                      'Stop-Process -Id (Get-Process -Name node | Where-Object { $_.Path -like "*orders*" }).Id -Force',
+                      'Get-Process node | Where-Object { $_.Id -notin $before } | Stop-Process -Force',
+                      'Get-Process node | Select-Object Id\nGet-NetTCPConnection -LocalPort 5173 | ForEach-Object { Stop-Process -Id $_.OwningProcess }',
+                      'Get-CimInstance Win32_Process -Filter "Name=\'node.exe\' and CommandLine like \'%orders%\'" | % { Stop-Process -Id $_.ProcessId }')
+        for shell, commands in ((False, bash), (True, powershell)):
+            for command in commands:
+                with self.subTest(command=command):
+                    self.assertIsNone(guard.check(command, '.', powershell=shell))
+
     def test_allows_feature_pushes_and_ordinary_commands(self):
         for command in ('git push origin feature/x', 'git push -u origin HEAD', 'git status', 'gh pr view 3',
                         'python -m unittest', 'echo "git push origin main is blocked"',
