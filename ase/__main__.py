@@ -409,6 +409,8 @@ def parser():
     brief.add_argument("--repository", help="Needed when the task has several repositories on another machine")
     brief.add_argument("--short", action="store_true", help="For a window where the text is typed and nothing can be copied out: the same "
                        "steps in a few words, and no diff in the answer")
+    brief.add_argument("--limit", type=int, metavar="CHARACTERS", help="Also give the text cut into messages of at most this length, each to be "
+                       "answered before the next is sent")
     items = task.add_parser("open-items", help="What keeps managed tasks from being done: recorded evidence and e2e clauses, "
                             "BLOCKED results, plan steps and, when the repositories are here, the gate")
     chosen = items.add_mutually_exclusive_group()
@@ -532,7 +534,7 @@ def _task_command(store, action, args):
                                    user_message_ref=args.user_message_ref, reason=args.reason)
     if action == "brief":
         from .remote_work import brief
-        return brief(store, args.task_id, args.role, args.repository, args.short)
+        return brief(store, args.task_id, args.role, args.repository, args.short, args.limit)
     if action == "status":
         from .tasks import owner_notes
         from .usage import task_usage

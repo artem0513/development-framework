@@ -686,7 +686,11 @@ class ResumeAndCancelTests(ObligationTestCase):
         self.assertEqual(brief["plan"]["steps"][0], "Implement the flow")
         self.assertEqual([row["words"] for row in brief["owner_replies"]], ["Approved"])
         self.assertTrue(any("plan step S1 open" in item for item in brief["open_items"]), brief["open_items"])
-        self.assertIn("this list leaves the gate out", brief["open_items"][-1])
+        self.assertIn("this list leaves the gate out", brief["open_items_notes"][-1])
+        listed = {"tasks": [{"items": []}], "summary": ["Task T1 (COMPLETED): no open items", "- note: nothing was verified here"]}
+        with patch.object(obligations, "report", return_value=listed):
+            done = Continuity(self.store).brief(task)
+        self.assertEqual((done["open_items"], done["open_items_notes"]), ([], ["- note: nothing was verified here"]))
         self.assertEqual(brief["uncommitted"], ["unknown: no Git root in this folder"])
         self.assertLess(len(json.dumps(brief)), len(json.dumps(Continuity(self.store).restore(task), default=str)))
 

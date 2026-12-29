@@ -5,7 +5,7 @@ import re
 from .ci_check import KEY_FILE, PRIVATE_KEY, TEST_PATH, _holds_key, weaker
 from .core import redact
 from .framework import short
-from .obligations import HEADS_KIND, elsewhere, head, keep_log, plan_steps, read_log
+from .obligations import HEADS_KIND, REPORT_LIMIT_BYTES, elsewhere, head, keep_log, plan_steps, read_log, technical_lines
 from .review.comments import NOT_CODE, added as added_comments, language
 from .review.hunks import load_patterns
 from .state import read_record, text, transaction, write_record
@@ -13,12 +13,14 @@ from .store import now
 from .tasks import TERMINAL_STATES, TaskService
 
 KIND = "remote_report"
-REPORT_LIMIT_BYTES = 1024 * 1024
 SMALLEST_LOOK = 8
 WHOLE_DIFF = ("the total of the whole change once, as `git diff --shortstat <branch it will merge into>...HEAD` prints it, then the "
               "diff as `git -c core.quotepath=off diff --no-ext-diff --no-textconv --no-color <branch it will merge into>...HEAD` prints "
               "it, a long one in several messages, each starting with a line like PART 2 of 5")
-NOT_READ = "nothing of the change was read here: added comments, lost or weakened tests and keys are found only by the review there"
+NOT_READ = ("of the change only the assistant's own word on added comments and tests was read here: weakened tests, keys and the rest are "
+            "found only by the review there")
+DECLARED = {"COMMENTS ADDED": "how many comment lines the diff against the base adds (print it, do not recall), as a number like COMMENTS ADDED: 0, then the lines",
+            "TESTS ADDED": "how many tests the diff against the base adds, as a number like TESTS ADDED: 2, then their names"}
 AGAIN = "Change nothing and make no commit. Send again: "
 PART_LINE = re.compile(r"(?im)^(?![+\- ])[^\w\n]*part (\d+) of \d+\b")
 FILE_LINE = re.compile(r'(\s*)diff --git (.+)')
@@ -130,9 +132,21 @@ def _faults(files, patterns, whole):
     return {"problems": [redact(problem) for problem in found], "keys": keys, "unread": unread}
 
 
+def _stated(report, before):
+    stated, again = dict(before), []
+    for name, asked in DECLARED.items():
+        lines = re.findall(r"(?im)^(?!\+)[^\w\n]*(?:\d+ ?[.)|][^\w\n]*)?" + name + r"\b(.*)$", report)
+        number = lines and re.match(r"\W*(\d+)\b", lines[-1])
+        if number:
+            stated[name] = int(number[1])
+        elif lines or name not in before:
+            again.append("a line " + name + ": " + asked)
+    return stated, again
+
+
 def _untouched(task, files):
     proposal = task.get("proposal") or {}
-    planned = NAMED_FILE.findall("\n".join([str(proposal.get("technical") or ""), *(step["text"] for step in plan_steps(task))]))
+    planned = NAMED_FILE.findall("\n".join([*technical_lines(proposal.get("technical")), *(step["text"] for step in plan_steps(task))]))
     return [name for name in dict.fromkeys(planned) if language(name) and not any(("/" + path).endswith("/" + name) for path in files)]
 
 
@@ -173,6 +187,9 @@ def accept(store, task_id, repository, *, sha, log, look=False, without_diff=Non
     (files, said), same = read_diff(report), bool(old) and old["sha"] == sha
     lost = _missing(report, files)
     again = left_out("recheck" if look else None, said, sha)
+    before = old.get("stated", {}) if same else {}
+    stated, unstated = _stated(report, before) if lost and (old["without_diff"] if same else without_diff) else ({}, [])
+    again += unstated
     if lost and not same and not without_diff:
         again.append("the whole diff, or the part of it that is missing or was cut off: " + WHOLE_DIFF + " (" + lost + ")")
     answer = {"repository": repository, "sha": sha}
@@ -192,8 +209,11 @@ def accept(store, task_id, repository, *, sha, log, look=False, without_diff=Non
                  "without_diff": without_diff if lost else None, "report_sha256": digest}
         if not lost and len(names) == 1:
             answer["named_in_the_plan_but_not_changed"] = _untouched(task, files)
-    entry.update(accepted={**(old["accepted"] if same else {}), **_answered(entry["problems"], answers)}, recorded=now())
-    if look or not (same and lost):
+    entry.update(stated=stated, recorded=now())
+    listed = _listed(entry)
+    accepted = {**(old["accepted"] if same else {}), **_answered(_listed(old) if same else listed, answers)}
+    entry["accepted"] = {problem: reason for problem, reason in accepted.items() if problem in listed}
+    if look or not (same and lost) or stated != before:
         entry["look_log" if look else "log"] = keep_log(store, task_id, redact(report).encode("utf-8"))
     entry["looked"] |= look
     with transaction(store.db) as db:
@@ -211,8 +231,15 @@ def accept(store, task_id, repository, *, sha, log, look=False, without_diff=Non
     return answer
 
 
+def _listed(entry):
+    comments, tests = (entry.get("stated", {}).get(name) for name in DECLARED)
+    return [*entry["problems"],
+            *([f"Remove the comment lines you added ({comments})."] if comments else []),
+            *(["No test was added: write the tests of this change."] if tests == 0 else [])]
+
+
 def _open(entry):
-    return [*(f"{number}. {problem}" for number, problem in enumerate(entry["problems"], 1) if problem not in entry["accepted"]),
+    return [*(f"{number}. {problem}" for number, problem in enumerate(_listed(entry), 1) if problem not in entry["accepted"]),
             *entry["keys"]]
 
 

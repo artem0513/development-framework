@@ -24,6 +24,7 @@ RESULTS = ("PASS", "FAIL", "BLOCKED")
 STEP_STATUSES = ("open", "done", "awaiting-owner", "dropped-by-owner")
 OPEN_STEP_STATUSES = ("open", "awaiting-owner")
 LOG_EXCERPT_LIMIT_BYTES = 64 * 1024
+REPORT_LIMIT_BYTES = 1024 * 1024
 GATE_REASON_LIMIT = 8
 WAITING_LIMIT = 3
 HELPER_LIMIT = 8
@@ -117,6 +118,14 @@ def _approved(store, task):
     return approval
 
 
+def technical_lines(value):
+    if isinstance(value, dict):
+        return [str(name) + ": " + "; ".join(technical_lines(part)) for name, part in value.items()]
+    if isinstance(value, list):
+        return [line for part in value for line in (["; ".join(technical_lines(part))] if isinstance(part, (dict, list)) else technical_lines(part))]
+    return [] if value is None else str(value).strip().splitlines()
+
+
 def plan_steps(task):
     steps = (task.get("proposal") or {}).get("steps") or []
     if isinstance(steps, str):
@@ -136,6 +145,13 @@ def read_log(log, limit=LOG_EXCERPT_LIMIT_BYTES):
     if not raw.strip():
         raise ValueError("--log must be a nonempty log excerpt of at most " + str(limit) + " bytes")
     return decoded(raw)
+
+
+def final_answer(answer):
+    *_, last = re.split(r"(?m)^[^\w\n]*ANSWER BEGIN[^\w\n]*$", answer)
+    if last == answer:
+        return answer, []
+    return last, [] if re.search(r"(?m)^[^\w\n]*ANSWER END[^\w\n]*$", last) else ["the line ANSWER END"]
 
 
 def keep_log(store, task_id, content):
@@ -167,8 +183,10 @@ def record(store, task_id, evidence_id, *, result, sha, log, observed, clause_id
         raise ValueError("--result must be one of " + ", ".join(RESULTS))
     _full_sha(sha)
     text(observed, "observed result", limit=4000)
-    answer = redact(read_log(log))
+    answer, cut = final_answer(redact(read_log(log, REPORT_LIMIT_BYTES))) if verdict else (redact(read_log(log)), [])
     content = answer.encode("utf-8")
+    if len(content) > LOG_EXCERPT_LIMIT_BYTES:
+        raise ValueError("The verdict is longer than " + str(LOG_EXCERPT_LIMIT_BYTES) + " bytes: save it from the line ANSWER BEGIN on")
     if again:
         _full_sha(base, "--base")
         judged = (read_record(store.db, HEADS_KIND, task_id)["payload"] or {}).get(spec["repository"], {}).get("sha")
@@ -189,7 +207,7 @@ def record(store, task_id, evidence_id, *, result, sha, log, observed, clause_id
         from .remote_work import left_out
         here = {row["id"] for row in tasks.execution_plan(task_id)["checks"] if row.get("repository") == spec["repository"]}
         criteria = [row["id"] for row in task["contract"]["acceptance"] if spec["role"] == "ac" and here & set(row["evidence_ids"])]
-        entry["left_out"] = left_out(spec["role"], answer, sha, criteria)
+        entry["left_out"] = left_out(spec["role"], answer, sha, criteria) + cut
     if again:
         entry.update(base=base, **{STAMP_FIELD: stamp()})
     entry["record_sha256"] = hash_value(entry)
@@ -199,7 +217,8 @@ def record(store, task_id, evidence_id, *, result, sha, log, observed, clause_id
         payload = {**(old["payload"] or {}), entry["record_sha256"] if again else _key(evidence_id, clause_id): entry}
         write_record(db, kind, task_id, payload, expected_revision=old["revision"])
         append_event(db, task_id + ":" + kind + ":" + entry["record_sha256"], kind, task_id, entry)
-    problem = _log_problem(spec, entry, _criteria(task, payload, read_record(store.db, DISPOSITIONS_KIND, task_id)["payload"] or {}))
+    problem = _log_problem(spec, entry, _criteria(task, payload, read_record(store.db, DISPOSITIONS_KIND, task_id)["payload"] or {})) or (
+        cut and ("BLOCKED", "the answer ends before " + cut[0] + ": findings may be missing"))
     return {**entry, "problem": problem[1]} if problem else entry
 
 

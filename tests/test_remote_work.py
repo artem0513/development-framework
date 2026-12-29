@@ -335,6 +335,30 @@ class GateTests(RemoteWorkTestCase):
             with self.subTest(row):
                 self.assertNotIn("problem", self.record(role, f"VERDICT: PASS\n{SHA}\n{steps(8)}{row}\n"))
 
+    def test_the_last_marked_answer_of_a_copied_turn_is_the_verdict(self):
+        self.approved()
+        self.done_there()
+        whole = "ANSWER BEGIN\n" + verdict_log("PASS") + "ANSWER END\n"
+        turn = "I start with the tests.\nVERDICT: FAIL\nGROUP 1 OF 2: 3 changes, 3 tests failed\n**ANSWER BEGIN**\n" + verdict_log("BLOCKED") + "ANSWER END\n"
+        self.assertNotIn("problem", self.record("ac", turn + "Once more, complete:\n" + whole + "Tell me when I may close this chat.\n"))
+        self.assertEqual(self.gate()["status"], remote_work.RECORDED)
+        kept = read_record(self.store.db, obligations.RECORDS_KIND, "sort")["payload"]["ac"]["log"]
+        self.assertNotIn("I start with the tests", (self.base / kept).read_text(encoding="utf-8"))
+        for text, problem in ((turn + whole[:-12], "leaves out the line ANSWER END"), (whole.replace("STEP 3", "Then"), "STEP 3"),
+                              (whole.replace("ANSWER END", "VERDICT: FAIL\nANSWER END"), "states another verdict"),
+                              (whole.replace(SHA, NEXT_SHA), "followed by the commit it judged"), (whole + turn, "no line `VERDICT: PASS`")):
+            with self.subTest(problem=problem):
+                self.assertIn(problem, self.record("ac", text)["problem"])
+        failed = verdict_log("FAIL") + "P1 orders/list.py:12 drops orders without a date\n"
+        for later in ("ANSWER BEGIN (complete new answer)\n" + failed + "ANSWER END\n", failed, "My verdict is FAIL after all: orders without a date"):
+            with self.subTest(later=later):
+                self.assertIn("states another verdict", self.record("ac", whole + "Send a complete new answer\n" + later)["problem"])
+        self.assertIn("AC1 FAIL", self.record("ac", whole + "Correction:\nAC1 on the phone: FAIL\n")["problem"].replace(" on the phone:", ""))
+        self.assertIn("findings may be missing", self.record("review", "ANSWER BEGIN\n" + failed, "FAIL")["problem"])
+        self.assertNotIn("problem", self.record("ac", "output\n" * 12000 + whole))
+        with self.assertRaisesRegex(ValueError, "from the line ANSWER BEGIN on"):
+            self.record("ac", "output\n" * 12000 + verdict_log("PASS"))
+
     def test_a_verdict_on_code_here_needs_no_steps_of_a_brief(self):
         value = contract()
         value["evidence"] += [{"id": "here", "kind": "test", "argv": ["python", "-V"]}, {**verdict("review", "."), "id": "own"}]
@@ -1123,10 +1147,10 @@ class BriefTests(RemoteWorkTestCase):
         notes.parent.mkdir(exist_ok=True)
         notes.write_text("Checkout C:/work/orders, base main, `run-tests --offline`\n", encoding="utf-8")
         texts = {role: remote_work.brief(self.store, "sort", role)["text"] for role in remote_work.ROLES}
-        self.assertEqual({text.partition(":")[0] for text in texts.values()}, set(remote_work.TITLES.values()))
+        self.assertEqual({text.partition("\n")[0] for text in texts.values()},
+                         {f"Chat name: {title} of sort (orders-app)" for title in remote_work.TITLES.values()})
         for role, text in texts.items():
             with self.subTest(role=role):
-                self.assertTrue(text.partition("\n")[0].endswith(": task sort, repository orders-app"))
                 self.assertIn("ON THIS MACHINE\nCheckout C:/work/orders", text)
         for role in ("ac", "review"):
             self.assertIn("already on the server is the lead's matter and no finding", texts[role])
@@ -1137,10 +1161,26 @@ class BriefTests(RemoteWorkTestCase):
         self.assertIn("a new test must fail", texts["review"])
         self.assertNotIn("a new test must fail", texts["ac"])
         self.assertIn("leave that out", texts["ac"])
+        notes.write_text("Checkout D:/orders\n\n## Tests\nrun-tests\n\n", encoding="utf-8", newline="\r\n")
+        part = notes.with_suffix("")
+        part.mkdir()
+        for name, words in {"Implement": "# The lead commits\n```\n# start\n", "ac": "No commit", "orders-app": "Never touch D:/live", "Billing.Api": "npm test"}.items():
+            (part / (name + ".md")).write_text(words, encoding="utf-8")
+        for short in (False, True):
+            for role in remote_work.ROLES:
+                brief = remote_work.brief(self.store, "sort", role, short=short)
+                text = brief["text"]
+                with self.subTest(role=role, short=short):
+                    self.assertIn("ON THIS MACHINE\nCheckout D:/orders\n\n## Tests\nrun-tests\n", text)
+                    self.assertIn("Never touch D:/live\n", text)
+                    self.assertNotIn("\r", text)
+                    self.assertEqual(("\n# The lead commits\n```\n# start\n" in text, "No commit" in text), (role == "implement", role == "ac"))
+                    self.assertEqual(sorted(brief["notes_for_others_left_out"], key=str.lower), [
+                        *(["ac"] if role != "ac" else []), "Billing.Api", *(["Implement"] if role != "implement" else [])])
         notes.write_text("Checkout D:/orders", encoding="utf-16")
         self.assertIn("Checkout D:/orders", remote_work.brief(self.store, "sort", "ac")["text"])
         notes.write_text("a" * 5000, encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "at most 4096 bytes"):
+        with self.assertRaisesRegex(ValueError, "more than 4096 bytes"):
             remote_work.brief(self.store, "sort", "ac")
 
     def test_the_short_brief_has_the_same_steps_in_a_fraction_of_the_text(self):
@@ -1167,6 +1207,35 @@ class BriefTests(RemoteWorkTestCase):
         self.assertIn("CHECKS: unit", text)
         self.assertIn("S1: Sort the list where it is loaded", text)
         self.assertIn("Not the diff.", text)
+
+    def test_a_plan_in_any_shape_is_printed_line_by_line(self):
+        task = self.tasks.create(contract())
+        plan = {"files": ["orders/queries.py: order by \"date\"", "tests/test_list.py"], "tests": "tools\\run.cmd test"}
+        rows = [{"file": "orders/queries.py", "change": "order by date"}, {"file": "orders/export.py", "change": "remove the sort"}]
+        for technical, lines in (({**plan, "restart": False}, "files: orders/queries.py: order by \"date\"; tests/test_list.py\nrestart: False\ntests: tools\\run.cmd test\n"),
+                                 (rows, "change: order by date; file: orders/queries.py\nchange: remove the sort; file: orders/export.py\n"),
+                                 ([*plan["files"], "Run:\n" + plan["tests"]], "orders/queries.py: order by \"date\"\ntests/test_list.py\nRun:\ntools\\run.cmd test\n")):
+            task = self.tasks.propose("sort", {"summary": "Sort", "stage_ids": ["code"], "technical": technical}, expected_revision=task["revision"])
+            self.approve()
+            task = self.tasks.snapshot("sort")
+            for short in (False, True):
+                with self.subTest(technical=technical, short=short):
+                    self.assertIn("PLAN\n" + lines, remote_work.brief(self.store, "sort", "implement", short=short)["text"])
+
+    def test_a_brief_is_cut_into_messages_the_window_takes(self):
+        self.approved()
+        text = remote_work.brief(self.store, "sort", "review")["text"]
+        for limit in (260, 700, 1800):
+            messages = remote_work.brief(self.store, "sort", "review", limit=limit)["messages"]
+            with self.subTest(limit=limit):
+                self.assertLessEqual(max(map(len, messages)), limit)
+                self.assertTrue(all(message.startswith(f"Part {number} of a brief: do nothing, answer only READY\n")
+                                    for number, message in enumerate(messages[:-1], 1)))
+                self.assertTrue(messages[-1].startswith("The last part of the brief: now do it\n"))
+                self.assertEqual(" ".join(message.partition("\n")[2] for message in messages).split(), text.split())
+        self.assertEqual(remote_work.brief(self.store, "sort", "review", limit=9000)["messages"], [text])
+        with self.assertRaisesRegex(ValueError, "at least 260"):
+            remote_work.brief(self.store, "sort", "review", limit=100)
 
     def test_a_judge_is_sent_to_the_recorded_commit(self):
         self.approved()

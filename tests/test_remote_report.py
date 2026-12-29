@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 import subprocess
 import unittest
 
@@ -14,6 +15,7 @@ SORTED = "def rows():\n    return sorted(load())\n"
 TEST = {"tests/test_list.py": (None, "def test_newest_first():\n    assert rows() == [2, 1]\n")}
 CHANGE = {"orders/list.py": (LIST, SORTED)}
 LOOKED = steps(4)
+SAID = "COMMENTS ADDED: 0\nTESTS ADDED: 1, test_newest_first"
 KEY = "ghp_" + "aB3dE5fG7hJ9kL1mN2pQ4rS6tU8vW0xY"
 
 
@@ -183,7 +185,7 @@ class ReportTests(RemoteWorkTestCase):
         cut = printed.replace("+    assert rows() == [2, 1]\n", "")
         self.assertNotEqual(cut, printed)
         self.assertIn(AGAIN, self.report(cut, sha=NEXT_SHA)["send"])
-        self.assertIn("Remove the key", self.report(cut, sha=NEXT_SHA, without_diff="the window cuts it")["problems"][0])
+        self.assertIn("Remove the key", self.report(cut, SAID, sha=NEXT_SHA, without_diff="the window cuts it")["problems"][0])
         for path in (self.store.root / "tasks/sort/evidence").iterdir():
             self.assertNotIn(KEY, path.read_text(encoding="utf-8"))
         self.assertNotIn(KEY, json.dumps(answer))
@@ -195,7 +197,7 @@ class ReportTests(RemoteWorkTestCase):
         self.assertEqual(self.report(printed, answers=["2=the project has no tests"])["status"], "ACCEPTED")
         told = remote_work.finish(self.store, "sort", ["orders-app"])["for_the_owner"]
         self.assertIn("The lead kept it: the project has no tests", "\n".join(told))
-        answer = self.report("The diff has 9000 lines", without_diff="9000 lines, read in the pull request", sha=NEXT_SHA)
+        answer = self.report("The diff has 9000 lines", SAID, without_diff="9000 lines, read in the pull request", sha=NEXT_SHA)
         self.assertEqual((answer["status"], answer["not_read"]), ("ACCEPTED", remote_report.NOT_READ))
         self.assertEqual(remote_report.owner_notes(self.store, "sort"),
                          ["orders-app: the change was not read here: 9000 lines, read in the pull request"])
@@ -246,8 +248,61 @@ class ReportTests(RemoteWorkTestCase):
         self.assertEqual(answer["send"], AGAIN + "the full commit id " + NEXT_SHA
                          + "; a line that starts with STEP 3; a line that starts with STEP 4.")
         self.assertEqual(self.report(begun, whole, NEXT_SHA, "- Step 3: once\n - Step 4: committed", look=True, sha=NEXT_SHA, head=False)["status"], "ACCEPTED")
-        self.assertEqual(self.report(LOOKED, cut, look=True, sha=NEXT_SHA, without_diff="the window cuts it")["status"], "ACCEPTED")
+        self.assertEqual(self.report(LOOKED, SAID, cut, look=True, sha=NEXT_SHA, without_diff="the window cuts it")["status"], "ACCEPTED")
         self.assertEqual(self.items(), [])
+
+    def test_without_the_diff_the_assistant_says_which_comments_and_tests_it_added(self):
+        picture = {"without_diff": "the window shows only a picture"}
+        for number, said in enumerate(("Done, 1 file changed", "COMMENTS ADDED: none\nTESTS ADDED: no new tests", "COMMENTS ADDED: 0\nTESTS ADDED:\n- test_a")):
+            with self.subTest(said):
+                answer = self.report(said, sha=str(number + 1) * 40, **picture)
+                self.assertIn("a line TESTS ADDED: how many tests the diff against the base adds, as a number like TESTS ADDED: 2", answer["send"])
+                self.assertEqual("a line COMMENTS ADDED" in answer["send"], number < 2)
+        for number, said in enumerate((SAID, "- **Comments added:** 0 (one removed again)\n- Tests added: 2\n  - test_a", "COMMENTS ADDED: 1\n" + SAID)):
+            with self.subTest(said):
+                self.assertEqual(self.report(said, sha=str(number + 4) * 40, **picture)["status"], "ACCEPTED")
+        answer = self.report("COMMENTS ADDED: 2 (// Arrange, // Act)", "TESTS ADDED: 0 new tests", **picture)
+        self.assertEqual(answer["problems"], ["1. Remove the comment lines you added (2).",
+                                              "2. No test was added: write the tests of this change."])
+        self.assertIn("Remove the comment lines you added", self.items()[0])
+        self.assertEqual(len(self.report("One moment", **picture)["problems"]), 2)
+        self.assertEqual(self.report("I counted wrong", SAID)["status"], "ACCEPTED")
+        looked = self.report(LOOKED, "COMMENTS ADDED: 1 # newest first", "TESTS ADDED: 1", look=True)
+        self.assertEqual(looked["problems"], ["1. Remove the comment lines you added (1)."])
+        self.assertEqual(self.report("COMMENTS ADDED: 0")["status"], "ACCEPTED")
+        entry = read_record(self.store.db, remote_report.KIND, "sort")["payload"]["orders-app"]
+        self.assertIn("COMMENTS ADDED: 0", Path(entry["log"]).read_text(encoding="utf-8"))
+        self.assertEqual(len(self.report(LOOKED, "Correction\n7. COMMENTS ADDED: 2 // Arrange // Act", look=True)["problems"]), 1)
+        for corrected in ("two, // Arrange and // Act", "(corrected) 2"):
+            self.assertIn(AGAIN + "a line COMMENTS ADDED", self.report("COMMENTS ADDED: 0\nCOMMENTS ADDED: " + corrected)["send"])
+        printed = self.diff(CHANGE, TEST)
+        self.assertEqual((self.report(printed)["status"], self.report("COMMENTS ADDED: 1", "TESTS ADDED: 0")["status"]), ("ACCEPTED", "ACCEPTED"))
+
+    def test_a_statement_below_a_cut_diff_is_read(self):
+        cut = self.diff(CHANGE, TEST).partition("def test")[0]
+        self.assertEqual(self.report(cut, "- COMMENTS ADDED: 0\n- TESTS ADDED: 1", without_diff="the window cuts it")["status"], "ACCEPTED")
+        answer = self.report(SAID, cut, "- COMMENTS ADDED: 2\n- TESTS ADDED: 1", without_diff="the window cuts it")
+        self.assertEqual(answer["problems"], ["1. Remove the comment lines you added (2)."])
+
+    def test_a_summary_line_is_no_statement(self):
+        picture = {"without_diff": "the window shows only a picture"}
+        for number, summary in enumerate(("0 comments added, 2 tests added.", "- 2 tests added, 0 skipped, 143 passed", "2 tests added, both fail without the change.")):
+            with self.subTest(summary):
+                self.assertEqual(self.report(SAID, summary, sha=str(number + 1) * 40, **picture)["status"], "ACCEPTED")
+        answer = self.report("1) COMMENTS ADDED: 3 // a // b // c\r\n| 2 | TESTS ADDED | 1 |\r\n3 comments added, 0 removed.", **picture)
+        self.assertEqual(answer["problems"], ["1. Remove the comment lines you added (3)."])
+        self.assertIn(AGAIN + "a line COMMENTS ADDED", self.report("- 3 comments added, 0 removed\n- TESTS ADDED: 1", sha="7" * 40, **picture)["send"])
+
+    def test_a_kept_problem_is_the_printed_one_also_when_the_statement_changes(self):
+        picture = {"without_diff": "the window shows only a picture"}
+        self.assertEqual(len(self.report("COMMENTS ADDED: 2 (// a, // b)\nTESTS ADDED: 0", **picture)["problems"]), 2)
+        answer = self.report(LOOKED, "COMMENTS ADDED: 0\nTESTS ADDED: 0", look=True, answers=["1=the header is demanded"])
+        self.assertEqual(answer["problems"], ["1. No test was added: write the tests of this change."])
+        self.assertNotIn("the header is demanded", "\n".join(remote_report.owner_notes(self.store, "sort")))
+        self.assertEqual(self.report("The same", answers=["1=the project has no tests"])["status"], "ACCEPTED")
+        self.assertIn("The lead kept it: the project has no tests", "\n".join(remote_report.owner_notes(self.store, "sort")))
+        self.assertEqual(self.report("COMMENTS ADDED: 2 (// a, // b)\nTESTS ADDED: 1", sha=NEXT_SHA, **picture)["status"], "SEND_BACK")
+        self.assertEqual(self.report(LOOKED, "COMMENTS ADDED: 2: // a // b", sha=NEXT_SHA, look=True, answers=["1=the header is demanded"])["status"], "ACCEPTED")
 
     def test_an_interrupted_answer_is_no_second_look(self):
         grown = {"orders/list.py": (LIST, LIST + "\n".join(f"step_{number}()" for number in range(9)) + "\n")}

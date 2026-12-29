@@ -522,6 +522,8 @@ def _rules(framework):
         sys.path.insert(0, framework)
     from ase import ci_check
     from ase.review import comments
+    if framework and not os.path.realpath(ci_check.__file__).startswith(os.path.join(os.path.realpath(framework), '')):
+        raise ImportError('ase is not in ' + framework + ' but was found in ' + os.path.dirname(ci_check.__file__))
     return ci_check, comments
 
 

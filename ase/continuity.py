@@ -107,7 +107,7 @@ class Continuity:
                 "authority": "Observations only; no execution or publication authorization"}
 
     def brief(self, task_id):
-        from .obligations import report
+        from .obligations import describe, report
         from .repositories import repository_path, task_repository
         from .tasks import TaskService, approval_words, owner_notes
         tasks = TaskService(self.store)
@@ -125,6 +125,8 @@ class Continuity:
         no_git = ["unknown: no Git root in this folder"]
         changed = no_git if "limitation" in source else source["worktree"].splitlines()
         intent = contract.get("intent") or {}
+        listed = report(self.store, task_id, run_gate=False)
+        items = [describe(item) for item in listed["tasks"][0]["items"]]
         return {"task_id": task_id, "state": task["state"], "parent_task_id": contract.get("parent_task_id"),
                 "checkpoint": {key: checkpoint[key] for key in ("revision", "payload")},
                 "next_command": tasks.readiness(task_id, include_progress=True).get("next_action"),
@@ -136,7 +138,8 @@ class Continuity:
                     "SELECT decision,rationale FROM decisions WHERE task_id=? ORDER BY id DESC LIMIT 20", (task_id,))],
                 "plan": {key: value for key, value in proposal.items() if value and key not in {"task_id", "stage_ids"}},
                 "approved_stage_ids": task["approved_stage_ids"], "owner_replies": approval_words(self.store, task),
-                "open_items": report(self.store, task_id, run_gate=False)["summary"],
+                "open_items": items,
+                "open_items_notes": [line for line in listed["summary"][1:] if line.removeprefix("- ") not in items],
                 "tell_owner_in_plan": owner_notes(contract),
                 "changed_since_checkpoint": (["unknown: checkpoints do not cover this nested repository"] if source is not current
                                              else no_git if "limitation" in current else _drift(previous, current)),

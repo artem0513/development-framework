@@ -954,13 +954,17 @@ class HookTests(unittest.TestCase):
         decision, _ = guard({'tool_name': 'Edit', 'cwd': str(self.repo.path), 'tool_input': {
             'file_path': str(target), 'old_string': 'def a():\n    return 1', 'new_string': 'def a():\n    return 1  # one'}})
         self.assertEqual(decision, 'deny')
-        done = subprocess.run([sys.executable, str(GUARD), '--framework', str(self.repo.root / 'missing'), '--comments'],
-                              input=json.dumps({'tool_name': 'Write', 'cwd': str(self.repo.path), 'tool_input': {
-                                  'file_path': self.file, 'content': 'x = 1\n'}}).encode('utf-8'), capture_output=True,
-                              timeout=120)
-        value = json.loads(done.stdout.decode('utf-8'))['hookSpecificOutput']
-        self.assertEqual(value['permissionDecision'], 'deny')
-        self.assertIn('could not run', value['permissionDecisionReason'])
+        for path, reason in (('', 'No module named'), (str(ROOT), 'but was found in')):
+            done = subprocess.run([sys.executable, str(GUARD), '--framework', str(self.repo.root / 'missing'), '--comments'],
+                                  input=json.dumps({'tool_name': 'Write', 'cwd': str(self.repo.path), 'tool_input': {
+                                      'file_path': self.file, 'content': 'x = 1\n'}}).encode('utf-8'), capture_output=True,
+                                  timeout=120, env={**os.environ, 'PYTHONPATH': path})
+            with self.subTest(path=path):
+                self.assertEqual((done.returncode, done.stderr), (0, b''))
+                value = json.loads(done.stdout.decode('utf-8'))['hookSpecificOutput']
+                self.assertEqual(value['permissionDecision'], 'deny')
+                self.assertIn('could not run', value['permissionDecisionReason'])
+                self.assertIn(reason, value['permissionDecisionReason'])
 
     def test_a_shell_write_is_not_seen_before_it_happens_but_after_it(self):
         command = "printf 'X = 1  # shell\\n' > shell.py"

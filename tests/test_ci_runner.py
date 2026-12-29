@@ -29,8 +29,12 @@ class CanonicalTestRunnerTests(unittest.TestCase):
             cwd=self.base, env=env, capture_output=True, text=True, timeout=15)
 
     def test_a_run_keeps_the_state_of_its_tests_out_of_the_users_folder(self):
-        environment = RUN_TESTS.pinned_environment(Path("root"))
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "credential.helper", "GIT_CONFIG_VALUE_0": "x",
+                                          "GIT_CONFIG_GLOBAL": "clean"}):
+            environment = RUN_TESTS.pinned_environment(Path("root"))
         self.assertEqual((environment["TMP"], environment["ASE_HOME"]), ("root", str(Path("root") / "ase-home")))
+        self.assertEqual([name for name in environment if name.startswith("GIT_CONFIG_") and name != "GIT_CONFIG_NOSYSTEM"
+                          and name != "GIT_CONFIG_SYSTEM"], ["GIT_CONFIG_GLOBAL"])
 
     def test_aliased_temp_is_physical_only_in_the_test_child(self):
         physical = self.base / "physical-temp"

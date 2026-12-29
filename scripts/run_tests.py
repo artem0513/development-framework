@@ -43,6 +43,7 @@ SERIAL_TEST_FILES = {
     "test_runner.py": "subprocess timeouts and Windows job-object timing",
     "test_project_local_install.py": "PowerShell launchers under the caller's execution policy",
 }
+INJECTED_GIT_SETTINGS = re.compile(r"GIT_CONFIG_(?:COUNT|PARAMETERS|KEY_\d+|VALUE_\d+)$")
 GROUP_CHILD_FLAG = "--run-test-files"
 DURATIONS_FILE = Path("outputs") / "test-durations.json"
 LOGS_ROOT = Path("outputs") / "test-runs"
@@ -54,7 +55,7 @@ def physical_temporary_root():
 
 
 def pinned_environment(temporary_root):
-    environment = os.environ.copy()
+    environment = {key: value for key, value in os.environ.items() if not INJECTED_GIT_SETTINGS.match(key.upper())}
     environment.update({key: str(temporary_root) for key in ("TMPDIR", "TEMP", "TMP")}, ASE_HOME=str(Path(temporary_root) / "ase-home"))
     return environment
 

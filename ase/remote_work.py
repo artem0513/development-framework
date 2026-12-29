@@ -1,6 +1,7 @@
 from pathlib import Path
 import re
 import subprocess
+import textwrap
 
 from . import workspace_state
 from .core import redact
@@ -8,10 +9,10 @@ from .findings import owner_line
 from .framework import short
 from .inspection import safe_git
 from .obligations import (HEADS_KIND, _evaluate_recorded, describe, dropped_subtasks, decoded, elsewhere, handed_over, is_local, judged_again, only_elsewhere, open_items, open_results, results_of,
-                          _step_items, plan_steps)
+                          _step_items, plan_steps, technical_lines)
 from .profiles import VERDICT_ROLES, is_recorded
 from .repositories import _resources, declared_repositories
-from .remote_report import WHOLE_DIFF, owner_notes, refuse_closed
+from .remote_report import DECLARED, WHOLE_DIFF, owner_notes, refuse_closed
 from .review.hunks import CATEGORIES
 from .state import append_event, hash_value, read_record, transaction, write_record
 from .store import now
@@ -82,15 +83,16 @@ JUDGE_STEPS = (
     "Run the project's tests at this commit and quote their result line.",
 )
 AC_STEP = ("For each criterion go the way a person or caller goes (page, endpoint, command), with the data that is there and "
-           "with data of your own, and quote what each showed; do the same on the branch it will merge into, say in words what "
-           "it shows there (no PASS or FAIL for it), and name every other effect you saw. PASS only for what you saw; a claim you "
-           "could not confirm is BLOCKED. Another chat reviews the code and breaks it on purpose: leave that out.")
+           "with data of your own, and quote what each showed; do the same on the branch it will merge into, and on the version "
+           "published before when the lead names one; say in words what they show (no PASS or FAIL for them), and name every other "
+           "effect you saw. PASS only for what you saw; a claim you could not confirm is BLOCKED. Another chat reviews the code and breaks it on purpose: leave that out.")
 REVIEW_STEPS = (
     "In the copy undo each part of the change: a new test must fail. Break what a test of unchanged behaviour guards: it "
-    "must fail too. A long series goes in groups: report each group in one line when it is done.",
+    "must fail too. A long series goes in groups: after each group and before the next write one line in this chat, like GROUP 2 OF 5: "
+    "6 changes, 6 tests failed, copy clean.",
     "Search every caller and user of each changed function and follow the value to what a person or caller gets.",
-    "Run what nobody mentioned and quote what went in and came out: empty, missing, equal, many, repeated, at the same "
-    "moment, without access.",
+    "Run what nobody mentioned (an explanation does not count) and quote what went in and came out: empty, missing, equal, many, repeated, at the same "
+    "moment, without access; where the change catches an error, also an error without a text and an empty list of errors.",
     "Confirm each finding in the code: the input, then the wrong result. P1 is a wrong result, lost data, broken access or an "
     "unmet requirement, P2 a defect in ordinary use or a broken project rule, P3 a remark. Any P1 or P2 is FAIL, only P3 is "
     "PASS.",
@@ -99,13 +101,14 @@ BUGFIX_RULE = ("This is a bug fix. Confirm the cause first (file:line) and write
                "of that test before the fix, where it fails, and after it.")
 BUGFIX_POINT = ("the cause named for this bug is not the real one, the fix leaves it in place, or no test fails without the fix "
                 "(read the test and the code, do not take it from the report)")
-VERDICT_LINE = ("first line only the word VERDICT, a colon and one of PASS, FAIL, BLOCKED; second line the full commit id you "
+VERDICT_LINE = ("write it once, at the very end, between a line ANSWER BEGIN and a line ANSWER END: first line only the word VERDICT, a "
+                "colon and one of PASS, FAIL, BLOCKED; second line the full commit id you "
                 "judged; then for each step of HOW a line that starts with STEP and its number, like STEP 3: what you ran and what came out "
                 "(a step you left out makes the verdict BLOCKED); then ")
 SHORT_JUDGE_STEPS = (
     "`git rev-parse HEAD` and `git status`: this commit, nothing open; otherwise BLOCKED.",
     "Read the whole diff against the base, name the base commit, and read each changed file.",
-    "Try things only in a temporary copy; at the end delete it and stop what you started, by process id, never by name.",
+    "Try things only in a temporary copy and on a free port; at the end delete it and stop what you started, by process id, never by name.",
     "Run the tests and quote the result line.",
 )
 SHORT_STEPS = {
@@ -115,7 +118,7 @@ SHORT_STEPS = {
     "ac": (*SHORT_JUDGE_STEPS, "Do what each criterion says as a user would and quote it; say in words what the base shows. PASS only for what you "
                                "saw, otherwise BLOCKED. Do not break the code, another chat does."),
     "review": (*SHORT_JUDGE_STEPS, "In the copy undo each part of the change: a new test must fail.", "Check every caller and user of what changed.",
-               "Try empty, missing, equal, repeated and many values, and no access.",
+               "Run each and say what came out (do not explain): empty, missing, equal, repeated, many values, no access; a caught error without text.",
                "Confirm each finding: input, wrong result. Wrong result, defect in ordinary use or broken rule: FAIL; a remark: PASS."),
 }
 SHORT_LOOK_FOR = ("LOOK FOR: broken callers; changes nobody asked for; repeated code; an added comment; a deleted, skipped or weakened test; a key; "
@@ -126,14 +129,15 @@ SHORT_RULES = ("RULES: the smallest change at the named place; shared code only 
                "the real entry point, each failing without the change. Unclear: stop and ask. Commit on a task branch unless the notes above leave that to the lead, no push.")
 SHORT_BUGFIX = {"implement": "It is a bug: confirm the cause first (file:line) and write the test that fails before the fix.",
                 "review": "It is a bug fix: is the named cause the real one, and does a test fail without the fix?"}
-SHORT_VERDICT = ("ANSWER in plain text: the line VERDICT: with PASS, FAIL or BLOCKED; the full commit id; for each step a line that starts with STEP "
+SHORT_DECLARED = "".join("; a line " + name + ": " + asked for name, asked in DECLARED.items())
+SHORT_VERDICT = ("ANSWER in plain text: the line VERDICT: with PASS, FAIL or BLOCKED and nothing after it; the full commit id; for each step a line that starts with STEP "
                  "and its number, like STEP 3: what you ran and saw; ")
 SHORT_REPORTS = {
     "investigate": "FIND, each with file:line: the path from entry point to result; every caller and user, with your search; how the project does "
                    "this elsewhere; the smallest change; the commands that build and test; what you could not check.",
-    "implement": "ANSWER in plain text: branch and full commit id; changed files; result line of each check; what you did not check; the output of "
-                 "`git diff --shortstat` against the base. Not the diff.",
-    "recheck": "ANSWER: the full commit id; for each step a line that starts with STEP and its number, like STEP 2: what you found.",
+    "implement": "ANSWER in plain text: branch and full commit id; changed files; result line of each check and of the new tests without the change; what you did not check; the output of "
+                 "`git diff --shortstat` against the base" + SHORT_DECLARED + ". Not the diff.",
+    "recheck": "ANSWER: the full commit id; for each step a line that starts with STEP and its number, like STEP 2: what you found" + SHORT_DECLARED + ".",
     "ac": SHORT_VERDICT + "for each criterion a line that starts with its id and then PASS, FAIL or BLOCKED.",
     "review": SHORT_VERDICT + "each finding with file:line and the fix.",
 }
@@ -445,15 +449,17 @@ def _accepted(store, task, plan):
             *("- " + row["id"] + ": " + row["observed"] for row in rows)] if rows else []
 
 
-def _notes(store):
-    path = Path(store.repo) / NOTES_FILE
+def _notes(store, *names):
+    path, wanted = Path(store.repo) / NOTES_FILE, {name.casefold() for name in names}
+    parts = {part.relative_to(path.with_suffix("")).as_posix()[:-3]: part for part in sorted(path.with_suffix("").rglob("*.md"))}
+    own = [*([path] if path.is_file() else []), *(part for name, part in parts.items() if name.casefold() in wanted)]
     try:
-        notes = decoded(path.read_bytes(), "strict").strip() if path.is_file() else ""
+        notes = "\n".join(line for part in own for line in decoded(part.read_bytes(), "strict").splitlines()).strip()
     except UnicodeDecodeError:
-        raise ValueError("Save " + NOTES_FILE + " as UTF-8") from None
+        raise ValueError("Save " + NOTES_FILE + " and the files beside it as UTF-8") from None
     if len(notes.encode("utf-8")) > NOTES_LIMIT_BYTES:
-        raise ValueError(NOTES_FILE + " is printed in every brief, so it holds at most " + str(NOTES_LIMIT_BYTES) + " bytes")
-    return ["ON THIS MACHINE", notes] if notes else []
+        raise ValueError(NOTES_FILE + " gives this brief more than " + str(NOTES_LIMIT_BYTES) + " bytes: keep it to at most that")
+    return ["ON THIS MACHINE", notes] if notes else [], [name for name in parts if name.casefold() not in wanted]
 
 
 def _commit(store, task_id, repository):
@@ -461,12 +467,12 @@ def _commit(store, task_id, repository):
     return "commit " + entry["sha"] if entry else "the current commit of the task branch"
 
 
-def _text(store, task, plan, role, repository, others):
+def _text(store, task, plan, role, repository, others, notes):
     contract, task_id, checks = task["contract"], task["task_id"], plan["checks"]
     goal = ["GOAL", contract["request"].strip(),
             *(["The task also covers " + ", ".join(others) + ", with a brief of its own: what the text below says about it is not "
                "yours to change or judge."] if others else [])]
-    bugfix, notes = bool(contract.get("bugfix_evidence")), _notes(store)
+    bugfix = bool(contract.get("bugfix_evidence"))
     report = ("The lead sees only your reply, never the output of your tools: quote results as they are, no \"see above\".\n"
               "REPORT here in the chat, plain text, at most 25 lines" + (
                   " besides those for steps and criteria: " if role in VERDICT_ROLES else ": "))
@@ -479,12 +485,12 @@ def _text(store, task, plan, role, repository, others):
         waiting = _waiting(contract, task["approved_stage_ids"])
         later = _later(contract, waiting)
         steps = [step["id"] + ": " + step["text"] for step in plan_steps(task)]
-        technical = (task.get("proposal") or {}).get("technical")
+        technical = technical_lines((task.get("proposal") or {}).get("technical"))
         pattern = (contract.get("intent") or {}).get("pattern")
         return ["You change and run the code; the plan below is approved. The lead on another machine directs the task and answers "
                 "your questions.", *notes, *goal,
                 *_requirements(task), *_acceptance(contract, checks, repository, waiting), "PLAN",
-                *([str(technical).strip()] if technical else []),
+                *technical,
                 *(["How the project does it: " + pattern] if pattern else []), *steps,
                 *_to_fix(store, task, plan, repository),
                 "RULES", *_numbered([*([BUGFIX_RULE] if bugfix else []), *IMPLEMENT_RULES]),
@@ -517,7 +523,7 @@ def _text(store, task, plan, role, repository, others):
             report + VERDICT_LINE + "each finding with severity, file:line, what goes wrong and the fix."]
 
 
-def _short(store, task, plan, role, repository, others):
+def _short(store, task, plan, role, repository, others, notes):
     contract, proposal = task["contract"], task.get("proposal") or {}
     intent = contract.get("intent") or {}
     kept = [name for name in dict.fromkeys([*intent.get("unchanged", []), *(proposal.get("unchanged_behavior") or [])]) if name not in CATEGORIES]
@@ -531,22 +537,38 @@ def _short(store, task, plan, role, repository, others):
               *(["Unchanged: " + "; ".join(kept)] if kept else []), *_agreed(contract), *_outside(proposal),
               *([", ".join(others) + " has a brief of its own: its part is not yours."] if others else [])]
     if role == "investigate":
-        lines = ["Read only.", *_notes(store), *wanted]
+        lines = ["Read only.", *notes, *wanted]
     elif role == "implement":
-        lines = ["Change the code.", *_notes(store), *wanted, *_acceptance(contract, plan["checks"], repository, waiting), "PLAN",
-                 str(proposal.get("technical") or "").strip(), *(step["id"] + ": " + step["text"] for step in plan_steps(task)),
+        lines = ["Change the code.", *notes, *wanted, *_acceptance(contract, plan["checks"], repository, waiting), "PLAN",
+                 *technical_lines(proposal.get("technical")), *(step["id"] + ": " + step["text"] for step in plan_steps(task)),
                  *_to_fix(store, task, plan, repository), SHORT_RULES, *bugfix, "CHECKS: " + ", ".join(spec["id"] for spec in here),
                  *(["Leave the program started from this branch and say how to open it."] if any(spec.get("clauses") for spec in here) else [])]
     elif role == "recheck":
-        lines = [f"Read {commit} as someone who did not write it.", *_notes(store), *steps]
+        lines = [f"Read {commit} as someone who did not write it.", *notes, *steps]
     else:
-        lines = [f"Read only. Judge {commit}. You did not write it.", *_notes(store), *wanted,
+        lines = [f"Read only. Judge {commit}. You did not write it.", *notes, *wanted,
                  *_acceptance(contract, plan["checks"], repository), *_accepted(store, task, plan), "STEPS", *steps,
                  *([SHORT_LOOK_FOR] if role == "review" else []), *bugfix]
     return [*filter(None, lines), SHORT_REPORTS[role]]
 
 
-def brief(store, task_id, role, repository=None, short=False):
+def _messages(content, limit):
+    first, last = "Part {} of a brief: do nothing, answer only READY\n", "The last part of the brief: now do it\n"
+    room = limit - len(first) - 2
+    if room < 200:
+        raise ValueError("--limit is the number of characters one message takes, at least 260")
+    pieces = [piece for line in content.splitlines()
+              for piece in ([line] if len(line) <= room else textwrap.wrap(line, room, break_on_hyphens=False))]
+    parts = [pieces[0]]
+    for piece in pieces[1:]:
+        if len(parts[-1]) + 1 + len(piece) > room:
+            parts.append(piece)
+        else:
+            parts[-1] += "\n" + piece
+    return [(first.format(number) if number < len(parts) else last) + part for number, part in enumerate(parts, 1)] if len(parts) > 1 else [content]
+
+
+def brief(store, task_id, role, repository=None, short=False, limit=None):
     if role not in ROLES:
         raise ValueError("--role must be one of " + ", ".join(ROLES))
     tasks = TaskService(store)
@@ -569,12 +591,15 @@ def brief(store, task_id, role, repository=None, short=False):
     if role == "implement" and (waiting or not task["approved_stage_ids"]):
         raise ValueError("The implementation brief follows the owner's approval of the plan (`ase task approve`)"
                          + ("; not approved: " + ", ".join(waiting) if waiting else ""))
-    content = redact("\n".join([f"{TITLES[role]}: task {task_id}, repository {repository}", *(_short if short else _text)(
-        store, task, plan, role, repository, [name for name in names if name != repository])]))
+    notes, for_others = _notes(store, role, repository, task_id)
+    content = redact("\n".join([f"Chat name: {TITLES[role]} of {task_id} ({repository})", *(_short if short else _text)(
+        store, task, plan, role, repository, [name for name in names if name != repository], notes)]))
     entry = {"role": role, "repository": repository, "text": content, "issued": now()}
     with transaction(store.db) as db:
         append_event(db, task_id + ":" + BRIEF_EVENT + ":" + hash_value(entry), BRIEF_EVENT, task_id, entry)
     return {**entry, "task_id": task_id, "characters": len(content), "ascii": content.isascii(),
+            **({"notes_for_others_left_out": for_others} if for_others else {}),
+            **({"messages": _messages(content, limit)} if limit else {}),
             "chat": "the chat that will write the code" if role == "implement" else
                     "the chat that wrote the code" if role == "recheck" else
                     "any chat, it may write the code later" if role == "investigate" else "a new chat that did not write the code"}
