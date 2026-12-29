@@ -57,6 +57,8 @@ def _validate_recorded(spec):
     if "argv" in spec or "access" in spec:
         raise ValueError("Recorded evidence runs where its repository is, so it has no argv or access here: " + spec["id"])
     text(spec.get("repository"), "recorded evidence repository", limit=200)
+    if "by" in spec and (spec["kind"], spec["by"]) != ("e2e", "assistant"):
+        raise ValueError("Only e2e evidence says that the assistant there goes through it, `by` assistant: " + spec["id"])
     if spec["kind"] == "e2e":
         clauses = spec.get("clauses")
         if not isinstance(clauses, list) or not clauses or len(clauses) > E2E_CLAUSE_LIMIT:

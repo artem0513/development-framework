@@ -71,8 +71,8 @@ class ReportTests(RemoteWorkTestCase):
         kept = "def test_a():\n    assert a()\n"
         cases = [((quiet, TEST), "1. Remove the comment you added in orders/list.py: # newest first"),
                  ((CHANGE, {"tests/test_list.py": (kept, "@pytest.mark.skip\n" + kept)}), "1. Do not skip or switch off a test: tests/test_list.py."),
-                 ((CHANGE, TEST, {"tests/test_old.py": (kept, None)}), "1. Do not delete a test: tests/test_old.py."),
-                 ((CHANGE, TEST, {"tests/test_old.py": (kept, None), "old/a.txt": (None, kept)}), "1. Do not delete a test: tests/test_old.py."),
+                 ((CHANGE, TEST, {"tests/test_old.py": (kept, None)}), "1. Do not delete a test: tests/test_old.py. If it was a repeat, name the test that keeps each input and result."),
+                 ((CHANGE, TEST, {"tests/test_old.py": (kept, None), "old/a.txt": (None, kept)}), "1. Do not delete a test: tests/test_old.py. If it was a repeat"),
                  ((CHANGE, {"tests/test_list.py": (kept + "\n\n" + kept.replace("a()", "b()"), kept)}), "1. Do not take checks out of a test"),
                  ((CHANGE,), "1. No test file changed"),
                  ((CHANGE, TEST, {"config/.env": (None, "A=1\n")}), "1. Take the file with keys out of the change: config/.env.")]
@@ -392,7 +392,7 @@ class ReportTests(RemoteWorkTestCase):
         self.report(self.diff(CHANGE, TEST))
         self.assertIn("failed or skipped tests", self.record("unit", "FAILED (failures=1)\nRan 7 tests in 0.1s\n")["problem"])
         self.assertIn("VERDICT", self.record("review", "Looks good\n")["problem"])
-        self.assertIn("leaves out the full commit id " + SHA + ", a line that starts with STEP 2, a line that starts with STEP 3, ",
+        self.assertIn("leaves out the full commit id " + SHA + ", a line like CHANGED FILES READ: 11 of 11, merge base 0123456789ab, a line that starts with STEP 2, a line that starts with STEP 3, ",
                       self.record("ac", f"VERDICT: PASS\nCommit {SHA[:8]}\nSTEP 1: the commit is there\n")["problem"])
         for word in ("FAIL", "BLOCKED"):
             self.assertIn("AC1 " + word, self.record("ac", f"VERDICT: PASS\nCommit {SHA}\nAC1 {word} list.py:3\n")["problem"])

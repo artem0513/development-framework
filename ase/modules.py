@@ -69,7 +69,7 @@ MODULES = (
         'lead_review.py lead_inputs.py', 'lead_review lead_review_crash lead_review_integration lead_inputs lead_inventory',
         ('storage','tasks','backends','discovery'), ('task-orchestrator','quality-gate')),
     _module('evidence', 'Current proof/coverage, blocker evidence, policy and deterministic gate.',
-        'evidence/__init__.py evidence/packets.py evidence/compact.py evidence/impact.py evidence/check_inputs.py evidence/representation.py evidence/dotnet_packages.py evidence/guarded_additions.py evidence/efcore_schema.py evidence/arm_resources.py gates.py obligations.py remote_work.py remote_report.py workspace_state.py profiles.py action_evidence.py runtime_policy.py model_limits.py framework.py',
+        'evidence/__init__.py evidence/packets.py evidence/compact.py evidence/impact.py evidence/check_inputs.py evidence/representation.py evidence/dotnet_packages.py evidence/guarded_additions.py evidence/efcore_schema.py evidence/arm_resources.py gates.py obligations.py remote_work.py remote_report.py remote_remarks.py workspace_state.py profiles.py action_evidence.py runtime_policy.py model_limits.py framework.py',
         'obligations remote_work remote_report action_packet_evidence change_impact context_transport review_packet model_limits packet_baseline_reads gate_regression profiles runtime_policy runtime_boundaries protected_authorization dotnet_package_approval guarded_additions framework_update binary_asset_recovery',
         ('storage','tasks','discovery','backends','test-design','implementation'), ('quality-gate',)),
     _module('memory', 'Dated knowledge and durable task context.',

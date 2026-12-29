@@ -21,6 +21,7 @@ NOT_READ = ("of the change only the assistant's own word on added comments and t
             "found only by the review there")
 DECLARED = {"COMMENTS ADDED": "how many comment lines the diff against the base adds (print it, do not recall), as a number like COMMENTS ADDED: 0, then the lines",
             "TESTS ADDED": "how many tests the diff against the base adds, as a number like TESTS ADDED: 2, then their names"}
+KEPT_BY = " If it was a repeat, name the test that keeps each input and result."
 AGAIN = "Change nothing and make no commit. Send again: "
 PART_LINE = re.compile(r"(?im)^(?![+\- ])[^\w\n]*part (\d+) of \d+\b")
 FILE_LINE = re.compile(r'(\s*)diff --git (.+)')
@@ -121,10 +122,10 @@ def _faults(files, patterns, whole):
         if KEY_FILE.search(name) and row["new"]:
             found.append("Take the file with keys out of the change: " + name + ".")
         if TEST_PATH.search(row["from"] or name) and (row["deleted"] or not TEST_PATH.search(name)):
-            found.append("Do not delete a test: " + (row["from"] or name) + ".")
+            found.append("Do not delete a test: " + (row["from"] or name) + "." + KEPT_BY)
         elif TEST_PATH.search(name):
             skipped, less = weaker(row["added"], row["removed"])
-            found += ["Do not skip or switch off a test: " + name + "."] * skipped + ["Do not take checks out of a test: " + name + "."] * less
+            found += ["Do not skip or switch off a test: " + name + "."] * skipped + ["Do not take checks out of a test: " + name + "." + KEPT_BY] * less
     if whole and not any(TEST_PATH.search(name) for name in files):
         found.append("No test file changed: write the tests of this change.")
     keys = ["Remove the key or password from " + name + ", also from the earlier commits of the branch."
@@ -200,12 +201,13 @@ def accept(store, task_id, repository, *, sha, log, look=False, without_diff=Non
                                + (", the one checked on " + short(old["sha"]) + " is kept" if old and not same else "") + "; a diff the window cannot carry stays out with --without-diff REASON"}
     faults = _faults(files, load_patterns(store.repo), not lost)
     if same and lost:
-        entry = {**old, **{kind: list(dict.fromkeys(old[kind] + rows)) for kind, rows in faults.items()}}
+        entry = {**old, "files": None if without_diff else old.get("files"),
+                 **{kind: list(dict.fromkeys(old[kind] + rows)) for kind, rows in faults.items()}}
     else:
         code = [hashlib.sha256(line.strip().encode("utf-8")).hexdigest()[:8] for name, row in files.items()
                 if not name.lower().endswith(NOT_CODE) for line in row["added"] if line.strip()]
         fresh = sum((Counter(code) - Counter(old["code"] if old and old["looked"] else [])).values())
-        entry = {**faults, "sha": sha, "code": code, "looked": not lost and fresh < SMALLEST_LOOK,
+        entry = {**faults, "sha": sha, "files": None if lost else sorted(files), "code": code, "looked": not lost and fresh < SMALLEST_LOOK,
                  "without_diff": without_diff if lost else None, "report_sha256": digest}
         if not lost and len(names) == 1:
             answer["named_in_the_plan_but_not_changed"] = _untouched(task, files)
@@ -247,6 +249,11 @@ def _look_action(task_id, repository):
     return ("hand `ase task brief " + task_id + " --role recheck --repository " + repository + "` to the chat that wrote the code and "
             "check its answer with `ase task evidence report " + task_id + " --repository " + repository + " --sha <full commit> --log FILE "
             "--look`")
+
+
+def changed_files(store, task_id, repository):
+    entry, head_entry = ((read_record(store.db, kind, task_id)["payload"] or {}).get(repository) or {} for kind in (KIND, HEADS_KIND))
+    return entry.get("files") if entry and entry["sha"] == head_entry.get("sha") else None
 
 
 def report_items(store, task_id, names):

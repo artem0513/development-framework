@@ -389,6 +389,11 @@ def parser():
     reporting.add_argument("--without-diff", metavar="REASON", help="Why the answer has no diff, for example too long for the window; the owner is told")
     reporting.add_argument("--accept", action="append", default=[], metavar="NUMBER=REASON", dest="answers",
                            help="Keep a listed problem on purpose; the owner is told")
+    remarking = evidence_commands.add_parser("remark", help="Answer a remark (P3) that a review elsewhere left open, once for all later tasks")
+    remarking.add_argument("task_id")
+    remarking.add_argument("--repository", required=True)
+    remarking.add_argument("--id", required=True, dest="remark_id", help="Its number in the brief, for example M1")
+    remarking.add_argument("--answer", required=True, help="Fixed, kept with the reason, or outside the task, with file:line or commit; the owner is told")
     accepting = evidence_commands.add_parser("dispose", help="Record the owner's acceptance of the current BLOCKED result")
     accepting.add_argument("task_id")
     accepting.add_argument("--id", required=True, dest="evidence_id",
@@ -530,6 +535,9 @@ def _task_command(store, action, args):
                           without_diff=args.without_diff, answers=args.answers)
         if args.evidence_action == "head":
             return obligations.head(store, args.task_id, args.repository, args.sha)
+        if args.evidence_action == "remark":
+            from .remote_remarks import answer
+            return answer(store, args.task_id, args.repository, args.remark_id, args.answer)
         return obligations.dispose(store, args.task_id, args.evidence_id, clause_id=args.clause_id,
                                    user_message_ref=args.user_message_ref, reason=args.reason)
     if action == "brief":

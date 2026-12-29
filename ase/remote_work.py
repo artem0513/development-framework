@@ -3,13 +3,13 @@ import re
 import subprocess
 import textwrap
 
-from . import workspace_state
+from . import remote_remarks, workspace_state
 from .core import redact
 from .findings import owner_line
 from .framework import short
 from .inspection import safe_git
 from .obligations import (HEADS_KIND, _evaluate_recorded, describe, dropped_subtasks, decoded, elsewhere, handed_over, is_local, judged_again, only_elsewhere, open_items, open_results, results_of,
-                          _step_items, plan_steps, technical_lines)
+                          _step_items, plan_steps, step_statuses, technical_lines)
 from .profiles import VERDICT_ROLES, is_recorded
 from .repositories import _resources, declared_repositories
 from .remote_report import DECLARED, WHOLE_DIFF, owner_notes, refuse_closed
@@ -35,6 +35,15 @@ NO_GIT_NOTE = "This workspace is no Git repository, so files changed here were n
 MERGE_CHECK_NOTE = ("The repository is on another machine: branch, diff size and protected files were not checked "
                     "here. The review there covers them; server-side enforcement is not assumed.")
 
+TEST_KEPT = ("For a test you remove or merge as a repeat name the test that stays and show that it keeps every input (also another order "
+             "or place) and every checked result (also that nothing was written). The number of tests or lines is no measure.")
+PLAIN_VARIANT = ("For everything beyond the plain way (a cache, lock, concurrent collection, own exception type, retry, swallowed error, "
+                 "extra layer or option) run the plainer variant in a temporary copy and name one concrete case where its result "
+                 "differs and the caller in this project that reaches it (file:line); a case only your trial makes, like threads you start "
+                 "yourself, is none. Try a cache both without it and with a plain collection, concurrent access with the calls that really overlap and "
+                 "the number of outside requests, an own exception with the code that catches its base type and the code that reads each "
+                 "added field, a swallowed error with the place it becomes visible and the refusal that still holds. What it is meant "
+                 "for or how long it lives is no case. What a requirement or the plan names stays, only its form is compared. ")
 IMPLEMENT_RULES = (
     "Make the smallest complete change, the way this project already does it: read two or three similar places first and "
     "name them (file:line).",
@@ -42,15 +51,18 @@ IMPLEMENT_RULES = (
     "or styles, or an option the shared code already has. Shared code that gives a wrong result is fixed there, also when "
     "only this place runs into it, not worked around.",
     "Keep access checks, validation, messages, order of actions and signatures unless a requirement above changes them.",
-    "No refactoring, no fix of other defects, no new code comments, no new dependency: report what you notice, one line "
-    "each.",
+    "No refactoring beyond the one a requirement or the plan above names, no fix of other defects, no new code comments, no new "
+    "dependency: report what you notice, one line each.",
     "Do not hide a fault behind a retry, timer, fallback, swallowed error or skipped test.",
     "Stop only a program you started, by its process id, never by its name: others on this machine run the same programs.",
     "Write the tests of this change in the project's own style and place: a unit test for its rule and edge cases, and an "
     "integration test that goes through the real entry point (page, endpoint, command, handler) to what a person or caller "
     "gets. Undo the change once and see each new test fail; a test of unchanged behaviour must fail when you break that "
-    "behaviour; report these trials in one line each, without the output of the runner. Where the project has no place for one of the two and neither the plan nor "
+    "behaviour; report these trials in one line each, without the output of the runner. Make them only in a temporary copy (`git "
+    "archive` of the commit, or a copy of the folder when the lead commits), one after another when space is short, never in the "
+    "checkout: it stays clean also when you are interrupted. Where the project has no place for one of the two and neither the plan nor "
     "the checks below ask for it, say so instead of building one.",
+    TEST_KEPT,
     "If the plan does not fit the code or a requirement is unclear, stop and ask.",
     "Commit on a task branch, unless the notes on this machine leave that to the lead. No push unless told, never to the default branch, no "
     "force push, merge or skipped hook.",
@@ -58,28 +70,32 @@ IMPLEMENT_RULES = (
 REVIEW_POINTS = (
     "a wrong result, or a caller or user of the result the change breaks",
     "changed access, messages, order or signatures nobody asked for",
-    "anything neither the requirements nor the acceptance need; repeated code; an added code comment; a deleted, skipped or weakened test; a key "
-    "or password; a hidden fault",
+    "anything neither the requirements nor the acceptance need; repeated code; an added code comment; a deleted, skipped or weakened test, also a "
+    "merged one that lost an input or a checked result; a key or password; a hidden fault",
     "shared code changed for one place when a change at that place would do; a workaround at one place for a fault in "
     "shared code",
 )
 LOOK_STEPS = (
     "For every new function, type, field, parameter, branch, setting, timer, retry, cache or text search the project for what "
     "already does that job, by what it does and not by its name.",
-    "Say what would fail without it. If nothing would, delete it; a test that the plan names stays.",
-    "Find what is there twice, sits in the wrong file, or is harder to read than the code around it, and simplify it.",
-    "Change only what this task added, commit unless the notes on this machine leave that to the lead, then run the checks again. If "
+    "Say what would fail without it. If nothing would, delete it; a test that the plan names stays. " + PLAIN_VARIANT + "No such "
+    "case: use the plainer variant.",
+    "Find what is there twice, sits in the wrong file, or is harder to read than the code around it, and simplify it. " + TEST_KEPT,
+    "Read the whole diff of the branch, but change only what this task added: report the rest, one line each with file:line. "
+    "Commit unless the notes on this machine leave that to the lead, then run the checks again. If "
     "nothing had to change, commit nothing.",
 )
 JUDGE_STEPS = (
     "Start with `git rev-parse HEAD` and `git status`: the commit named above and no open change; otherwise answer BLOCKED "
     "and say what you saw.",
-    "Read the whole diff against the branch it will merge into, name the commit of that branch, and read every changed file in "
-    "full. The lead's reason in a "
+    "Take the merge base with the branch it will merge into (`git merge-base`) and read the whole diff from there, every changed file "
+    "in full, also what an earlier task changed on this branch. When the lead names the version published before, name the files "
+    "changed since it separately. The lead's reason in a "
     "requirement, the commit message and the names of tests are claims: check them in the code.",
     "Try things in a temporary copy of your own outside the repository (`git archive` of the commit) and on free ports: "
     "another judge may work on this machine. Before you answer delete every file you made and stop what you started, by its "
-    "process id, never by its name, also in the background; say that nothing of it runs any more.",
+    "process id, never by its name, also in the background; say that nothing of it runs any more. Short of space make one copy after "
+    "another.",
     "Run the project's tests at this commit and quote their result line.",
 )
 AC_STEP = ("For each criterion go the way a person or caller goes (page, endpoint, command), with the data that is there and "
@@ -93,6 +109,7 @@ REVIEW_STEPS = (
     "Search every caller and user of each changed function and follow the value to what a person or caller gets.",
     "Run what nobody mentioned (an explanation does not count) and quote what went in and came out: empty, missing, equal, many, repeated, at the same "
     "moment, without access; where the change catches an error, also an error without a text and an empty list of errors.",
+    PLAIN_VARIANT + "No such case is a finding: P2 in what this task added, P3 in anything older, also of an earlier task on this branch.",
     "Confirm each finding in the code: the input, then the wrong result. P1 is a wrong result, lost data, broken access or an "
     "unmet requirement, P2 a defect in ordinary use or a broken project rule, P3 a remark. Any P1 or P2 is FAIL, only P3 is "
     "PASS.",
@@ -101,36 +118,44 @@ BUGFIX_RULE = ("This is a bug fix. Confirm the cause first (file:line) and write
                "of that test before the fix, where it fails, and after it.")
 BUGFIX_POINT = ("the cause named for this bug is not the real one, the fix leaves it in place, or no test fails without the fix "
                 "(read the test and the code, do not take it from the report)")
+SAMPLE_READ = "CHANGED FILES READ: 11 of 11, merge base 0123456789ab"
 VERDICT_LINE = ("write it once, at the very end, between a line ANSWER BEGIN and a line ANSWER END: first line only the word VERDICT, a "
                 "colon and one of PASS, FAIL, BLOCKED; second line the full commit id you "
-                "judged; then for each step of HOW a line that starts with STEP and its number, like STEP 3: what you ran and what came out "
+                "judged; third line like " + SAMPLE_READ + ": of the files `git diff --shortstat` counts from the merge "
+                "base those you read, and its commit id; then for each step of HOW a line that starts with STEP and its number, like STEP 3: what you ran and what came out "
                 "(a step you left out makes the verdict BLOCKED); then ")
 SHORT_JUDGE_STEPS = (
     "`git rev-parse HEAD` and `git status`: this commit, nothing open; otherwise BLOCKED.",
-    "Read the whole diff against the base, name the base commit, and read each changed file.",
+    "Read the whole diff from the merge base and each changed file, also of earlier tasks; if a published version is named above, name those changed since.",
     "Try things only in a temporary copy and on a free port; at the end delete it and stop what you started, by process id, never by name.",
     "Run the tests and quote the result line.",
 )
+SHORT_PLAIN = ("Each cache, lock, concurrent collection, own exception, retry, swallowed error: run the plain variant in a copy, name a case with "
+               "another result or number of outside requests and the caller in this project that reaches it, file:line (threads you start yourself, its "
+               "purpose or lifetime are none). What the plan names stays, compare its form. ")
 SHORT_STEPS = {
-    "recheck": ("Search the project for what already does the job of each new thing.", "Say what fails without it; if nothing, delete it, but keep each test the plan names.",
-                "In what this task added simplify what is there twice, misplaced or hard to read; leave older code alone.",
+    "recheck": ("Search the project for what already does the job of each new thing.",
+                "Say what fails without it; if nothing, delete it, but keep each test the plan names. " + SHORT_PLAIN + "No case: use the plain one.",
+                "Read the whole diff of the branch. In what this task added simplify what is there twice, misplaced or hard to read; in the rest "
+                "change nothing, report what you find with file:line. For a removed or merged test name the one that keeps its inputs and results.",
                 "If something changed, commit unless the notes above leave that to the lead, and run the checks again."),
     "ac": (*SHORT_JUDGE_STEPS, "Do what each criterion says as a user would and quote it; say in words what the base shows. PASS only for what you "
                                "saw, otherwise BLOCKED. Do not break the code, another chat does."),
     "review": (*SHORT_JUDGE_STEPS, "In the copy undo each part of the change: a new test must fail.", "Check every caller and user of what changed.",
                "Run each and say what came out (do not explain): empty, missing, equal, repeated, many values, no access; a caught error without text.",
-               "Confirm each finding: input, wrong result. Wrong result, defect in ordinary use or broken rule: FAIL; a remark: PASS."),
+               SHORT_PLAIN + "No case: P2 in what this task added, P3 in older code.",
+               "Confirm each finding: input, wrong result. P1 wrong result, P2 defect in ordinary use or broken rule: FAIL; P3 a remark: PASS."),
 }
-SHORT_LOOK_FOR = ("LOOK FOR: broken callers; changes nobody asked for; repeated code; an added comment; a deleted, skipped or weakened test; a key; "
+SHORT_LOOK_FOR = ("LOOK FOR: broken callers; changes nobody asked for; repeated code; an added comment; a deleted, skipped, weakened or merged test that lost an input or result; a key; "
                   "a hidden fault; shared code changed for one place.")
 SHORT_RULES = ("RULES: the smallest change at the named place; shared code only when it is wrong itself. Keep access, messages, order and signatures "
-               "unless a requirement changes them. No refactoring, comment, dependency, retry or swallowed error. Stop only programs you started, by "
+               "unless a requirement changes them. No refactoring the plan does not name, no comment, dependency, retry or swallowed error. Stop only programs you started, by "
                "process id, never by name. A unit test and one through "
-               "the real entry point, each failing without the change. Unclear: stop and ask. Commit on a task branch unless the notes above leave that to the lead, no push.")
+               "the real entry point, each failing without the change (try that in a temporary copy, never in the checkout). Unclear: stop and ask. Commit on a task branch unless the notes above leave that to the lead, no push.")
 SHORT_BUGFIX = {"implement": "It is a bug: confirm the cause first (file:line) and write the test that fails before the fix.",
                 "review": "It is a bug fix: is the named cause the real one, and does a test fail without the fix?"}
 SHORT_DECLARED = "".join("; a line " + name + ": " + asked for name, asked in DECLARED.items())
-SHORT_VERDICT = ("ANSWER in plain text: the line VERDICT: with PASS, FAIL or BLOCKED and nothing after it; the full commit id; for each step a line that starts with STEP "
+SHORT_VERDICT = ("ANSWER in plain text: the line VERDICT: with PASS, FAIL or BLOCKED and nothing after it; the full commit id; a line like " + SAMPLE_READ + "; for each step a line that starts with STEP "
                  "and its number, like STEP 3: what you ran and saw; ")
 SHORT_REPORTS = {
     "investigate": "FIND, each with file:line: the path from entry point to result; every caller and user, with your search; how the project does "
@@ -139,8 +164,9 @@ SHORT_REPORTS = {
                  "`git diff --shortstat` against the base" + SHORT_DECLARED + ". Not the diff.",
     "recheck": "ANSWER: the full commit id; for each step a line that starts with STEP and its number, like STEP 2: what you found" + SHORT_DECLARED + ".",
     "ac": SHORT_VERDICT + "for each criterion a line that starts with its id and then PASS, FAIL or BLOCKED.",
-    "review": SHORT_VERDICT + "each finding with file:line and the fix.",
+    "review": SHORT_VERDICT + "each finding on its own line: P1, P2 or P3, file:line, the fix.",
 }
+FILES_READ = re.compile(r"(?im)^(?!\+)[^\w\n]*CHANGED FILES READ[^\w\n]*(\d+) of (\d+)\b.*?\b([0-9a-f]{7,64})\b")
 STEPS = {"recheck": LOOK_STEPS, "ac": (*JUDGE_STEPS, AC_STEP), "review": (*JUDGE_STEPS, *REVIEW_STEPS)}
 INVESTIGATE_POINTS = (
     "the path from the entry point to the result, one step per line, and where it goes wrong or where the new behaviour "
@@ -154,11 +180,26 @@ INVESTIGATE_POINTS = (
 )
 
 
+def coverage(answer):
+    found = FILES_READ.findall(answer)
+    return (int(found[-1][0]), int(found[-1][1]), found[-1][2].lower()) if found else None
+
+
+def _uncovered(answer, sha):
+    read, total, base = coverage(answer) or (0, 0, "")
+    if not total or SAMPLE_READ.endswith(base):
+        return ["a line like " + SAMPLE_READ]
+    if sha.startswith(base):
+        return ["the merge base (it names the judged commit itself)"]
+    return [f"files of the change ({read} of {total} read)"] if read != total else []
+
+
 def left_out(role, answer, sha, criteria=()):
     steps = [f"STEP {number}" for number, _ in enumerate(STEPS.get(role, ()), 1)
              if not re.search(rf"(?im)^(?!\+)[^\w\n]*step[^\w\n]+{number}\b", answer)]
     unnamed = [name for name in criteria if not results_of(name, answer, r"[^\w\n]*(?:is[^\w\n]+)?")]
-    return [*([] if sha in answer else ["the full commit id " + sha]),
+    return [*([] if sha in answer else ["the full commit id " + sha]), *(_uncovered(answer, sha) if role in VERDICT_ROLES else []),
+            *(["the FAIL its own line asks for (" + line + ")" for line in remote_remarks.serious(answer)] if role == "review" else []),
             *("a line that starts with " + name for name in steps),
             *("a line that starts with " + name + " and then PASS, FAIL or BLOCKED" for name in unnamed)]
 
@@ -363,7 +404,8 @@ def finish(store, task_id, names, body_file=None):
             "heads": {name: heads[name]["sha"] for name in names if name in heads},
             "accepted_blocked": gate["accepted_blocked"],
             "reasons": reasons, "pr_body": body, "write_body_file": supplied is None,
-            "for_the_owner": [*dropped_subtasks(store, task_id), *map(owner_line, findings), *doubts, *owner_notes(store, task_id)],
+            "for_the_owner": [*dropped_subtasks(store, task_id), *map(owner_line, findings), *doubts, *owner_notes(store, task_id),
+                              *(line for name in names for line in remote_remarks.for_the_owner(store, task_id, name))],
             "owner_replies": approval_words(store, task), "note": gate["note"], "enforcement": MERGE_CHECK_NOTE}
 
 
@@ -372,15 +414,17 @@ def _numbered(rows):
 
 
 def _checks(checks, repository):
-    commands, screens = [], []
+    commands, screens, own = [], [], []
     for spec in checks:
         if spec.get("repository") != repository or spec["kind"] == "verdict":
             continue
         if not spec.get("clauses"):
             commands.append("- " + spec["id"] + ": this project's own " + spec["kind"] + " command for the change")
-        screens += ["- " + spec["id"] + "/" + clause["id"] + ": " + clause["scenario"] + " -> " + clause["expected"]
-                    for clause in spec.get("clauses") or []]
+        (own if spec.get("by") == "assistant" else screens).extend(
+            "- " + spec["id"] + "/" + clause["id"] + ": " + clause["scenario"] + " -> " + clause["expected"] for clause in spec.get("clauses") or [])
     return [*(["RUN AFTER THE COMMIT", *commands] if commands else []),
+            *(["GO THROUGH THIS YOURSELF in a temporary copy of your change, quote what each showed, then stop what you started for it", *own]
+              if own else []),
             *(["THE LEAD GOES THROUGH THIS ITSELF. Leave the task branch checked out and the program started anew from it, and say how "
                "to open it (address and port) and where to click (no passwords)", *screens] if screens else [])]
 
@@ -392,6 +436,13 @@ def _agreed(contract):
 
 def _outside(proposal):
     return ["Not part of it: " + "; ".join(proposal["non_goals"])] if proposal.get("non_goals") else []
+
+
+def _planned(store, task):
+    statuses = step_statuses(store, task)
+    return [*technical_lines((task.get("proposal") or {}).get("technical")),
+            *(step["id"] + ": " + step["text"] for step in plan_steps(task)
+              if statuses.get(step["id"], {}).get("status") != "dropped-by-owner")]
 
 
 def _requirements(task):
@@ -439,6 +490,7 @@ def _to_fix(store, task, plan, repository):
     steps = ", ".join(item["id"] for item in _step_items(store, task))
     return ["FIX THIS, found at " + _commit(store, task["task_id"], repository) + (
         "; still to do from the plan: " + steps if steps else "; the rest of the plan is done"),
+            *(["Of a P3 below do only what OPEN REMARKS lists and allows."] if any("P3" in row["text"] for row in rows) else []),
             *("- " + row["id"] + " " + row["result"] + ": " + row["text"] for row in rows)] if rows else []
 
 
@@ -484,14 +536,11 @@ def _text(store, task, plan, role, repository, others, notes):
     if role == "implement":
         waiting = _waiting(contract, task["approved_stage_ids"])
         later = _later(contract, waiting)
-        steps = [step["id"] + ": " + step["text"] for step in plan_steps(task)]
-        technical = technical_lines((task.get("proposal") or {}).get("technical"))
         pattern = (contract.get("intent") or {}).get("pattern")
         return ["You change and run the code; the plan below is approved. The lead on another machine directs the task and answers "
                 "your questions.", *notes, *goal,
                 *_requirements(task), *_acceptance(contract, checks, repository, waiting), "PLAN",
-                *technical,
-                *(["How the project does it: " + pattern] if pattern else []), *steps,
+                *(["How the project does it: " + pattern] if pattern else []), *_planned(store, task),
                 *_to_fix(store, task, plan, repository),
                 "RULES", *_numbered([*([BUGFIX_RULE] if bugfix else []), *IMPLEMENT_RULES]),
                 *_checks([spec for spec in checks if spec["id"] not in later], repository),
@@ -503,8 +552,9 @@ def _text(store, task, plan, role, repository, others, notes):
     opening = (f"Read only: no change, commit or push by you. Judge {_commit(store, task_id, repository)}. That the branch or a draft "
                "pull request is already on the server is the lead's matter and no finding; its code is what you judge. ")
     if role == "recheck":
-        return [f"Read {_commit(store, task_id, repository)} once more as someone who did not write it.", *notes,
-                *_numbered(STEPS[role]),
+        return [f"Read {_commit(store, task_id, repository)} once more as someone who did not write it.", *notes, *goal,
+                *_requirements(task), "PLAN", *_planned(store, task), "What was written for the lines above, needed or not, is what this task "
+                "added. Everything else on the branch, also of an earlier task or a version published before, is older code.", "HOW", *_numbered(STEPS[role]),
                 report + "the full commit id, the new one if you changed something; then for each step above a line that starts "
                          "with STEP and its number, like STEP 2: what you searched for and found, what you removed.\nBelow it, when "
                          "there is a new commit, the output of each check and the whole diff, as before."]
@@ -518,9 +568,10 @@ def _text(store, task, plan, role, repository, others, notes):
             *_requirements(task), *_acceptance(contract, checks, repository), *_accepted(store, task, plan),
             "The plan asks for these checks, so their tests are needed: " + ", ".join(
                 spec["id"] for spec in checks if spec.get("repository") == repository and spec["kind"] != "verdict"),
-            "HOW", *_numbered(STEPS[role]),
+            "THE APPROVED PLAN NAMES", *_planned(store, task), "HOW", *_numbered(STEPS[role]),
             "LOOK FOR", *_numbered([*([BUGFIX_POINT] if bugfix else []), *REVIEW_POINTS]),
-            report + VERDICT_LINE + "each finding with severity, file:line, what goes wrong and the fix."]
+            report + VERDICT_LINE + "each finding on a line of its own that starts with P1, P2 or P3, then file:line, what goes wrong "
+                                    "and the fix."]
 
 
 def _short(store, task, plan, role, repository, others, notes):
@@ -540,14 +591,18 @@ def _short(store, task, plan, role, repository, others, notes):
         lines = ["Read only.", *notes, *wanted]
     elif role == "implement":
         lines = ["Change the code.", *notes, *wanted, *_acceptance(contract, plan["checks"], repository, waiting), "PLAN",
-                 *technical_lines(proposal.get("technical")), *(step["id"] + ": " + step["text"] for step in plan_steps(task)),
-                 *_to_fix(store, task, plan, repository), SHORT_RULES, *bugfix, "CHECKS: " + ", ".join(spec["id"] for spec in here),
-                 *(["Leave the program started from this branch and say how to open it."] if any(spec.get("clauses") for spec in here) else [])]
+                 *_planned(store, task), *_to_fix(store, task, plan, repository), SHORT_RULES, *bugfix, "CHECKS: " + ", ".join(spec["id"] for spec in here),
+                 *("Go through it yourself in a temporary copy of your change, then stop what you started for it: " + clause["scenario"] + " -> "
+                   + clause["expected"] for spec in here if spec.get("by") == "assistant" for clause in spec["clauses"]),
+                 *(["Leave the program started from this branch and say how to open it."]
+                   if any(spec.get("clauses") and spec.get("by") != "assistant" for spec in here) else [])]
     elif role == "recheck":
-        lines = [f"Read {commit} as someone who did not write it.", *notes, *steps]
+        lines = [f"Read {commit} as someone who did not write it.", *notes, *wanted, "PLAN", *_planned(store, task),
+                 "What was written for the lines above, needed or not, is what this task added; the rest of the branch is older code.", "STEPS", *steps]
     else:
         lines = [f"Read only. Judge {commit}. You did not write it.", *notes, *wanted,
-                 *_acceptance(contract, plan["checks"], repository), *_accepted(store, task, plan), "STEPS", *steps,
+                 *_acceptance(contract, plan["checks"], repository), *_accepted(store, task, plan),
+                 *(["THE PLAN NAMES", *_planned(store, task)] if role == "review" else []), "STEPS", *steps,
                  *([SHORT_LOOK_FOR] if role == "review" else []), *bugfix]
     return [*filter(None, lines), SHORT_REPORTS[role]]
 
@@ -592,6 +647,7 @@ def brief(store, task_id, role, repository=None, short=False, limit=None):
         raise ValueError("The implementation brief follows the owner's approval of the plan (`ase task approve`)"
                          + ("; not approved: " + ", ".join(waiting) if waiting else ""))
     notes, for_others = _notes(store, role, repository, task_id)
+    notes += remote_remarks.lines(store, task_id, repository, role)
     content = redact("\n".join([f"Chat name: {TITLES[role]} of {task_id} ({repository})", *(_short if short else _text)(
         store, task, plan, role, repository, [name for name in names if name != repository], notes)]))
     entry = {"role": role, "repository": repository, "text": content, "issued": now()}

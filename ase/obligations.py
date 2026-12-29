@@ -15,6 +15,7 @@ from .native_paths import state_io
 from .profiles import evaluate_contract_profiles, is_recorded
 from .projects import _safe_state
 from .prompts import KIND as PROMPT_KIND, PREFIX, resolve
+from .remote_remarks import keep as keep_remarks
 from .state import append_event, encode, hash_value, read_record, text, transaction, write_record
 from .store import now
 from .tasks import TERMINAL_STATES, TRACKED_STEPS_FIELD, TaskService
@@ -204,10 +205,11 @@ def record(store, task_id, evidence_id, *, result, sha, log, observed, clause_id
              "repository": spec["repository"], "observed": observed, "log": keep_log(store, task_id, content),
              "log_sha256": hashlib.sha256(content).hexdigest(), "spec_sha256": _binding(task, spec), "recorded": now()}
     if verdict and result == "PASS" and not is_local(store, spec["repository"]):
-        from .remote_work import left_out
+        from .remote_work import coverage, left_out
         here = {row["id"] for row in tasks.execution_plan(task_id)["checks"] if row.get("repository") == spec["repository"]}
         criteria = [row["id"] for row in task["contract"]["acceptance"] if spec["role"] == "ac" and here & set(row["evidence_ids"])]
         entry["left_out"] = left_out(spec["role"], answer, sha, criteria) + cut
+        _, entry["files_named"], entry["merge_base"] = coverage(answer) or (0, 0, "")
     if again:
         entry.update(base=base, **{STAMP_FIELD: stamp()})
     entry["record_sha256"] = hash_value(entry)
@@ -219,7 +221,9 @@ def record(store, task_id, evidence_id, *, result, sha, log, observed, clause_id
         append_event(db, task_id + ":" + kind + ":" + entry["record_sha256"], kind, task_id, entry)
     problem = _log_problem(spec, entry, _criteria(task, payload, read_record(store.db, DISPOSITIONS_KIND, task_id)["payload"] or {})) or (
         cut and ("BLOCKED", "the answer ends before " + cut[0] + ": findings may be missing"))
-    return {**entry, "problem": problem[1]} if problem else entry
+    remarks = keep_remarks(store, entry, answer) if spec.get("role") == "review" and not problem and not is_local(store, spec["repository"]) else []
+    problem = problem or not again and _other_scope(store, task, payload.values(), entry)
+    return {**entry, **({"remarks": remarks} if remarks else {}), **({"problem": problem[1]} if problem else {})}
 
 
 def judged_again(store, task_id):
@@ -367,6 +371,25 @@ def _criteria(task, records, dispositions):
     return {row["id"]: bool(waived & set(row["evidence_ids"])) for row in task["contract"]["acceptance"]}
 
 
+def _other_scope(store, task, records, entry):
+    from .remote_report import changed_files
+    base = entry.get("merge_base")
+    if not base:
+        return None
+    current = {_binding(task, spec) for spec in _recorded_specs(TaskService(store).execution_plan(task["task_id"])["checks"])}
+    others = [row for row in records if row.get("merge_base") and row["repository"] == entry["repository"] and row["sha"] == entry["sha"]
+              and row["spec_sha256"] in current]
+    other = next((row["merge_base"] for row in others if not (row["merge_base"].startswith(base) or base.startswith(row["merge_base"]))), None)
+    if other:
+        return "BLOCKED", ("the verdicts compare with different commits, " + base + " and " + other
+                           + ": `git merge-base` there tells which is right; the other chat gives a complete new answer")
+    files = changed_files(store, task["task_id"], entry["repository"])
+    counts = {entry["files_named"], *(row["files_named"] for row in others), *([len(files)] if files else [])}
+    return ("BLOCKED", "the verdicts and the diff checked here name " + " and ".join(map(str, sorted(counts))) + " files of the change: `git diff "
+            "--shortstat " + base + "` there tells which is right; check the whole diff again (`ase task evidence report`), or the chat with "
+            "the wrong number gives a complete new answer") if len(counts) > 1 else None
+
+
 def _evaluate_recorded(store, task, specs):
     task_id = task["task_id"]
     records = read_record(store.db, RECORDS_KIND, task_id)["payload"] or {}
@@ -405,6 +428,8 @@ def _evaluate_recorded(store, task, specs):
             elif (log_problem := _log_problem(spec, entry, criteria)) is not None:
                 failed |= log_problem[0] == "FAIL"
                 item.update(status=log_problem[0], problem=log_problem[1])
+            elif other_scope := _other_scope(store, task, records.values(), entry):
+                item.update(status=other_scope[0], problem=other_scope[1])
             elif entry["result"] == "PASS":
                 continue
             elif (entry["result"] == "BLOCKED"
@@ -428,13 +453,16 @@ def _evaluate_recorded(store, task, specs):
     return {"items": items, "accepted": accepted, "results": results}
 
 
+def step_statuses(store, task):
+    stored = read_record(store.db, STEPS_KIND, task["task_id"])["payload"] or {}
+    return stored.get("steps", {}) if stored.get("proposal_hash") == task["proposal_hash"] else {}
+
+
 def _step_items(store, task):
     approval = _approved(store, task)
     if approval is None or not approval.get(TRACKED_STEPS_FIELD):
         return []
-    stored = read_record(store.db, STEPS_KIND, task["task_id"])["payload"] or {}
-    statuses = stored.get("steps", {}) if stored.get("proposal_hash") == task["proposal_hash"] else {}
-    items = []
+    statuses, items = step_statuses(store, task), []
     for item in plan_steps(task):
         entry = statuses.get(item["id"], {"status": "open"})
         if entry["status"] in OPEN_STEP_STATUSES:
