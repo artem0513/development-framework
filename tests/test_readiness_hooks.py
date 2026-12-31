@@ -38,7 +38,8 @@ def completed(payload, code=0):
     return subprocess.CompletedProcess([], code, stdout=body, stderr=b'')
 
 
-NOT_READY = {'status': 'NOT_READY', 'tasks': [{'task_id': 'orders'}],
+LINE = 'Task orders (READY) is not done, 1 open: plan step S2 open: Post the write-up'
+NOT_READY = {'line': LINE, 'status': 'NOT_READY', 'tasks': [{'task_id': 'orders'}],
              'summary': ['Task orders (READY) is not done:', '- plan step S2 open: Post the write-up']}
 READY = {'status': 'READY', 'tasks': [{'task_id': 'orders'}], 'summary': ['Task orders (READY): no open items']}
 
@@ -89,11 +90,21 @@ class StopGuardTests(unittest.TestCase):
     def test_completion_claims_in_both_languages(self):
         for message in ('Done.', 'All set: the PR is ready for review.', 'The task is complete', 'Готово, PR создан.',
                         'Всё сделано', 'Закончил работу', 'Задача выполнена', 'Работа завершена', 'Сделал.',
-                        'Выполнил все шаги', 'Шаг выполнен', 'Этап завершён', 'Готов PR'):
+                        'Выполнил все шаги', 'Шаг выполнен', 'Этап завершён', 'Готов PR', 'Не готов был вчера, сегодня всё готово',
+                        'Пока всё готово', 'Push is not done by me, the task is done',
+                        'Задача orders выполнена, PR готов к мержу. Релиз на прод ещё не сделан, это отдельная задача.',
+                        'Не останавливался, пока не выполнил все шаги. Задача завершена.', 'Задача выполнена, но релиз ещё не сделан',
+                        '**Task sort:** done. The PR is not ready to merge yet: CI is running.', 'Задача orders — выполнена. PR ещё не готов к мержу',
+                        'The task, including its tests, is done. The PR is not ready to merge yet.', 'Проверял, пока не закончил всю работу. Всё готово.',
+                        'The task is done but the nightly build is not finished yet', 'Больше не видно «Отчёт ещё не готов». Задача сделана.'):
             with self.subTest(message=message):
                 self.assertTrue(stop_guard.claims_completion(message))
         for message in ('Not done yet: C2 is BLOCKED.', 'Это ещё не готово', 'The tests are not finished', 'I need your OK',
-                        "It isn't complete", 'Шаг S2 не сделано', 'Отчёт ещё не готов', 'Готовлю отчёт'):
+                        "It isn't complete", 'Шаг S2 не сделано', 'Отчёт ещё не готов', 'Готовлю отчёт',
+                        'Правка сделана, но задача пока не готова: ждёт ревью', 'Тесты готовы, PR ещё не готов', 'The fix is done. The task is not yet finished',
+                        'Сделал правку и тесты. Пока задача не вся готова: осталось ревью.', 'Сделал правку. Задача ещё не полностью готова',
+                        'The fix is done. The task is not ready to merge yet.', "The fix is complete; the task isn't fully done yet",
+                        'The fix is done but the work is still not finished'):
             with self.subTest(message=message):
                 self.assertFalse(stop_guard.claims_completion(message))
 
@@ -164,8 +175,7 @@ class TaskStatusTests(unittest.TestCase):
         prompt = {'hook_event_name': 'UserPromptSubmit', 'session_id': 'one'}
         self.assertEqual(self.run_hook(completed({**READY, **others}), **prompt), '')
         shown = self.run_hook(completed({**NOT_READY, **others}, 2), **prompt)
-        self.assertIn('plan step S2 open', shown)
-        self.assertNotIn('refunds', shown)
+        self.assertEqual(json.loads(shown)['hookSpecificOutput']['additionalContext'], LINE)
         resumed = json.loads(self.run_hook(completed({'status': 'READY', 'tasks': [], 'summary': [], **others}),
                                            hook_event_name='SessionStart', session_id='one'))['hookSpecificOutput']
         self.assertEqual(resumed['hookEventName'], 'SessionStart')
@@ -268,7 +278,8 @@ class ProcessTests(unittest.TestCase):
                         run = subprocess.run([sys.executable, *map(str, arguments)], input=json.dumps(event).encode('utf-8'),
                                              capture_output=True, env=environment, cwd=repo, timeout=120)
                         self.assertEqual(run.returncode, 0, run.stderr)
-                        self.assertIn(b'plan step S1 open: Post the write-up', run.stdout)
+                        self.assertIn(b'Task orders (READY) is not done, 5 open: ' if 'task_status' in arguments[0].name else
+                                      b'plan step S1 open: Post the write-up', run.stdout)
 
     def test_hook_checks_a_real_project(self):
         with tempfile.TemporaryDirectory(prefix='ase-stop-hook-') as folder:
@@ -290,7 +301,7 @@ class ProcessTests(unittest.TestCase):
                         run = subprocess.run([sys.executable, str(ROOT / 'templates/hooks' / hook), '--repo', str(repo)],
                                              input=json.dumps({**event, 'session_id': session}).encode('utf-8'),
                                              capture_output=True, env=environment, timeout=120)
-                        self.assertEqual((run.returncode, b'plan step S1 open' in run.stdout, bool(run.stdout)),
+                        self.assertEqual((run.returncode, (b'plan step S1 open' if 'stop' in hook else b'is not done, 5 open') in run.stdout, bool(run.stdout)),
                                          (0, session == 'owner', session == 'owner'))
 
 

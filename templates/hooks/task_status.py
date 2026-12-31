@@ -22,10 +22,9 @@ def status(repo, event, session):
         return None
     if not isinstance(result, dict) or result.get('status') not in {'READY', 'NOT_READY'}:
         return None
-    at_start = event == 'SessionStart'
-    summary = result.get('summary', []) if not session or at_start or result['status'] == 'NOT_READY' else []
-    if at_start and 'others' in result:
-        summary.append(result['others'])
+    if event != 'SessionStart':
+        return result.get('line')
+    summary = result.get('summary', []) + ([result['others']] if 'others' in result else [])
     if not summary:
         return None
     lines = ['Live status of the managed tasks (`ase task open-items`; a task is done only when it lists nothing, and '

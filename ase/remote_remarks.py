@@ -6,12 +6,17 @@ from .state import read_record, text, transaction, write_record
 KIND = "remote_remark"
 FINDING = r"(?m)^(?!\+)[^\w\n]*(?:\d+ ?[.)|][^\w\n]*)?%s\b(?!\W*M\d+\b)[.)\]]*[^\w\n./\\@+(\[]*(\S.*?:\d+.*)$"
 REMARK, SERIOUS = re.compile(FINDING % "P3"), re.compile(FINDING % "P[12]")
+FOUND = re.compile(r"(?m)^(?!\+)[^\w\n]*(?:\d+ ?[.)|][^\w\n]*)?(P[12]\b.*)$")
 OPEN = {"implement": "OPEN REMARKS of earlier reviews. Fix one only in code this task adds or where the plan names it; say for each in one line: fixed, kept with the "
                      "reason, or outside this task, with file:line",
         "review": "OPEN REMARKS of earlier reviews. Say for each in one line whether it still holds, with file:line; raise one as a "
                   "finding only when it is a P1 or P2 by the steps below"}
 OPEN["recheck"] = OPEN["implement"]
 ANSWERED = "ANSWERED EARLIER. Raise one again only with new evidence"
+
+
+def found_before(answer):
+    return [line.strip() for line in FOUND.findall(answer)]
 
 
 def serious(answer):

@@ -523,6 +523,17 @@ class SessionTests(ObligationTestCase):
         self.assertEqual(self.shown("any")[:2], ("READY", []))
         self.assertIn(": orders (", self.shown("any")[2])
 
+    def test_one_line_names_the_task_touched_last_and_the_others_by_name(self):
+        for name in ("orders", "refunds"):
+            self.approved({**contract(), "id": name})
+        time.sleep(0.002)
+        obligations.step(self.store, "orders", "S1", "awaiting-owner", note="Which address?\nThe old one " + "x" * 200)
+        obligations.report(self.store)
+        line = obligations.report(self.store, run_gate=False)["line"]
+        self.assertRegex(line, r"^Task orders \(READY\) is not done, \d+ open: .*\(all: `ase task open-items orders`\); also open in this chat: refunds$")
+        self.assertNotIn("\n", line)
+        self.assertLess(len(line), 400)
+
     def test_a_changed_plan_stays_with_the_session_that_approved_the_earlier_one(self):
         self.approved()
         task = self.tasks.snapshot("orders")

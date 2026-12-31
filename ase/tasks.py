@@ -1,5 +1,6 @@
 """Versioned task intent, explicit approval, and bounded execution plans."""
 import copy
+import difflib
 import json
 from pathlib import Path
 import re
@@ -22,6 +23,7 @@ PROPOSAL_STEP_LIMIT = 50
 TRACKED_STEPS_FIELD = "plan_steps_tracked"
 # Optional design-review fields: scope fence, preserved behaviour, rejected options, way back.
 DESIGN_FIELDS = ("non_goals", "unchanged_behavior", "alternatives", "rollback")
+REFINED_FIELDS = {"technical", "steps", "verification"}
 PROPOSAL_FIELDS = ("summary", "stage_ids", "business", "technical", "steps", "verification", "limitations", "assumptions",
                    "effects", "task_id", *DESIGN_FIELDS)
 PROPOSAL_EXAMPLE = '{"summary": "The planned change in one or two sentences", "stage_ids": ["implement"]}'
@@ -125,6 +127,22 @@ def _validate_design_fields(proposal):
         raise ValueError("Proposal rollback must be a non-empty string")
 
 
+def refinement(old, new):
+    old, new = ({key: row for key, row in value.items() if row not in (None, "", [], {})} for value in (old, new))
+    changed = sorted(key for key in old.keys() | new.keys() if old.get(key) != new.get(key))
+    before, after = (value.get("steps", []) for value in (old, new))
+    if not set(changed) <= REFINED_FIELDS or after[:len(before)] != before:
+        return None
+    from .obligations import technical_lines
+    return [line[0] + " " + key + ": " + line[2:] for key in changed
+            for line in difflib.ndiff(technical_lines(old.get(key)), technical_lines(new.get(key))) if line[0] in "+-"]
+
+
+def refined_since(store, task):
+    return list(dict.fromkeys(line for decision in current_approval_decisions(store.db, task)
+                              for row in decision.get("refined", []) for line in row["difference"]))
+
+
 def owner_notes(contract):
     notes = ["Open question " + unknown["id"] + ": " + unknown["statement"]
              + (" Checked: " + str(unknown["checked"]) if unknown.get("checked") else "")
@@ -173,7 +191,8 @@ def approval_words(store, task, limit=300):
         words = _excerpt(owner_words(captured["text"]), limit) if captured else None
         if captured and captured.get("truncated"):
             words += "… (the end of the message was not captured)"
-        rows.append({"user_message_ref": ref, "words": words,
+        refined = [line for row in decision.get("refined", []) for line in row["difference"]]
+        rows.append({"user_message_ref": ref, "words": words, **({"refined_since": refined} if refined else {}),
                      **({"note": note} if note else {}), **({"answered_plan": earlier_plan} if earlier_plan else {})})
     return rows
 
@@ -813,12 +832,19 @@ class TaskService:
             with WorkflowController(self.store)._ownership(task["task_id"]):
                 pass
         except ValueError:
-            raise ValueError("A run, verification or check of this task is still going. Wait until it has ended, then add "
-                             "the places again; the approval stays") from None
+            raise ValueError("A run, verification or check of this task is still going. Wait until it has ended, then do "
+                             "this again; the approval stays") from None
         progress = [read_record(self.store.db, "cycle", task["task_id"] + ":" + stage)["payload"] or {}
                     for stage in approval["approved_stage_ids"]]
         settled = all(row.get("phase", "VERIFYING") in {"VERIFYING", "REJECTED"} and not row.get("diagnostic_blocker") for row in progress)
         return approval if settled else None
+
+    def _carry_steps(self, db, task, proposal_hash):
+        from .obligations import STEPS_KIND
+        steps = read_record(db, STEPS_KIND, task["task_id"])
+        if (steps["payload"] or {}).get("proposal_hash") == task["proposal_hash"]:
+            write_record(db, STEPS_KIND, task["task_id"], {**steps["payload"], "proposal_hash": proposal_hash},
+                         expected_revision=steps["revision"])
 
     def _record_approval(self, db, task, approval, state):
         task_id, revision = task["task_id"], read_record(db, "approval", task["task_id"])["revision"]
@@ -961,11 +987,7 @@ class TaskService:
                 append_event(db, task_id + ":proposal:" + str(expected_revision + 2), "proposal", task_id,
                              {"proposal_hash": hashes["proposal_hash"], "stage_ids": task["proposal"]["stage_ids"],
                               "carried_from": task["contract_hash"]})
-                from .obligations import STEPS_KIND
-                steps = read_record(db, STEPS_KIND, task_id)
-                if (steps["payload"] or {}).get("proposal_hash") == task["proposal_hash"]:
-                    write_record(db, STEPS_KIND, task_id, {**steps["payload"], "proposal_hash": hashes["proposal_hash"]},
-                                 expected_revision=steps["revision"])
+                self._carry_steps(db, task, hashes["proposal_hash"])
                 self._record_approval(db, {**self.snapshot(task_id), **hashes, "proposal": task["proposal"]},
                                       {**kept, **hashes, "carried_from": task["contract_hash"]}, "READY")
         return self.snapshot(task_id)
@@ -1044,6 +1066,18 @@ class TaskService:
         warnings = plan_mentions(self.store, contract, proposal) if has_software(contract) else []
         notes = {**({"trace_warning": trace_warning} if trace_warning else {}), **({"warnings": warnings} if warnings else {}),
                  **({"already_recorded": recorded} if recorded else {}), **({"tell_owner_in_plan": tell} if tell else {})}
+        # The task id inside the hashed proposal keeps one task's approval hash from matching another's.
+        bound = {**copy.deepcopy(proposal), "task_id": task_id}
+        proposal_hash = hash_value({"contract_hash": task["contract_hash"], "proposal": bound})
+        from .obligations import _children
+        ask_again = (contract.get("risk") == "HIGH" or proposal_hash == task["proposal_hash"]
+                     or any(child["state"] not in TERMINAL_STATES for _, child in _children(self.store, task_id)))
+        difference = None if ask_again else refinement(task.get("proposal") or {}, bound)
+        kept = difference is not None and self._kept_approval(task, contract)
+        if kept and difference:
+            notes["approval_kept"] = ["The owner's yes stays: result, acceptance and limits are the same. Show the owner this "
+                                      "difference now, without asking again; when the owner objects, propose the plan as they want it",
+                                      *difference]
         with transaction(self.store.db) as db:
             task = self.snapshot(task_id)
             validate_mixed_mapping(task["contract"])
@@ -1055,9 +1089,6 @@ class TaskService:
                     or not set(stages).issubset(known)):
                 raise ValueError("Proposal requires known stage IDs; stage_ids of this task: " + ", ".join(sorted(known)))
             self._validate_effects(task["contract"], proposal, scope_root=self.store.repo)
-            # The task id inside the hashed proposal keeps one task's approval hash from matching another's.
-            bound = {**copy.deepcopy(proposal), "task_id": task_id}
-            proposal_hash = hash_value({"contract_hash": task["contract_hash"], "proposal": bound})
             if type(expected_revision) is not int or expected_revision < 0:
                 raise ValueError("expected_revision must be a nonnegative integer")
             if task["revision"] != expected_revision:
@@ -1071,10 +1102,19 @@ class TaskService:
             payload = {k: v for k, v in task.items() if k not in {"revision", "legacy_v1"}}
             payload.update(state="AWAITING_APPROVAL", proposal=bound, proposal_hash=proposal_hash, approved_stage_ids=[])
             self._save(payload, expected_revision)
-            previous = read_record(db, "approval", task_id)
-            write_record(db, "approval", task_id, None, expected_revision=previous["revision"])
-            append_event(db, task_id + ":proposal:" + str(expected_revision + 1), "proposal", task_id,
-                         {"proposal_hash": payload["proposal_hash"], "stage_ids": stages, "summary": bound["summary"]})
+            event = {"proposal_hash": proposal_hash, "stage_ids": stages}
+            if kept:
+                append_event(db, task_id + ":proposal:" + str(expected_revision + 1), "proposal", task_id,
+                             {**event, "refined_from": task["proposal_hash"]})
+                self._carry_steps(db, task, proposal_hash)
+                self._record_approval(db, self.snapshot(task_id), {
+                    **kept, "proposal_hash": proposal_hash,
+                    **({"refined": [*kept.get("refined", []), {"at": now(), "difference": difference}]} if difference else {})}, "READY")
+            else:
+                previous = read_record(db, "approval", task_id)
+                write_record(db, "approval", task_id, None, expected_revision=previous["revision"])
+                append_event(db, task_id + ":proposal:" + str(expected_revision + 1), "proposal", task_id,
+                             {**event, "summary": bound["summary"]})
         return {**self.snapshot(task_id), **notes}
 
     def approve(self, task_id, *, proposal_hash, user_message_ref, approved_stage_ids, owner_preapproved=False):

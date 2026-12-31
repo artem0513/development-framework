@@ -416,6 +416,12 @@ def parser():
                        "steps in a few words, and no diff in the answer")
     brief.add_argument("--limit", type=int, metavar="CHARACTERS", help="Also give the text cut into messages of at most this length, each to be "
                        "answered before the next is sent")
+    brief.add_argument("--difference", action="store_true", help="With --role ac or review after a small fix: judge only what changed since the "
+                       "last complete verdict on the same requirements")
+    moving = task.add_parser("elsewhere", help="Its code is on another machine: keep request, acceptance and plan, record its checks from there and "
+                             "add both verdicts; the owner approves the plan again")
+    moving.add_argument("task_id")
+    moving.add_argument("--repository", required=True, help="Name of the repository there, not a clone on this machine")
     items = task.add_parser("open-items", help="What keeps managed tasks from being done: recorded evidence and e2e clauses, "
                             "BLOCKED results, plan steps and, when the repositories are here, the gate")
     chosen = items.add_mutually_exclusive_group()
@@ -542,7 +548,10 @@ def _task_command(store, action, args):
                                    user_message_ref=args.user_message_ref, reason=args.reason)
     if action == "brief":
         from .remote_work import brief
-        return brief(store, args.task_id, args.role, args.repository, args.short, args.limit)
+        return brief(store, args.task_id, args.role, args.repository, args.short, args.limit, args.difference)
+    if action == "elsewhere":
+        from .remote_work import move_elsewhere
+        return move_elsewhere(store, args.task_id, args.repository)
     if action == "status":
         from .tasks import owner_notes
         from .usage import task_usage

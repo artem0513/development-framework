@@ -412,6 +412,59 @@ class QuickLaneTests(unittest.TestCase):
         paused = tasks.transition('paused', 'PAUSED', expected_revision=paused['revision'], reason='The owner paused it')
         self.assertEqual(revised(paused, [place('src/page.py:1')])['state'], 'DRAFT')
 
+    def test_a_plan_refined_only_in_how_it_is_done_keeps_the_yes_and_shows_the_difference(self):
+        from ase.state import read_record
+        from ase.tasks import approval_words, refined_since
+        tasks, intent, place, approved, revised = self.traced_plans()
+        plan = {'summary': 'Set X to 2', 'stage_ids': ['implement', 'later'], 'steps': ['Change X', 'Check the page']}
+
+        def refine(task, **changes):
+            value = {key: row for key, row in task['proposal'].items() if key != 'task_id'}
+            return tasks.propose(task['task_id'], {**value, **changes}, expected_revision=task['revision'])
+        first = approved('how', steps=plan['steps'])
+        kept = refine(first, technical=['src/app.py: X = 2', 'pytest -q'])
+        self.assertEqual((kept['state'], kept['approved_stage_ids']), ('READY', ['implement']))
+        self.assertEqual(kept['approval_kept'][1:], ['+ technical: src/app.py: X = 2', '+ technical: pytest -q'])
+        self.assertEqual(tasks.require_approval('how', 'implement')['proposal_hash'], kept['proposal_hash'])
+        again = refine(kept, technical=['src/app.py: X = 2', 'pytest -q tests'], steps=[*plan['steps'], 'Update the guide'])
+        self.assertEqual(again['approval_kept'][1:], ['+ steps: Update the guide', '- technical: pytest -q', '+ technical: pytest -q tests'])
+        self.assertEqual(refined_since(self.store, again), [*kept['approval_kept'][1:], *again['approval_kept'][1:]])
+        self.assertEqual(approval_words(self.store, again)[0]['refined_since'], refined_since(self.store, again))
+        for name, changes in (('summary', {'summary': 'Set X to 3'}), ('reworded', {'steps': ['Change X and Y', 'Check the page']}),
+                              ('dropped', {'steps': ['Change X']}), ('goal', {'non_goals': ['The page']}), ('limits', {'limitations': 'No test'}),
+                              ('stage', {'stage_ids': ['implement']}), ('both', {'technical': 'Another way', 'assumptions': ['Nobody reads Y']})):
+            with self.subTest(name):
+                lost = refine(approved(name, steps=plan['steps']), **changes)
+                self.assertEqual((lost['state'], lost['approved_stage_ids'], 'approval_kept' in lost), ('AWAITING_APPROVAL', [], False))
+                self.assertIsNone(read_record(self.store.db, 'approval', name)['payload'])
+        for name, changes in (('same', {'technical': []}), ('empty', {'verification': '', 'non_goals': [], 'assumptions': []})):
+            with self.subTest(name):
+                same = refine(approved(name, steps=plan['steps']), **changes)
+                self.assertEqual((same['state'], 'approval_kept' in same, refined_since(self.store, same)), ('READY', False, []))
+        with patch.object(tasks, '_kept_approval', side_effect=AssertionError('the same plan is no change')):
+            self.assertEqual(refine(again)['proposal_hash'], again['proposal_hash'])
+        from ase.prompts import capture
+        asked = approved('asked', steps=plan['steps'])
+        old = capture(self.store, {'prompt': 'How long will it take?', 'session_id': 's'})['id']
+        refined = refine(asked, technical='A static cache')
+        with self.assertRaisesRegex(ValueError, 'predates this proposal'):
+            tasks.approve('asked', proposal_hash=refined['proposal_hash'], user_message_ref=old, approved_stage_ids=['implement'])
+        from ase.obligations import step
+        step(self.store, 'asked', 'S2', 'dropped-by-owner', note='Not wanted', user_message_ref=old)
+        more = refine(refined, steps=[*plan['steps'], 'Write a test for equal dates'])
+        with self.assertRaisesRegex(ValueError, 'predates the plan approval'):
+            step(self.store, 'asked', 'S3', 'dropped-by-owner', note='Not wanted', user_message_ref=old)
+        refined = refine(more, technical='A static cache')
+        reply = capture(self.store, {'prompt': 'yes, the later stage too', 'session_id': 's'})['id']
+        tasks.approve('asked', proposal_hash=refined['proposal_hash'], user_message_ref=reply, approved_stage_ids=['later'])
+        self.assertEqual(refined_since(self.store, tasks.snapshot('asked')), ['+ technical: A static cache', '+ steps: Write a test for equal dates'])
+        parent = approved('parent', steps=plan['steps'])
+        with patch('ase.obligations._children', return_value=[('child', {'state': 'READY'})]):
+            self.assertEqual(refine(parent, technical='Another way')['state'], 'AWAITING_APPROVAL')
+        paused = approved('waits', steps=plan['steps'])
+        paused = tasks.transition('waits', 'PAUSED', expected_revision=paused['revision'], reason='The owner paused it')
+        self.assertEqual(refine(paused, technical='Another way')['state'], 'AWAITING_APPROVAL')
+
     def test_a_yes_in_advance_that_answered_an_earlier_plan_names_that_plan(self):
         from ase.prompts import capture
         from ase.tasks import approval_words
@@ -463,7 +516,7 @@ class QuickLaneTests(unittest.TestCase):
             def judged(*_, **__):
                 record('cycle', name + ':implement', {'phase': 'IMPLEMENTING'})
                 before = tasks.snapshot(name)
-                with self.assertRaisesRegex(ValueError, 'Wait until it has ended, then add the places.* the approval stays'):
+                with self.assertRaisesRegex(ValueError, 'Wait until it has ended, then do this again.* the approval stays'):
                     revised(before, added)
                 self.assertEqual(tasks.snapshot(name), before)
                 record('cycle', name + ':implement', {'phase': 'REJECTED'})

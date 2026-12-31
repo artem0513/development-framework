@@ -488,6 +488,175 @@ class GateTests(RemoteWorkTestCase):
         remote_report.accept(self.store, "export", "orders-app", sha=SHA, log=str(self.log))
         self.assertEqual(("M1 at" in text(), "M2 at" in text()), (True, False))
 
+    def follow(self, role, line, result="PASS", sha=NEXT_SHA, more=""):
+        return self.record(role, verdict_log(result, sha).replace(READ, line + "\n") + role + more, result, sha=sha)
+
+    def test_a_small_fix_is_judged_by_what_changed_since_the_whole_verdict(self):
+        self.approved()
+        self.done_there()
+        self.record("review", verdict_log("FAIL") + "P1 orders/list.py:12 drops orders without a date\n", "FAIL")
+        with self.assertRaisesRegex(ValueError, "record the new commit first"):
+            remote_work.brief(self.store, "sort", "ac", difference=True)
+        self.reported(NEXT_SHA)
+        self.record("unit", UNIT_LOG, sha=NEXT_SHA)
+        for short in (False, True):
+            for role in ("ac", "review"):
+                brief = remote_work.brief(self.store, "sort", role, short=short, difference=True)
+                with self.subTest(role=role, short=short):
+                    self.assertIn(f"git merge-base --is-ancestor {SHA} HEAD", brief["text"].replace("`", ""))
+                    self.assertIn("DIFFERENCE READ: 2 of 2 files, 14 lines, since 0123456789ab", brief["text"])
+                    self.assertNotIn("CHANGED FILES READ", brief["text"])
+                    self.assertEqual("- aaaaaaa: P1 orders/list.py:12 drops orders without a date" in brief["text"], role == "review")
+                    self.assertRegex(brief["text"], "(Only what is not|every criterion) under FOUND BEFORE" if role == "ac" else "FOUND BEFORE")
+                    self.assertIn("gave the verdict before", brief["chat"])
+                    self.assertNotIn("DIFFERENCE", remote_work.brief(self.store, "sort", role, short=short)["text"])
+        with self.assertRaisesRegex(ValueError, "for the judges"):
+            remote_work.brief(self.store, "sort", "implement", difference=True)
+        line = f"DIFFERENCE READ: 2 of 2 files, 40 lines, since {SHA[:12]}"
+        for wrong, problem in ((line.replace("40", "41"), "the whole change (41 lines are more than a small fix of 40)"),
+                               (line.replace("2 of 2", "1 of 2"), "files of the difference (1 of 2 read)"),
+                               (line.replace(SHA[:12], "0123456789ab"), "the difference since " + SHA)):
+            with self.subTest(problem=problem):
+                self.assertIn(problem, self.follow("review", wrong)["problem"])
+        for role in ("ac", "review"):
+            self.assertNotIn("problem", self.follow(role, line))
+        self.assertEqual(self.gate()["status"], remote_work.RECORDED)
+
+    def test_the_next_small_fix_counts_from_the_last_whole_verdict(self):
+        self.approved()
+        self.done_there()
+        last = "c" * 40
+        self.reported(NEXT_SHA)
+        self.assertNotIn("problem", self.follow("review", f"DIFFERENCE READ: 1 of 1 files, 30 lines, since {SHA[:12]}"))
+        self.record("review", f"VERDICT: BLOCKED\n{NEXT_SHA}\nNo database there\n", "BLOCKED", sha=NEXT_SHA)
+        self.reported(last)
+        self.assertIn("since " + SHA, self.follow("review", f"DIFFERENCE READ: 1 of 1 file, 5 lines, since {NEXT_SHA[:12]}", sha=last)["problem"])
+        self.assertNotIn("problem", self.follow("review", f"DIFFERENCE READ: 1 of 1 file, 35 lines, since {SHA[:12]}", sha=last))
+
+    def test_a_difference_needs_a_complete_verdict_on_the_same_requirements(self):
+        line = f"DIFFERENCE READ: 1 of 1 files, 3 lines, since {SHA[:12]}"
+        self.approved()
+        self.reported()
+        first = verdict_log("FAIL") + "P1 orders/list.py:12 wrong\n"
+        for wrong, result in ((first.replace("STEP 7", "Then"), "FAIL"), (first.replace("1 of 1", "2 of 2"), "FAIL"), (first, "PASS")):
+            with self.subTest(wrong=wrong[-200:], result=result):
+                self.record("review", wrong, result)
+                self.reported(NEXT_SHA)
+                self.assertIn("no complete verdict", self.follow("review", line)["problem"])
+        self.record("review", verdict_log("PASS"))
+        task = self.tasks.snapshot("sort")
+        self.tasks.revise("sort", contract(request="Sort the order list by number"), expected_revision=task["revision"])
+        with self.assertRaisesRegex(ValueError, "there is none"):
+            remote_work.brief(self.store, "sort", "review", difference=True)
+
+    def test_a_difference_verdict_hands_on_what_was_found_and_a_slip_in_its_line_costs_no_whole_verdict(self):
+        self.approved()
+        self.done_there()
+        self.record("ac", verdict_log("FAIL").replace("AC1 FAIL", "AC1 BLOCKED"), "FAIL")
+        self.record("review", verdict_log("FAIL") + "P2 the migration that adds the index is missing\n", "FAIL")
+        self.reported(NEXT_SHA)
+        slip = self.follow("review", "DIFFERENCE: 1 file", more="\nAgain")
+        self.assertIn("or, for a small fix, " + remote_work.SAMPLE_DIFFERENCE, slip["problem"])
+        line = "DIFFERENCE READ: 1 of 1 files, 14 lines (10 insertions, 4 deletions), since commit " + SHA[:12]
+        self.assertNotIn("problem", self.follow("review", line, "FAIL", more="\nP1 orders/list.py:30 the fix breaks paging\n"))
+        self.record("review", f"VERDICT: BLOCKED\n{NEXT_SHA}\nNo test database there\n", "BLOCKED", sha=NEXT_SHA)
+        self.reported("c" * 40)
+        for short in (False, True):
+            text = remote_work.brief(self.store, "sort", "review", short=short, difference=True)["text"]
+            self.assertIn("- aaaaaaa: P2 the migration that adds the index is missing\n", text)
+            self.assertIn("- bbbbbbb: P1 orders/list.py:30 the fix breaks paging\n", text)
+            self.assertIn("- aaaaaaa: AC1 BLOCKED", remote_work.brief(self.store, "sort", "ac", short=short, difference=True)["text"])
+
+    def test_numbers_at_the_commit_judged_whole_are_compared_later_too(self):
+        self.approved()
+        self.done_there()
+        self.record("review", verdict_log("PASS").replace("1 of 1", "3 of 3") + REVIEWED)
+        self.reported(NEXT_SHA)
+        self.record("unit", UNIT_LOG, sha=NEXT_SHA)
+        line = f"DIFFERENCE READ: 1 of 1 files, 3 lines, since {SHA[:12]}"
+        self.assertNotIn("problem", self.follow("ac", line))
+        self.assertIn("no complete verdict", self.follow("review", line)["problem"])
+        self.assertNotEqual(self.gate()["status"], remote_work.RECORDED)
+
+    def test_the_judges_see_what_the_plan_changed_after_the_yes(self):
+        self.approved()
+        task = self.tasks.snapshot("sort")
+        plan = {key: value for key, value in task["proposal"].items() if key != "task_id"}
+        self.tasks.propose("sort", {**plan, "technical": "Keep the rows in a static cache"}, expected_revision=task["revision"])
+        for short in (False, True):
+            for role in remote_work.ROLES:
+                text = remote_work.brief(self.store, "sort", role, short=short)["text"]
+                with self.subTest(role=role, short=short):
+                    self.assertEqual("judged as if the plan did not name it\n- technical: Order the query of the list by date, descending\n+ technical: Keep the rows" in text,
+                                     role in ("recheck", "review"))
+
+    def test_a_high_risk_task_is_approved_and_judged_whole_each_time(self):
+        self.approved(contract(risk="HIGH"))
+        self.done_there()
+        self.reported(NEXT_SHA)
+        self.assertIn("no complete verdict", self.follow("review", f"DIFFERENCE READ: 1 of 1 files, 3 lines, since {SHA[:12]}")["problem"])
+        task = self.tasks.snapshot("sort")
+        plan = {key: value for key, value in task["proposal"].items() if key != "task_id"}
+        self.assertEqual(self.tasks.propose("sort", {**plan, "technical": "Another query"}, expected_revision=task["revision"])["state"], "AWAITING_APPROVAL")
+
+    def test_an_older_task_moves_to_another_machine_with_its_plan(self):
+        value = {"id": "sort", "schema_version": 2, "profile": "software", "request": "Sort the order list", "risk": "LOW",
+                 "scope": {"resources": ["notes"], "effects": ["file_write", "command"]},
+                 "acceptance": [{"id": "AC1", "expected": "The newest order is the first row", "evidence_ids": ["unit"]}],
+                 "evidence": [{"id": "unit", "kind": "test", "parser": "dotnet", "argv": ["dotnet", "test"], "timeout": 60}],
+                 "stages": [{"id": "code", "acceptance_ids": ["AC1"], "depends_on": []}]}
+        self.proposed(value)
+        self.approve()
+        moved = remote_work.move_elsewhere(self.store, "sort", "orders-app")
+        self.assertEqual((moved["state"], moved["evidence"]), ("AWAITING_APPROVAL", ["unit", "ac", "review"]))
+        self.assertIn("ase task approve sort --proposal-hash", moved["next_action"])
+        kept = self.tasks.create({**value, "id": "whole"})
+        kept = self.tasks.propose("whole", {"summary": "Sort by date", "stage_ids": ["code"]}, expected_revision=kept["revision"])
+        with mock.patch.object(TaskService, "propose", side_effect=ValueError("a newer rule")), self.assertRaisesRegex(ValueError, "a newer rule"):
+            remote_work.move_elsewhere(self.store, "whole", "orders-app")
+        self.assertEqual(self.tasks.snapshot("whole"), self.tasks.snapshot("whole") | {"state": "AWAITING_APPROVAL", "proposal_hash": kept["proposal_hash"]})
+        task = self.tasks.snapshot("sort")
+        self.assertEqual(task["contract"]["evidence"][0], {"id": "unit", "kind": "test", "parser": "dotnet", "recorded": True, "repository": "orders-app"})
+        self.assertEqual((task["contract"]["acceptance"][0]["evidence_ids"], task["proposal"]["summary"]), (["unit", "ac", "review"], "Sort by date"))
+        self.approve()
+        self.assertIn("IMPLEMENTATION of sort (orders-app)", remote_work.brief(self.store, "sort", "implement")["text"])
+        again = remote_work.move_elsewhere(self.store, "sort", "orders-app")
+        self.assertEqual((again["state"], again["note"]), ("READY", "it is there already; nothing changed"))
+        for here in (".", "orders-here"):
+            with self.subTest(here=here), mock.patch.object(remote_work, "is_local", side_effect=lambda store, name: name == here), \
+                    self.assertRaisesRegex(ValueError, "is a repository on this machine"):
+                remote_work.move_elsewhere(self.store, "sort", here)
+        value = {**value, "id": "seen", "evidence": [{"id": "unit", "kind": "manual"}]}
+        self.tasks.create(value)
+        with self.assertRaisesRegex(ValueError, "cannot be recorded from another machine: unit"):
+            remote_work.move_elsewhere(self.store, "seen", "orders-app")
+
+    def test_a_moved_task_keeps_its_steps_and_other_repositories_and_can_be_finished_in_git(self):
+        self.workspace_in_git()
+        value = contract("orders-web")
+        value["evidence"].append({"id": "here", "kind": "test", "parser": "unittest", "argv": ["python", "-m", "unittest"]})
+        value["acceptance"][0]["evidence_ids"].append("here")
+        self.approved(value)
+        obligations.step(self.store, "sort", "S1", "done", note="Done there")
+        plan = self.tasks.execution_plan("sort")
+        self.tasks.update_execution_plan("sort", {"checks": [*plan["checks"], {**plan["checks"][-1], "id": "edge"}]}, expected_revision=plan["revision"])
+        moved = remote_work.move_elsewhere(self.store, "sort", "orders-app")
+        self.assertEqual({spec["id"]: spec["repository"] for spec in self.tasks.snapshot("sort")["contract"]["evidence"]},
+                         {"unit": "orders-web", "ac": "orders-web", "review": "orders-web", "here": "orders-app", "edge": "orders-app", "ac-elsewhere": "orders-app", "review-elsewhere": "orders-app"})
+        self.assertIn("Changes made in this workspace before the move", moved["tell_owner"])
+        self.approve()
+        self.assertEqual(obligations._step_items(self.store, self.tasks.snapshot("sort")), [])
+        self.assertNotIn("first approval is not recorded", "\n".join(self.gate()["blocked_reasons"]))
+
+    def test_a_refined_plan_is_named_to_the_owner(self):
+        self.approved()
+        task = self.tasks.snapshot("sort")
+        plan = {key: value for key, value in task["proposal"].items() if key != "task_id"}
+        self.tasks.propose("sort", {**plan, "verification": "Open the page too"}, expected_revision=task["revision"])
+        self.done_there()
+        self.assertEqual(self.gate()["status"], remote_work.RECORDED)
+        self.assertIn("Plan refined after your yes: + verification: Open the page too", remote_work.finish(self.store, "sort", ["orders-app"])["for_the_owner"])
+
     def test_a_verdict_on_code_here_needs_no_steps_of_a_brief(self):
         value = contract()
         value["evidence"] += [{"id": "here", "kind": "test", "argv": ["python", "-V"]}, {**verdict("review", "."), "id": "own"}]

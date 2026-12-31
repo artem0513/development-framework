@@ -7,9 +7,15 @@ import subprocess
 import sys
 
 FRAMEWORK = Path(__file__).resolve().parents[2]
-COMPLETION_CLAIM = re.compile(r"\b(?:done|complete|completed|finished|ready|all set|готов[оаы]?|сделал[аи]?|сделан[оаы]?"
-                              r"|закончил[аи]?|закончен[оаы]?|завершил[аи]?|заверш[её]н[оаы]?|выполнил[аи]?"
-                              r"|выполнен[оаы]?)\b", re.IGNORECASE)
+COMPLETION = (r"(?:done|complete|completed|finished|ready|all set|готов[оаы]?|сделал[аи]?|сделан[оаы]?|закончил[аи]?"
+              r"|закончен[оаы]?|завершил[аи]?|заверш[её]н[оаы]?|выполнил[аи]?|выполнен[оаы]?)\b")
+COMPLETION_CLAIM = re.compile(r"\b" + COMPLETION, re.IGNORECASE)
+REACHED = r"(?:готов[оаы]?|сделан[оаы]?|закончен[оаы]?|заверш[её]н[оаы]?|выполнен[оаы]?)\b"
+NOT_YET = re.compile(r"\bпока(?:[ \t]+\w+){0,3}[ \t]+не(?:[ \t]+\w+){0,2}[ \t]+" + REACHED
+                     + r"|\b(?:ещ[её](?:[ \t]+\w+){0,3}[ \t]+не|not[ \t]+yet|still[ \t]+not)(?:[ \t]+\w+){0,2}[ \t]+" + COMPLETION
+                     + r"|(?:\bnot|n['’]t)(?:[ \t]+\w+){0,2}[ \t]+" + COMPLETION + r"(?:[ \t]+\w+){0,3}[ \t]+yet\b", re.IGNORECASE)
+WORK = re.compile(r"\b(?:задач|работ|(?:task|work|PR|MR)\b)", re.IGNORECASE)
+SENTENCE = re.compile(r"[.!?;\n]+|\b(?:но|а|хотя|but|though|while)\b", re.IGNORECASE)
 NEGATION = re.compile(r"(?:\bnot(?:\s+yet)?|n't|\bне)\s+$", re.IGNORECASE)
 NEGATION_WINDOW = 16
 TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024
@@ -18,9 +24,18 @@ SUMMARY_LINES = 40
 OWN_BLOCK = 'Your last message claims the work is done'
 
 
+def _claims(part):
+    return any(not NEGATION.search(part[max(0, match.start() - NEGATION_WINDOW):match.start()]) for match in COMPLETION_CLAIM.finditer(part))
+
+
 def claims_completion(message):
-    return any(not NEGATION.search(message[max(0, match.start() - NEGATION_WINDOW):match.start()])
-               for match in COMPLETION_CLAIM.finditer(message))
+    claims, unfinished = [], []
+    for sentence in SENTENCE.split(message):
+        parts = re.split(r"[:,—–]+", sentence)
+        unfinished += filter(NOT_YET.search, parts)
+        rest = [part for part in parts if not NOT_YET.search(part)]
+        claims += [" ".join(rest)] if any(map(_claims, rest)) else []
+    return bool(claims) and (not any(map(WORK.search, unfinished)) or any(map(WORK.search, claims)))
 
 
 def _texts(content):

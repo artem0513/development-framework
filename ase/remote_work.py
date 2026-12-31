@@ -8,15 +8,16 @@ from .core import redact
 from .findings import owner_line
 from .framework import short
 from .inspection import safe_git
-from .obligations import (HEADS_KIND, _evaluate_recorded, describe, dropped_subtasks, decoded, elsewhere, handed_over, is_local, judged_again, only_elsewhere, open_items, open_results, results_of,
-                          _step_items, plan_steps, step_statuses, technical_lines)
-from .profiles import VERDICT_ROLES, is_recorded
+from .obligations import (HEADS_KIND, _evaluate_recorded, describe, dropped_subtasks, decoded, elsewhere, handed_over, is_local, judged_again, last_whole, only_elsewhere, open_items, open_results, results_of,
+                          RECORDS_KIND, _step_items, plan_steps, step_statuses, technical_lines)
+from .native_paths import state_io
+from .profiles import COMMAND_KINDS, RECORDED_KINDS, VERDICT_ROLES, is_recorded
 from .repositories import _resources, declared_repositories
 from .remote_report import DECLARED, WHOLE_DIFF, owner_notes, refuse_closed
 from .review.hunks import CATEGORIES
 from .state import append_event, hash_value, read_record, transaction, write_record
 from .store import now
-from .tasks import TaskService, approval_words, finish_command
+from .tasks import TaskService, approval_hint, approval_words, finish_command, refined_since
 from .workspace_state import WORKSPACE_REPOSITORY, git_top, in_git
 
 RECORDED = "RECORDED"
@@ -26,6 +27,8 @@ TITLES = {"investigate": "QUESTIONS", "implement": "IMPLEMENTATION", "recheck": 
 BRIEF_EVENT = "remote_brief"
 NOTES_FILE = ".devframework/remote.md"
 NOTES_LIMIT_BYTES = 4096
+MOVABLE_KINDS = COMMAND_KINDS - {"probe"} | RECORDED_KINDS
+KEPT_FIELDS = ("id", "kind", "parser", "required", "clauses", "role", "by")
 RECORDED_NOTE = ("The code is on another machine, so nothing was verified here: this status rests on the results and "
                  "separate verdicts the lead recorded at the repository's current commit. The change ledger, the lead "
                  "passes and the test-adequacy session of a local task are not part of it.")
@@ -119,10 +122,11 @@ BUGFIX_RULE = ("This is a bug fix. Confirm the cause first (file:line) and write
 BUGFIX_POINT = ("the cause named for this bug is not the real one, the fix leaves it in place, or no test fails without the fix "
                 "(read the test and the code, do not take it from the report)")
 SAMPLE_READ = "CHANGED FILES READ: 11 of 11, merge base 0123456789ab"
+SAMPLE_DIFFERENCE = "DIFFERENCE READ: 2 of 2 files, 14 lines, since 0123456789ab"
+SMALL_FIX_LINES = 40
 VERDICT_LINE = ("write it once, at the very end, between a line ANSWER BEGIN and a line ANSWER END: first line only the word VERDICT, a "
                 "colon and one of PASS, FAIL, BLOCKED; second line the full commit id you "
-                "judged; third line like " + SAMPLE_READ + ": of the files `git diff --shortstat` counts from the merge "
-                "base those you read, and its commit id; then for each step of HOW a line that starts with STEP and its number, like STEP 3: what you ran and what came out "
+                "judged; third line like {}; then for each step of HOW a line that starts with STEP and its number, like STEP 3: what you ran and what came out "
                 "(a step you left out makes the verdict BLOCKED); then ")
 SHORT_JUDGE_STEPS = (
     "`git rev-parse HEAD` and `git status`: this commit, nothing open; otherwise BLOCKED.",
@@ -155,7 +159,9 @@ SHORT_RULES = ("RULES: the smallest change at the named place; shared code only 
 SHORT_BUGFIX = {"implement": "It is a bug: confirm the cause first (file:line) and write the test that fails before the fix.",
                 "review": "It is a bug fix: is the named cause the real one, and does a test fail without the fix?"}
 SHORT_DECLARED = "".join("; a line " + name + ": " + asked for name, asked in DECLARED.items())
-SHORT_VERDICT = ("ANSWER in plain text: the line VERDICT: with PASS, FAIL or BLOCKED and nothing after it; the full commit id; a line like " + SAMPLE_READ + "; for each step a line that starts with STEP "
+READ_LINE = SAMPLE_READ + ": of the files `git diff --shortstat` counts from the merge base those you read, and its commit id"
+DIFFERENCE_LINE = SAMPLE_DIFFERENCE + ": what `git diff --shortstat` counts since that commit, insertions and deletions together"
+SHORT_VERDICT = ("ANSWER in plain text: the line VERDICT: with PASS, FAIL or BLOCKED and nothing after it; the full commit id; a line like {}; for each step a line that starts with STEP "
                  "and its number, like STEP 3: what you ran and saw; ")
 SHORT_REPORTS = {
     "investigate": "FIND, each with file:line: the path from entry point to result; every caller and user, with your search; how the project does "
@@ -166,7 +172,26 @@ SHORT_REPORTS = {
     "ac": SHORT_VERDICT + "for each criterion a line that starts with its id and then PASS, FAIL or BLOCKED.",
     "review": SHORT_VERDICT + "each finding on its own line: P1, P2 or P3, file:line, the fix.",
 }
+DIFFERENCE_READ = re.compile(r"(?im)^(?!\+)[^\w\n]*DIFFERENCE READ[^\w\n]*(\d+) of (\d+) files?\W+(\d+) lines?\b[^\n]*?\bsince\W+(?:commit\W+)?([0-9a-f]{7,64})\b")
 FILES_READ = re.compile(r"(?im)^(?!\+)[^\w\n]*CHANGED FILES READ[^\w\n]*(\d+) of (\d+)\b.*?\b([0-9a-f]{7,64})\b")
+DIFFERENCE_STEP = ("Only what changed since {0} is new: a complete verdict stands for that commit. Run `git merge-base --is-ancestor {0} "
+                   "HEAD` and `git diff --shortstat {0} HEAD`. When it is no ancestor, or more than " + str(SMALL_FIX_LINES) + " lines are inserted and deleted "
+                   "together, stop: answer BLOCKED and that the whole change must be judged. Otherwise read that difference and every file "
+                   "in it in full. The commit message is a claim: check it in the code.")
+DIFFERENCE_STEPS = {
+    "ac": "Go through every criterion under FOUND BEFORE again as a person or caller goes, also where the difference cannot reach it: it never "
+          "worked so far. For the others follow the callers of what changed: where the difference can reach one, go through it again and quote what it "
+          "showed; where it cannot, say why, with file:line. PASS only for what you saw or showed out of reach; otherwise BLOCKED.",
+    "review": "Run the input of every finding under FOUND BEFORE again and quote in the line of this step what comes out now: a line that starts with P1 or P2 is a "
+              "finding still open. In the copy undo the difference: a test must fail, or say why none can.",
+}
+SHORT_DIFFERENCE = {
+    "all": "`git merge-base --is-ancestor {0} HEAD` and `git diff --shortstat {0} HEAD`: no ancestor or more than " + str(SMALL_FIX_LINES) + " lines: BLOCKED, the "
+           "whole change must be judged. Otherwise read this difference and its files. Only what is not under FOUND BEFORE passed before.",
+    "ac": "Each criterion under FOUND BEFORE: do it again as a user would, always. The others: where the difference reaches one, do it again and quote "
+          "it; where not, say why with file:line.",
+    "review": "Run the input of each finding above again and say it in this step (a line that starts with P1 or P2 is still open). In the copy undo the difference: a test must fail.",
+}
 STEPS = {"recheck": LOOK_STEPS, "ac": (*JUDGE_STEPS, AC_STEP), "review": (*JUDGE_STEPS, *REVIEW_STEPS)}
 INVESTIGATE_POINTS = (
     "the path from the entry point to the result, one step per line, and where it goes wrong or where the new behaviour "
@@ -185,21 +210,37 @@ def coverage(answer):
     return (int(found[-1][0]), int(found[-1][1]), found[-1][2].lower()) if found else None
 
 
-def _uncovered(answer, sha):
+def difference(answer):
+    found = DIFFERENCE_READ.findall(answer)
+    return (*map(int, found[-1][:3]), found[-1][3].lower()) if found else None
+
+
+def _uncovered_difference(answer, whole):
+    read, total, lines, since = difference(answer)
+    if not whole:
+        return ["the whole change (no complete verdict of this evidence stands to build on)"]
+    if not whole["sha"].startswith(since):
+        return ["the difference since " + whole["sha"] + ", the last commit judged whole"]
+    if lines > SMALL_FIX_LINES:
+        return [f"the whole change ({lines} lines are more than a small fix of {SMALL_FIX_LINES})"]
+    return [f"files of the difference ({read} of {total} read)"] if read != total else []
+
+
+def _uncovered(answer, sha, whole):
     read, total, base = coverage(answer) or (0, 0, "")
     if not total or SAMPLE_READ.endswith(base):
-        return ["a line like " + SAMPLE_READ]
+        return ["a line like " + SAMPLE_READ + (" or, for a small fix, " + SAMPLE_DIFFERENCE if whole else "")]
     if sha.startswith(base):
         return ["the merge base (it names the judged commit itself)"]
     return [f"files of the change ({read} of {total} read)"] if read != total else []
 
 
-def left_out(role, answer, sha, criteria=()):
+def left_out(role, answer, sha, criteria=(), whole=None):
     steps = [f"STEP {number}" for number, _ in enumerate(STEPS.get(role, ()), 1)
              if not re.search(rf"(?im)^(?!\+)[^\w\n]*step[^\w\n]+{number}\b", answer)]
     unnamed = [name for name in criteria if not results_of(name, answer, r"[^\w\n]*(?:is[^\w\n]+)?")]
-    return [*([] if sha in answer else ["the full commit id " + sha]), *(_uncovered(answer, sha) if role in VERDICT_ROLES else []),
-            *(["the FAIL its own line asks for (" + line + ")" for line in remote_remarks.serious(answer)] if role == "review" else []),
+    return [*([] if sha in answer else ["the full commit id " + sha]), *(
+        [] if role not in VERDICT_ROLES else _uncovered_difference(answer, whole) if difference(answer) else _uncovered(answer, sha, whole)),
             *("a line that starts with " + name for name in steps),
             *("a line that starts with " + name + " and then PASS, FAIL or BLOCKED" for name in unnamed)]
 
@@ -404,7 +445,7 @@ def finish(store, task_id, names, body_file=None):
             "heads": {name: heads[name]["sha"] for name in names if name in heads},
             "accepted_blocked": gate["accepted_blocked"],
             "reasons": reasons, "pr_body": body, "write_body_file": supplied is None,
-            "for_the_owner": [*dropped_subtasks(store, task_id), *map(owner_line, findings), *doubts, *owner_notes(store, task_id),
+            "for_the_owner": [*("Plan refined after your yes: " + line for line in refined_since(store, task)), *dropped_subtasks(store, task_id), *map(owner_line, findings), *doubts, *owner_notes(store, task_id),
                               *(line for name in names for line in remote_remarks.for_the_owner(store, task_id, name))],
             "owner_replies": approval_words(store, task), "note": gate["note"], "enforcement": MERGE_CHECK_NOTE}
 
@@ -443,6 +484,11 @@ def _planned(store, task):
     return [*technical_lines((task.get("proposal") or {}).get("technical")),
             *(step["id"] + ": " + step["text"] for step in plan_steps(task)
               if statuses.get(step["id"], {}).get("status") != "dropped-by-owner")]
+
+
+def _refined(store, task):
+    lines = refined_since(store, task)
+    return ["CHANGED AFTER THE OWNER'S YES. A new mechanism, dependency or shared code among it is judged as if the plan did not name it", *lines] if lines else []
 
 
 def _requirements(task):
@@ -519,7 +565,30 @@ def _commit(store, task_id, repository):
     return "commit " + entry["sha"] if entry else "the current commit of the task branch"
 
 
-def _text(store, task, plan, role, repository, others, notes):
+def _before(whole, contract):
+    if not whole:
+        return []
+    lines = ["JUDGED BEFORE: " + whole["result"] + " for the whole change at " + whole["sha"]]
+    found = []
+    for judged in (whole, *whole["since"]):
+        log = decoded(state_io(Path(judged["log"])).read_bytes())
+        found += [short(judged["sha"]) + ": " + line for line in [
+            *remote_remarks.found_before(log),
+            *(line for row in contract["acceptance"] for result, line in results_of(row["id"], log) if result != "PASS")]]
+    return [*lines, *(["FOUND BEFORE", *("- " + line for line in found)] if found else [])]
+
+
+def _judge_steps(role, whole):
+    steps = STEPS[role]
+    return (steps[0], DIFFERENCE_STEP.format(whole["sha"]), *steps[2:4], DIFFERENCE_STEPS[role], *steps[5:]) if whole else steps
+
+
+def _short_judge_steps(role, whole):
+    steps = SHORT_STEPS.get(role, ())
+    return (steps[0], SHORT_DIFFERENCE["all"].format(whole["sha"]), *steps[2:4], SHORT_DIFFERENCE[role], *steps[5:]) if whole else steps
+
+
+def _text(store, task, plan, role, repository, others, notes, whole):
     contract, task_id, checks = task["contract"], task["task_id"], plan["checks"]
     goal = ["GOAL", contract["request"].strip(),
             *(["The task also covers " + ", ".join(others) + ", with a brief of its own: what the text below says about it is not "
@@ -553,28 +622,28 @@ def _text(store, task, plan, role, repository, others, notes):
                "pull request is already on the server is the lead's matter and no finding; its code is what you judge. ")
     if role == "recheck":
         return [f"Read {_commit(store, task_id, repository)} once more as someone who did not write it.", *notes, *goal,
-                *_requirements(task), "PLAN", *_planned(store, task), "What was written for the lines above, needed or not, is what this task "
+                *_requirements(task), "PLAN", *_planned(store, task), *_refined(store, task), "What was written for the lines above, needed or not, is what this task "
                 "added. Everything else on the branch, also of an earlier task or a version published before, is older code.", "HOW", *_numbered(STEPS[role]),
                 report + "the full commit id, the new one if you changed something; then for each step above a line that starts "
                          "with STEP and its number, like STEP 2: what you searched for and found, what you removed.\nBelow it, when "
                          "there is a new commit, the output of each check and the whole diff, as before."]
     if role == "ac":
         return [opening + "You did not write it: trust nothing in its description.", *notes, *goal, *_requirements(task),
-                *_acceptance(contract, checks, repository), *_accepted(store, task, plan),
-                "HOW", *_numbered(STEPS[role]),
-                report + VERDICT_LINE + "one line per criterion: its id, PASS, FAIL or BLOCKED, then file:line or the result "
+                *_acceptance(contract, checks, repository), *_accepted(store, task, plan), *_before(whole, contract),
+                "HOW", *_numbered(_judge_steps(role, whole)),
+                report + VERDICT_LINE.format(DIFFERENCE_LINE if whole else READ_LINE) + "one line per criterion: its id, PASS, FAIL or BLOCKED, then file:line or the result "
                                         "you saw."]
-    return [opening + "You did not write it: compare it with the branch it will merge into, the whole diff.", *notes, *goal,
+    return [opening + "You did not write it" + ("." if whole else ": compare it with the branch it will merge into, the whole diff."), *notes, *goal,
             *_requirements(task), *_acceptance(contract, checks, repository), *_accepted(store, task, plan),
             "The plan asks for these checks, so their tests are needed: " + ", ".join(
                 spec["id"] for spec in checks if spec.get("repository") == repository and spec["kind"] != "verdict"),
-            "THE APPROVED PLAN NAMES", *_planned(store, task), "HOW", *_numbered(STEPS[role]),
+            "THE APPROVED PLAN NAMES", *_planned(store, task), *_refined(store, task), *_before(whole, contract), "HOW", *_numbered(_judge_steps(role, whole)),
             "LOOK FOR", *_numbered([*([BUGFIX_POINT] if bugfix else []), *REVIEW_POINTS]),
-            report + VERDICT_LINE + "each finding on a line of its own that starts with P1, P2 or P3, then file:line, what goes wrong "
+            report + VERDICT_LINE.format(DIFFERENCE_LINE if whole else READ_LINE) + "each finding on a line of its own that starts with P1, P2 or P3, then file:line, what goes wrong "
                                     "and the fix."]
 
 
-def _short(store, task, plan, role, repository, others, notes):
+def _short(store, task, plan, role, repository, others, notes, whole):
     contract, proposal = task["contract"], task.get("proposal") or {}
     intent = contract.get("intent") or {}
     kept = [name for name in dict.fromkeys([*intent.get("unchanged", []), *(proposal.get("unchanged_behavior") or [])]) if name not in CATEGORIES]
@@ -582,7 +651,7 @@ def _short(store, task, plan, role, repository, others, notes):
     waiting = _waiting(contract, task["approved_stage_ids"]) if role == "implement" else ()
     here = [spec for spec in plan["checks"] if spec.get("repository") == repository and spec["kind"] != "verdict"
             and spec["id"] not in _later(contract, waiting)]
-    commit, steps = _commit(store, task["task_id"], repository), _numbered(SHORT_STEPS.get(role, ()))
+    commit, steps = _commit(store, task["task_id"], repository), _numbered(_short_judge_steps(role, whole))
     wanted = [*([row["id"] + ": " + row["text"] + (" (agreed: may change " + ", ".join(row["changes"]).replace("_", " ") + ")" if row.get("changes") else "")
                  for row in intent.get("requirements", [])] or [contract["request"].strip()]),
               *(["Unchanged: " + "; ".join(kept)] if kept else []), *_agreed(contract), *_outside(proposal),
@@ -597,14 +666,14 @@ def _short(store, task, plan, role, repository, others, notes):
                  *(["Leave the program started from this branch and say how to open it."]
                    if any(spec.get("clauses") and spec.get("by") != "assistant" for spec in here) else [])]
     elif role == "recheck":
-        lines = [f"Read {commit} as someone who did not write it.", *notes, *wanted, "PLAN", *_planned(store, task),
+        lines = [f"Read {commit} as someone who did not write it.", *notes, *wanted, "PLAN", *_planned(store, task), *_refined(store, task),
                  "What was written for the lines above, needed or not, is what this task added; the rest of the branch is older code.", "STEPS", *steps]
     else:
         lines = [f"Read only. Judge {commit}. You did not write it.", *notes, *wanted,
                  *_acceptance(contract, plan["checks"], repository), *_accepted(store, task, plan),
-                 *(["THE PLAN NAMES", *_planned(store, task)] if role == "review" else []), "STEPS", *steps,
+                 *(["THE PLAN NAMES", *_planned(store, task), *_refined(store, task)] if role == "review" else []), *_before(whole, contract), "STEPS", *steps,
                  *([SHORT_LOOK_FOR] if role == "review" else []), *bugfix]
-    return [*filter(None, lines), SHORT_REPORTS[role]]
+    return [*filter(None, lines), SHORT_REPORTS[role].format(SAMPLE_DIFFERENCE if whole else SAMPLE_READ)]
 
 
 def _messages(content, limit):
@@ -623,7 +692,52 @@ def _messages(content, limit):
     return [(first.format(number) if number < len(parts) else last) + part for number, part in enumerate(parts, 1)] if len(parts) > 1 else [content]
 
 
-def brief(store, task_id, role, repository=None, short=False, limit=None):
+def _judged_whole(store, task, plan, role, repository):
+    head = (read_record(store.db, HEADS_KIND, task["task_id"])["payload"] or {}).get(repository) or {}
+    records = read_record(store.db, RECORDS_KIND, task["task_id"])["payload"] or {}
+    for spec in plan["checks"]:
+        whole = last_whole(store, task, spec) if spec["kind"] == "verdict" and spec["role"] == role and spec["repository"] == repository else None
+        if whole and whole["sha"] == head.get("sha"):
+            raise ValueError("The recorded commit " + short(whole["sha"]) + " is the one already judged: record the new commit first "
+                             "(`ase task evidence report`)")
+        if whole:
+            last = records[spec["id"]]
+            return {**whole, "since": [*last["found"], last] if last.get("whole") else []}
+    raise ValueError("--difference builds on a complete PASS or FAIL of the same requirements at an earlier commit, and there is none: "
+                     "hand over the whole brief")
+
+
+def move_elsewhere(store, task_id, repository):
+    if is_local(store, repository):
+        raise ValueError(repository + " is a repository on this machine: give the name of the one on the other machine, or remove the declared clone")
+    tasks = TaskService(store)
+    task = tasks.snapshot(task_id)
+    contract, checks = {key: value for key, value in task["contract"].items() if key != "repository"}, tasks.execution_plan(task_id)["checks"]
+    unfit = [spec["id"] for spec in checks if spec["kind"] not in MOVABLE_KINDS]
+    if unfit:
+        raise ValueError("Evidence that cannot be recorded from another machine: " + ", ".join(unfit) + "; change it with `ase task revise`")
+    away = lambda spec: is_recorded(spec) and not is_local(store, spec["repository"])
+    evidence = [spec if away(spec) else {**{key: spec[key] for key in KEPT_FIELDS if key in spec}, "recorded": True, "repository": repository}
+                for spec in checks]
+    names, judged = {spec["id"] for spec in evidence}, {(spec["repository"], spec.get("role")) for spec in evidence}
+    added = [{"id": role if role not in names else role + "-elsewhere", "kind": "verdict", "role": role, "recorded": True, "repository": repository}
+             for role in VERDICT_ROLES if (repository, role) not in judged]
+    acceptance = [{**row, "evidence_ids": [*row["evidence_ids"], *(spec["id"] for spec in added)]} for row in contract["acceptance"]]
+    with transaction(store.db) as db:
+        moved = tasks.revise(task_id, {**contract, "evidence": evidence + added, "acceptance": acceptance}, expected_revision=task["revision"])
+        if moved["contract_hash"] == task["contract_hash"]:
+            return {"task_id": task_id, "state": task["state"], "repository": repository, "note": "it is there already; nothing changed"}
+        if task.get("proposal"):
+            moved = tasks.propose(task_id, {key: value for key, value in task["proposal"].items() if key != "task_id"}, expected_revision=moved["revision"])
+            tasks._carry_steps(db, task, moved["proposal_hash"])
+    if workspace_state._kept(store, task_id)["files"] is None:
+        workspace_state.remember(store, task_id)
+    return {"task_id": task_id, "state": moved["state"], "repository": repository, "evidence": [spec["id"] for spec in evidence + added],
+            "tell_owner": "Changes made in this workspace before the move are not looked for: say so when there were any",
+            "next_action": approval_hint(moved)}
+
+
+def brief(store, task_id, role, repository=None, short=False, limit=None, difference=False):
     if role not in ROLES:
         raise ValueError("--role must be one of " + ", ".join(ROLES))
     tasks = TaskService(store)
@@ -646,10 +760,13 @@ def brief(store, task_id, role, repository=None, short=False, limit=None):
     if role == "implement" and (waiting or not task["approved_stage_ids"]):
         raise ValueError("The implementation brief follows the owner's approval of the plan (`ase task approve`)"
                          + ("; not approved: " + ", ".join(waiting) if waiting else ""))
+    if difference and role not in VERDICT_ROLES:
+        raise ValueError("--difference is for the judges: --role " + " or ".join(VERDICT_ROLES))
+    whole = _judged_whole(store, task, plan, role, repository) if difference else None
     notes, for_others = _notes(store, role, repository, task_id)
     notes += remote_remarks.lines(store, task_id, repository, role)
     content = redact("\n".join([f"Chat name: {TITLES[role]} of {task_id} ({repository})", *(_short if short else _text)(
-        store, task, plan, role, repository, [name for name in names if name != repository], notes)]))
+        store, task, plan, role, repository, [name for name in names if name != repository], notes, whole)]))
     entry = {"role": role, "repository": repository, "text": content, "issued": now()}
     with transaction(store.db) as db:
         append_event(db, task_id + ":" + BRIEF_EVENT + ":" + hash_value(entry), BRIEF_EVENT, task_id, entry)
@@ -658,4 +775,5 @@ def brief(store, task_id, role, repository=None, short=False, limit=None):
             **({"messages": _messages(content, limit)} if limit else {}),
             "chat": "the chat that will write the code" if role == "implement" else
                     "the chat that wrote the code" if role == "recheck" else
-                    "any chat, it may write the code later" if role == "investigate" else "a new chat that did not write the code"}
+                    "any chat, it may write the code later" if role == "investigate" else
+                    "the chat that gave the verdict before, or a new one that did not write the code" if whole else "a new chat that did not write the code"}

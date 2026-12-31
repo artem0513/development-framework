@@ -26,6 +26,7 @@ STEP_STATUSES = ("open", "done", "awaiting-owner", "dropped-by-owner")
 OPEN_STEP_STATUSES = ("open", "awaiting-owner")
 LOG_EXCERPT_LIMIT_BYTES = 64 * 1024
 REPORT_LIMIT_BYTES = 1024 * 1024
+LINE_ITEM_CHARACTERS = 160
 GATE_REASON_LIMIT = 8
 WAITING_LIMIT = 3
 HELPER_LIMIT = 8
@@ -204,12 +205,21 @@ def record(store, task_id, evidence_id, *, result, sha, log, observed, clause_id
     entry = {"evidence_id": evidence_id, "clause_id": clause_id, "result": result, "sha": sha,
              "repository": spec["repository"], "observed": observed, "log": keep_log(store, task_id, content),
              "log_sha256": hashlib.sha256(content).hexdigest(), "spec_sha256": _binding(task, spec), "recorded": now()}
-    if verdict and result == "PASS" and not is_local(store, spec["repository"]):
-        from .remote_work import coverage, left_out
+    if verdict and not is_local(store, spec["repository"]):
+        from .remote_remarks import serious
+        from .remote_work import coverage, difference, left_out
+        whole = None if again else last_whole(store, task, spec)
         here = {row["id"] for row in tasks.execution_plan(task_id)["checks"] if row.get("repository") == spec["repository"]}
         criteria = [row["id"] for row in task["contract"]["acceptance"] if spec["role"] == "ac" and here & set(row["evidence_ids"])]
-        entry["left_out"] = left_out(spec["role"], answer, sha, criteria) + cut
+        entry["left_out"] = left_out(spec["role"], answer, sha, criteria, whole) + cut
+        if spec["role"] == "review" and result == "PASS":
+            entry["left_out"] += ["the FAIL its own line asks for (" + line + ")" for line in serious(answer)]
         _, entry["files_named"], entry["merge_base"] = coverage(answer) or (0, 0, "")
+        if whole and difference(answer):
+            entry.update(merge_base=whole["merge_base"], files_named=None)
+        if whole and (difference(answer) or result == "BLOCKED" or entry["left_out"]):
+            previous = read_record(store.db, RECORDS_KIND, task_id)["payload"][_key(evidence_id, clause_id)]
+            entry.update(whole=whole, found=[*previous.get("found", []), {key: previous[key] for key in ("sha", "log")}] if previous.get("whole") else [])
     if again:
         entry.update(base=base, **{STAMP_FIELD: stamp()})
     entry["record_sha256"] = hash_value(entry)
@@ -222,8 +232,21 @@ def record(store, task_id, evidence_id, *, result, sha, log, observed, clause_id
     problem = _log_problem(spec, entry, _criteria(task, payload, read_record(store.db, DISPOSITIONS_KIND, task_id)["payload"] or {})) or (
         cut and ("BLOCKED", "the answer ends before " + cut[0] + ": findings may be missing"))
     remarks = keep_remarks(store, entry, answer) if spec.get("role") == "review" and not problem and not is_local(store, spec["repository"]) else []
-    problem = problem or not again and _other_scope(store, task, payload.values(), entry)
+    problem = problem or not again and result == "PASS" and _other_scope(store, task, payload.values(), entry)
     return {**entry, **({"remarks": remarks} if remarks else {}), **({"problem": problem[1]} if problem else {})}
+
+
+def last_whole(store, task, spec):
+    entry = (read_record(store.db, RECORDS_KIND, task["task_id"])["payload"] or {}).get(_key(spec["id"], None))
+    if not entry or entry["spec_sha256"] != _binding(task, spec) or task["contract"].get("risk") == "HIGH":
+        return None
+    if entry.get("whole"):
+        return entry["whole"]
+    from .remote_report import counted
+    whole = {key: entry.get(key) for key in ("sha", "result", "log", "merge_base", "files_named")}
+    complete = (entry["result"] in ("PASS", "FAIL") and entry.get("merge_base") and not entry.get("left_out") and not _log_problem(spec, entry, {})
+                and counted(store, task["task_id"], entry["repository"], entry["sha"]) in (0, entry["files_named"]))
+    return whole if complete else None
 
 
 def judged_again(store, task_id):
@@ -308,7 +331,8 @@ def step(store, task_id, step_id, status, *, note=None, user_message_ref=None):
             captured = resolve(store, (user_message_ref or "").strip())
             if captured is None:
                 raise ValueError("Only the owner drops an approved step: --user-message-ref prompt:<id> from `ase prompt list`")
-            if captured["captured"] <= approval["approved_at_utc"]:
+            if captured["captured"] <= max([approval["approved_at_utc"], *(
+                    row["at"] for row in approval.get("refined", []) if any(line.startswith("+ steps: ") for line in row["difference"]))]):
                 raise ValueError("The cited owner prompt predates the plan approval; cite the owner decision to drop this step")
             entry.update(user_message_ref=user_message_ref.strip(), prompt_excerpt=_excerpt(captured["text"]))
         old = read_record(db, STEPS_KIND, task_id)
@@ -372,7 +396,7 @@ def _criteria(task, records, dispositions):
 
 
 def _other_scope(store, task, records, entry):
-    from .remote_report import changed_files
+    from .remote_report import counted
     base = entry.get("merge_base")
     if not base:
         return None
@@ -383,11 +407,12 @@ def _other_scope(store, task, records, entry):
     if other:
         return "BLOCKED", ("the verdicts compare with different commits, " + base + " and " + other
                            + ": `git merge-base` there tells which is right; the other chat gives a complete new answer")
-    files = changed_files(store, task["task_id"], entry["repository"])
-    counts = {entry["files_named"], *(row["files_named"] for row in others), *([len(files)] if files else [])}
+    judged = entry.get("whole") or entry
+    counts = {judged["files_named"], counted(store, task["task_id"], entry["repository"], judged["sha"]),
+              *(whole["files_named"] for row in others if (whole := row.get("whole") or row)["sha"] == judged["sha"])} - {None, 0}
     return ("BLOCKED", "the verdicts and the diff checked here name " + " and ".join(map(str, sorted(counts))) + " files of the change: `git diff "
             "--shortstat " + base + "` there tells which is right; check the whole diff again (`ase task evidence report`), or the chat with "
-            "the wrong number gives a complete new answer") if len(counts) > 1 else None
+            "the wrong number gives a complete new answer on the whole change") if len(counts) > 1 else None
 
 
 def _evaluate_recorded(store, task, specs):
@@ -428,7 +453,7 @@ def _evaluate_recorded(store, task, specs):
             elif (log_problem := _log_problem(spec, entry, criteria)) is not None:
                 failed |= log_problem[0] == "FAIL"
                 item.update(status=log_problem[0], problem=log_problem[1])
-            elif other_scope := _other_scope(store, task, records.values(), entry):
+            elif entry["result"] == "PASS" and (other_scope := _other_scope(store, task, records.values(), entry)):
                 item.update(status=other_scope[0], problem=other_scope[1])
             elif entry["result"] == "PASS":
                 continue
@@ -725,6 +750,17 @@ def _checked(store, task_id, run_gate):
                            + redact(error) + "); remove the cause, then run `ase task open-items " + task_id + "` again"}]}
 
 
+def _line(store, tasks, waiting):
+    touched = lambda task: store.db.execute("SELECT MAX(updated) FROM runtime_records WHERE kind NOT IN ('gate', 'workspace_shown') AND (key=? OR key GLOB ?)",
+                                            (task["task_id"], task["task_id"] + ":*")).fetchone()[0] or ""
+    first, *rest = sorted((task for task in tasks if task["items"]), key=touched, reverse=True)
+    said = " ".join(describe(first["items"][0]).split())
+    return ("Task " + first["task_id"] + " (" + first["state"] + ") is not done, " + str(len(first["items"])) + " open: "
+            + said[:LINE_ITEM_CHARACTERS] + ("…" if len(said) > LINE_ITEM_CHARACTERS else "") + " (all: `ase task open-items " + first["task_id"] + "`)"
+            + ("; also open in this chat: " + ", ".join(task["task_id"] for task in rest) if rest else "")
+            + ("; plan not approved: " + ", ".join(waiting) if waiting else ""))
+
+
 def report(store, task_id=None, *, run_gate=True, session=None):
     ids = [task_id] if task_id else active_task_ids(store)
     waiting = [] if task_id else waiting_plans(store)
@@ -750,6 +786,7 @@ def report(store, task_id=None, *, run_gate=True, session=None):
                        + (" and " + str(len(waiting) - WAITING_LIMIT) + " more" if len(waiting) > WAITING_LIMIT else "")
                        + ": no work on it starts before that (`ase task status TASK_ID`)")
     return {"status": "NOT_READY" if any(task["items"] for task in tasks) else "READY", "tasks": tasks,
-            "summary": summary, **({"waiting": waiting} if waiting else {}),
+            "summary": summary, **({"line": _line(store, tasks, waiting)} if any(task["items"] for task in tasks) else {}),
+            **({"waiting": waiting} if waiting else {}),
             **({"others": "Open tasks that are not of this session: " + workspace_state.listed(others)
                 + " (`ase task open-items` lists every open task)"} if others else {})}

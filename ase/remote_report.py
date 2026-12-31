@@ -211,7 +211,8 @@ def accept(store, task_id, repository, *, sha, log, look=False, without_diff=Non
                  "without_diff": without_diff if lost else None, "report_sha256": digest}
         if not lost and len(names) == 1:
             answer["named_in_the_plan_but_not_changed"] = _untouched(task, files)
-    entry.update(stated=stated, recorded=now())
+    earlier = old.get("counted") or {old["sha"]: len(old.get("files") or ())} if old else {}
+    entry.update(stated=stated, recorded=now(), counted={**earlier, sha: len(entry.get("files") or ())})
     listed = _listed(entry)
     accepted = {**(old["accepted"] if same else {}), **_answered(_listed(old) if same else listed, answers)}
     entry["accepted"] = {problem: reason for problem, reason in accepted.items() if problem in listed}
@@ -254,6 +255,10 @@ def _look_action(task_id, repository):
 def changed_files(store, task_id, repository):
     entry, head_entry = ((read_record(store.db, kind, task_id)["payload"] or {}).get(repository) or {} for kind in (KIND, HEADS_KIND))
     return entry.get("files") if entry and entry["sha"] == head_entry.get("sha") else None
+
+
+def counted(store, task_id, repository, sha):
+    return ((read_record(store.db, KIND, task_id)["payload"] or {}).get(repository) or {}).get("counted", {}).get(sha)
 
 
 def report_items(store, task_id, names):

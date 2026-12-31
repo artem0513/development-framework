@@ -265,7 +265,7 @@ def finish(store, task_id, base, *, allow_protected=False, allow_large=False, al
     from . import ci_check
     from .report_md import render
     from .state import read_record
-    from .tasks import TaskService, approval_words, changed_before_approval, current_approval_decisions, outside_scope
+    from .tasks import TaskService, approval_words, changed_before_approval, current_approval_decisions, outside_scope, refined_since
     from .usage import task_usage
     from .repositories import repository_path, task_repository
     from .remote_work import finish as finish_elsewhere, task_elsewhere
@@ -380,7 +380,8 @@ def finish(store, task_id, base, *, allow_protected=False, allow_large=False, al
                      for gap in justified.get('coverage_gaps') or []]
     from .findings import Findings, owner_line
     from .obligations import dropped_subtasks
-    for_owner = ([owner_line(row) for row in gate.get('owner_findings', [])]
+    for_owner = (['Plan refined after your yes: ' + line for line in refined_since(store, task)]
+                 + [owner_line(row) for row in gate.get('owner_findings', [])]
                  + ['Minor review finding, not blocking: ' + row for row in Findings(store).minor(task, gate.get('fingerprint'))]
                  + dropped_subtasks(store, task_id)
                  + ['Simpler variant considered and rejected: ' + row for row in justified.get('rejected_simplifications') or []]
